@@ -1,0 +1,7 @@
+comment = 'Casbin-compatible RBAC enforcement pushed down into Postgres'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'pg_rbac'
+schema = rbac
+relocatable = false
+superuser = true
+trusted = false
