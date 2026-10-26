@@ -8,7 +8,7 @@
 ------------------------------------------------------------------------------
 
 create table rbac.model (
-  name             text primary key check (name ~ '^[a-z][a-z0-9_]{0,31}$'),
+  name             text primary key check (name ~ '^[a-z][a-z0-9]*(_[a-z0-9]+)*$' and length(name) <= 32),
   conf             text not null,          -- verbatim Casbin model text (source of truth)
   compiled         jsonb not null,         -- derived from conf; rebuilt on extension upgrade
   compiler_version int not null,
@@ -18,7 +18,7 @@ select pg_catalog.pg_extension_config_dump('rbac.model', '');
 
 -- Casbin adapter layout plus a model column. create_model() adds partitions:
 --   rbac.rule_<model>          for values in ('<model>'), partitioned by ptype
---   rbac.rule_<model>_<ptype>  one leaf per p/g type in the model
+--   rbac.rule_<model>__<ptype> one leaf per p/g type in the model
 -- Point a Casbin adapter at rbac.rule_<model>; its `model` column defaults to '<model>'.
 create table rbac.rule (
   id    bigserial,
@@ -38,14 +38,14 @@ select pg_catalog.pg_extension_config_dump('rbac.rule_id_seq', '');
 -- Transitive closure of each role definition (g, g2, ...), excluding self rows.
 -- Maintained by triggers on rbac.rule. create_model() adds partitions:
 --   rbac.role_closure_<model>          for values in ('<model>'), partitioned by gtype
---   rbac.role_closure_<model>_<gtype>  one leaf per role definition
+--   rbac.role_closure_<model>__<gtype> one leaf per role definition
 create table rbac.role_closure (
   model  text not null,
   gtype  text not null,
   dom    text not null default '',     -- '' for 2-arg role definitions
   member text not null,
   role   text not null,
-  depth  int  not null check (depth >= 1),  -- shortest path; links deeper than max_hierarchy_level are ignored
+  depth  int  not null check (depth >= 1),  -- shortest path; only paths up to max_hierarchy_level are stored
   primary key (model, gtype, dom, member, role)
 ) partition by list (model);
 create index on rbac.role_closure (model, gtype, dom, role, member);
@@ -59,7 +59,7 @@ create index on rbac.role_closure (model, gtype, dom, role, member);
 -- g-style calls with 2 or 3 (domain) args on either subject or object side;
 -- effects some(allow) and some(allow) && !some(deny). Anything else is rejected here,
 -- including domain/role-name matching functions and conditional role links.
--- max_hierarchy_level mirrors Casbin's role manager (default 10).
+-- max_hierarchy_level: role links followed at most, as in casbin-go (default 10).
 create function rbac.create_model(conf text, name text default 'default',
                                   max_hierarchy_level int default 10) returns void
   language c volatile strict security definer

@@ -1,49 +1,30 @@
 use pgrx::prelude::*;
 
-::pgrx::pg_module_magic!(name, version);
-
-#[pg_extern]
-fn hello_pg_rbac() -> &'static str {
-    "Hello, pg_rbac"
-}
+mod api;
+mod catalog;
+mod compile;
+mod policy;
 
 #[cfg(any(test, feature = "pg_test"))]
-#[pg_schema]
-mod tests {
-    use pgrx::prelude::*;
+mod differential;
 
-    #[pg_test]
-    fn test_hello_pg_rbac() {
-        assert_eq!("Hello, pg_rbac", crate::hello_pg_rbac());
-    }
+::pgrx::pg_module_magic!(name, version);
 
-}
+extension_sql_file!("../sql/pg_rbac--1.0.0.sql", name = "interface", bootstrap);
 
-#[cfg(feature = "pg_bench")]
-#[pg_schema]
-mod benches {
-    use pgrx::prelude::*;
-    use pgrx_bench::{Bencher, black_box};
-
-    #[pg_bench]
-    fn bench_hello_pg_rbac(b: &mut Bencher) {
-        b.iter(|| {
-            black_box(crate::hello_pg_rbac());
-        });
-    }
+#[pg_guard]
+pub extern "C-unwind" fn _PG_init() {
+    catalog::register_invalidation();
 }
 
 /// This module is required by `cargo pgrx test` invocations.
 /// It must be visible at the root of your extension crate.
 #[cfg(test)]
 pub mod pg_test {
-    pub fn setup(_options: Vec<&str>) {
-        // perform one-off initialization when the pg_test framework starts
-    }
+    pub fn setup(_options: Vec<&str>) {}
 
     #[must_use]
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        // return any postgresql.conf settings that are required for your tests
         vec![]
     }
 }

@@ -1,0 +1,80 @@
+-- Unsupported Casbin features are rejected when the model is created.
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && keyMatch(r.obj, p.obj) && r.act == p.act
+$$, 'bad');
+ERROR:  cannot compile model "bad": matcher function keyMatch() is not supported
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj || r.sub == "root"
+$$, 'bad');
+ERROR:  cannot compile model "bad": matcher syntax not supported near "|| r.sub == "root""
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+$$, 'bad');
+ERROR:  cannot compile model "bad": policy effect priority(p.eft) || deny is not supported
+-- Model names become part of table names.
+select rbac.create_model('', 'Bad-Name');
+ERROR:  invalid model name "Bad-Name": use at most 32 lowercase letters, digits and single underscores, starting with a letter
+select rbac.create_model('', 'a__b');
+ERROR:  invalid model name "a__b": use at most 32 lowercase letters, digits and single underscores, starting with a letter
+select rbac.enforce(array['alice', 'data', 'read'], 'missing');
+ERROR:  model "missing" does not exist
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+$$, 'err');
+ create_model 
+--------------
+ 
+(1 row)
+
+select rbac.create_model(conf, 'err') from rbac.model where name = 'err';
+ERROR:  model "err" already exists
+select rbac.enforce(array['alice', 'data'], 'err');
+ERROR:  model "err" expects 3 request fields, got 2
+select * from rbac.enforce_set(array['alice', 'data', 'read'], 'err');
+ERROR:  exactly one request field must be NULL
+select * from rbac.enforce_set(array[null, null, 'read'], 'err');
+ERROR:  exactly one request field must be NULL
+select * from rbac.load_policy('g, alice, admin', 'err');
+ERROR:  line 1: unknown policy type g
+select * from rbac.load_policy('p, a, b, c, d', 'err');
+ERROR:  line 1: p takes 1 to 3 fields, got 4
+select * from rbac.load_policy('p, a, b, c', 'err', mode => 'upsert');
+ERROR:  mode must be 'merge' or 'replace'
+insert into rbac.rule (model, ptype, v0) values ('err', 'g', 'alice');
+ERROR:  no partition of relation "rule_err" found for row
+select rbac.drop_model('err');
+ drop_model 
+------------
+ 
+(1 row)
+
+select rbac.drop_model('err');
+ERROR:  model "err" does not exist

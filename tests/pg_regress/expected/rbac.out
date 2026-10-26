@@ -1,0 +1,122 @@
+-- Role-based access control: users inherit permissions through (nested) roles.
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+$$, 'rbac');
+ create_model 
+--------------
+ 
+(1 row)
+
+select * from rbac.load_policy($$
+p, reader, data, read
+p, writer, data, write
+p, admin, data, delete
+g, alice, reader
+g, alice, writer
+g, bob, reader
+g, cathy, admin
+$$, 'rbac');
+ ptype | added | removed | unchanged 
+-------+-------+---------+-----------
+ p     |     3 |       0 |         0
+ g     |     4 |       0 |         0
+(2 rows)
+
+-- The requests from Casbin's documentation.
+select r, rbac.enforce(r, 'rbac')
+from (values (array['alice', 'data', 'read']),
+             (array['alice', 'data', 'write']),
+             (array['alice', 'data', 'delete']),
+             (array['bob', 'data', 'write'])) v(r);
+          r          | enforce 
+---------------------+---------
+ {alice,data,read}   | t
+ {alice,data,write}  | t
+ {alice,data,delete} | f
+ {bob,data,write}    | f
+(4 rows)
+
+-- Who may read data? Includes the roles themselves.
+select * from rbac.enforce_set(array[null, 'data', 'read'], 'rbac') order by 1;
+ enforce_set 
+-------------
+ alice
+ bob
+ reader
+(3 rows)
+
+-- A user and every role it reaches.
+select rbac.principals('alice', model => 'rbac');
+      principals       
+-----------------------
+ {alice,reader,writer}
+(1 row)
+
+-- Casbin adapters write to the model's partition directly; the role closure follows.
+insert into rbac.rule_rbac (ptype, v0, v1) values ('g', 'dave', 'cathy');
+select rbac.enforce(array['dave', 'data', 'delete'], 'rbac');
+ enforce 
+---------
+ t
+(1 row)
+
+select member, role, depth from rbac.role_closure where model = 'rbac' order by 1, 2;
+ member |  role  | depth 
+--------+--------+-------
+ alice  | reader |     1
+ alice  | writer |     1
+ bob    | reader |     1
+ cathy  | admin  |     1
+ dave   | admin  |     2
+ dave   | cathy  |     1
+(6 rows)
+
+-- Callers need no privileges on the rule tables.
+create role rbac_regress_user;
+set role rbac_regress_user;
+select has_table_privilege('rbac.rule', 'select');
+ has_table_privilege 
+---------------------
+ f
+(1 row)
+
+select rbac.enforce(array['dave', 'data', 'delete'], 'rbac');
+ enforce 
+---------
+ t
+(1 row)
+
+reset role;
+drop role rbac_regress_user;
+-- 'replace' removes rules missing from the new policy; dry_run only reports.
+select * from rbac.load_policy($$
+p, reader, data, read
+g, bob, reader
+$$, 'rbac', mode => 'replace', dry_run => true);
+ ptype | added | removed | unchanged 
+-------+-------+---------+-----------
+ p     |     0 |       2 |         1
+ g     |     0 |       4 |         1
+(2 rows)
+
+select count(*) from rbac.rule where model = 'rbac';
+ count 
+-------
+     8
+(1 row)
+
+select rbac.drop_model('rbac');
+ drop_model 
+------------
+ 
+(1 row)
+

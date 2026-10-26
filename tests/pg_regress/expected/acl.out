@@ -1,0 +1,89 @@
+-- Plain access control list: a user may act on an object only if a rule says so.
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+$$, 'acl');
+ create_model 
+--------------
+ 
+(1 row)
+
+select * from rbac.load_policy($$
+p, alice, data1, read
+p, bob, data2, write
+$$, 'acl');
+ ptype | added | removed | unchanged 
+-------+-------+---------+-----------
+ p     |     2 |       0 |         0
+(1 row)
+
+-- Point checks.
+select rbac.enforce(array['alice', 'data1', 'read'], 'acl');
+ enforce 
+---------
+ t
+(1 row)
+
+select rbac.enforce(array['alice', 'data1', 'write'], 'acl');
+ enforce 
+---------
+ f
+(1 row)
+
+select rbac.enforce(array['bob', 'data2', 'write'], 'acl');
+ enforce 
+---------
+ t
+(1 row)
+
+-- A NULL request field is denied.
+select rbac.enforce(array['alice', null, 'read'], 'acl');
+ enforce 
+---------
+ f
+(1 row)
+
+-- Set form: leave one field NULL to list the values that would be allowed.
+select * from rbac.enforce_set(array['alice', null, 'read'], 'acl');
+ enforce_set 
+-------------
+ data1
+(1 row)
+
+select * from rbac.enforce_set(array[null, 'data2', 'write'], 'acl');
+ enforce_set 
+-------------
+ bob
+(1 row)
+
+-- Rules round-trip as Casbin CSV.
+select rbac.export_policy('acl');
+     export_policy     
+-----------------------
+ p, alice, data1, read+
+ p, bob, data2, write +
+ 
+(1 row)
+
+-- The compiled form is readable for debugging.
+select jsonb_pretty(compiled -> 'templates' -> 'check') from rbac.model where name = 'acl';
+                                        jsonb_pretty                                         
+---------------------------------------------------------------------------------------------
+ {                                                                                          +
+     "deny": null,                                                                          +
+     "allow": "select 1 from rbac.rule_acl__p p where $1 = p.v0 and $2 = p.v1 and $3 = p.v2"+
+ }
+(1 row)
+
+select rbac.drop_model('acl');
+ drop_model 
+------------
+ 
+(1 row)
+
