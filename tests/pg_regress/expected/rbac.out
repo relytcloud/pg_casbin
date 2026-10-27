@@ -10,25 +10,62 @@ g = _, _
 e = some(where (p.eft == allow))
 [matchers]
 m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
-$$, 'rbac');
+$$, model => 'rbac');
  create_model 
 --------------
  
 (1 row)
 
-select * from rbac.load_policy($$
-p, reader, data, read
-p, writer, data, write
-p, admin, data, delete
-g, alice, reader
-g, alice, writer
-g, bob, reader
-g, cathy, admin
-$$, 'rbac');
- ptype | added | removed | unchanged 
--------+-------+---------+-----------
- p     |     3 |       0 |         0
- g     |     4 |       0 |         0
+-- Rule management follows Casbin's API; each call reports whether anything changed.
+select rbac.add_policy(array['reader', 'data', 'read'], model => 'rbac');
+ add_policy 
+------------
+ t
+(1 row)
+
+select rbac.add_policy(array['reader', 'data', 'read'], model => 'rbac');
+ add_policy 
+------------
+ f
+(1 row)
+
+select rbac.add_policies(array[
+  array['writer', 'data', 'write'],
+  array['admin', 'data', 'delete']], model => 'rbac');
+ add_policies 
+--------------
+ t
+(1 row)
+
+select rbac.add_roles(array[
+  array['alice', 'reader'],
+  array['alice', 'writer'],
+  array['bob', 'reader'],
+  array['cathy', 'admin']], model => 'rbac');
+ add_roles 
+-----------
+ t
+(1 row)
+
+select rbac.remove_policy(array['nobody', 'data', 'read'], model => 'rbac');
+ remove_policy 
+---------------
+ f
+(1 row)
+
+-- List and filter rules and role links with SQL.
+select p from rbac.get_policy('p', model => 'rbac') p where p->>'obj' = 'data' and p->>'act' <> 'delete';
+                        p                         
+--------------------------------------------------
+ {"act": "read", "obj": "data", "sub": "reader"}
+ {"act": "write", "obj": "data", "sub": "writer"}
+(2 rows)
+
+select r from rbac.get_role('g', model => 'rbac') r where r->>'member' = 'alice';
+                   r                   
+---------------------------------------
+ {"role": "reader", "member": "alice"}
+ {"role": "writer", "member": "alice"}
 (2 rows)
 
 -- The requests from Casbin's documentation.
@@ -45,22 +82,45 @@ from (values (array['alice', 'data', 'read']),
  {bob,data,write}    | f
 (4 rows)
 
--- Who may read data? Includes the roles themselves.
-select * from rbac.enforce_set(array[null, 'data', 'read'], 'rbac') order by 1;
- enforce_set 
--------------
- alice
- bob
- reader
-(3 rows)
+-- Rules that apply to alice through her roles.
+select p from rbac.get_policy('p', 'rbac') p where rbac.has_link('alice', p->>'sub', model => 'rbac');
+                        p                         
+--------------------------------------------------
+ {"act": "read", "obj": "data", "sub": "reader"}
+ {"act": "write", "obj": "data", "sub": "writer"}
+(2 rows)
 
--- A user and every role it reaches.
-select rbac.principals('alice', model => 'rbac');
-      principals       
------------------------
- {alice,reader,writer}
-(1 row)
+-- "The most relevant rows alice may write", restricted to two datasets (v stands in for a
+-- vector embedding).
+create table vec (datasource_id text, dataset_id text, v float8);
+insert into vec values ('data', 'ds1', 0.1), ('data', 'ds2', 0.2), ('logs', 'ds1', 0.3), ('data', 'ds3', 0.4);
+explain (costs off)
+select datasource_id, dataset_id from vec
+where rbac.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
+  and vec.dataset_id = any(array['ds1', 'ds2'])
+order by abs(vec.v - 0.15)
+limit 50;
+                                                                     QUERY PLAN                                                                      
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: (abs((v - '0.15'::double precision)))
+         ->  Seq Scan on vec
+               Filter: (rbac.enforce(ARRAY['alice'::text, datasource_id, 'write'::text], 'rbac'::text) AND (dataset_id = ANY ('{ds1,ds2}'::text[])))
+(5 rows)
 
+select datasource_id, dataset_id from vec
+where rbac.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
+  and vec.dataset_id = any(array['ds1', 'ds2'])
+order by abs(vec.v - 0.15)
+limit 50;
+ datasource_id | dataset_id 
+---------------+------------
+ data          | ds1
+ data          | ds2
+(2 rows)
+
+drop table vec;
 -- Casbin adapters write to the model's partition directly; the role closure follows.
 insert into rbac.rule_rbac (ptype, v0, v1) values ('g', 'dave', 'cathy');
 select rbac.enforce(array['dave', 'data', 'delete'], 'rbac');
@@ -80,40 +140,50 @@ select member, role, depth from rbac.role_closure where model = 'rbac' order by 
  dave   | cathy  |     1
 (6 rows)
 
--- Callers need no privileges on the rule tables.
-create role rbac_regress_user;
-set role rbac_regress_user;
-select has_table_privilege('rbac.rule', 'select');
- has_table_privilege 
----------------------
+-- update / remove_filtered / has.
+select rbac.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'rbac');
+ update_policy 
+---------------
+ t
+(1 row)
+
+select rbac.enforce(array['alice', 'data', 'append'], 'rbac');
+ enforce 
+---------
+ t
+(1 row)
+
+select rbac.remove_filtered_role(0, array['alice'], model => 'rbac');
+ remove_filtered_role 
+----------------------
+ t
+(1 row)
+
+select rbac.has_role(array['alice', 'reader'], model => 'rbac');
+ has_role 
+----------
  f
 (1 row)
 
+select rbac.enforce(array['alice', 'data', 'read'], 'rbac');
+ enforce 
+---------
+ f
+(1 row)
+
+-- Enforcing needs no privileges on the rule tables; reading rules does.
+create role rbac_regress_user;
+set role rbac_regress_user;
 select rbac.enforce(array['dave', 'data', 'delete'], 'rbac');
  enforce 
 ---------
  t
 (1 row)
 
+select count(*) from rbac.get_policy('p', 'rbac');
+ERROR:  permission denied for table rule
 reset role;
 drop role rbac_regress_user;
--- 'replace' removes rules missing from the new policy; dry_run only reports.
-select * from rbac.load_policy($$
-p, reader, data, read
-g, bob, reader
-$$, 'rbac', mode => 'replace', dry_run => true);
- ptype | added | removed | unchanged 
--------+-------+---------+-----------
- p     |     0 |       2 |         1
- g     |     0 |       4 |         1
-(2 rows)
-
-select count(*) from rbac.rule where model = 'rbac';
- count 
--------
-     8
-(1 row)
-
 select rbac.drop_model('rbac');
  drop_model 
 ------------

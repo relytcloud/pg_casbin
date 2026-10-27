@@ -73,16 +73,27 @@ select rbac.create_model(conf, 'err') from rbac.model where name = 'err';
 ERROR:  model "err" already exists
 select rbac.enforce(array['alice', 'data'], 'err');
 ERROR:  model "err" expects 3 request fields, got 2
-select * from rbac.enforce_set(array['alice', 'data', 'read'], 'err');
-ERROR:  exactly one request field must be NULL
-select * from rbac.enforce_set(array[null, null, 'read'], 'err');
-ERROR:  exactly one request field must be NULL
-select * from rbac.load_policy('g, alice, admin', 'err');
-ERROR:  line 1: unknown policy type g
-select * from rbac.load_policy('p, a, b, c, d', 'err');
-ERROR:  line 1: p takes 1 to 3 fields, got 4
-select * from rbac.load_policy('p, a, b, c', 'err', mode => 'upsert');
-ERROR:  mode must be 'merge' or 'replace'
+-- Rules are checked against the model's definitions.
+select rbac.add_policy(array['alice', 'data', 'read'], 'g', 'err');
+ERROR:  model "err" has no rule type "g"
+select rbac.add_role(array['alice', 'admin'], 'g', 'err');
+ERROR:  model "err" has no rule type "g"
+select rbac.add_policy(array['alice', 'data', 'read', 'extra'], model => 'err');
+ERROR:  p rules take 1 to 3 fields, got 4
+select rbac.add_policy(array['alice', null, 'read'], model => 'err');
+ERROR:  rule fields must not be NULL
+select rbac.remove_filtered_policy(2, array['read', 'x'], model => 'err');
+ERROR:  field_index 2 with 2 values is out of range for p (3 fields)
+select rbac.add_policy(array['alice', 'data', 'read'], model => 'missing');
+ERROR:  model "missing" does not exist
+select rbac.add_policy(array['alice', 'data', 'read'], model => 'err');
+ add_policy 
+------------
+ t
+(1 row)
+
+select p from rbac.get_policy('p', 'err') p where p->>'subject' = 'alice';
+ERROR:  rule has no field "subject"; its fields are: sub, obj, act
 insert into rbac.rule (model, ptype, v0) values ('err', 'g', 'alice');
 ERROR:  no partition of relation "rule_err" found for row
 select rbac.drop_model('err');

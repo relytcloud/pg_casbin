@@ -10,10 +10,9 @@ e = some(where (p.eft == allow))
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'acl');
 
-select * from rbac.load_policy($$
-p, alice, data1, read
-p, bob, data2, write
-$$, 'acl');
+select rbac.add_policies(array[
+  array['alice', 'data1', 'read'],
+  array['bob', 'data2', 'write']], model => 'acl');
 
 -- Point checks.
 select rbac.enforce(array['alice', 'data1', 'read'], 'acl');
@@ -23,14 +22,11 @@ select rbac.enforce(array['bob', 'data2', 'write'], 'acl');
 -- A NULL request field is denied.
 select rbac.enforce(array['alice', null, 'read'], 'acl');
 
--- Set form: leave one field NULL to list the values that would be allowed.
-select * from rbac.enforce_set(array['alice', null, 'read'], 'acl');
-select * from rbac.enforce_set(array[null, 'data2', 'write'], 'acl');
-
--- Rules round-trip as Casbin CSV.
-select rbac.export_policy('acl');
+-- Rules are JSON objects keyed by field name; filter them with plain SQL.
+select p from rbac.get_policy('p', 'acl') p;
+select p->>'obj' as obj from rbac.get_policy('p', 'acl') p where p->>'sub' = 'alice';
 
 -- The compiled form is readable for debugging.
-select jsonb_pretty(compiled -> 'templates' -> 'check') from rbac.model where name = 'acl';
+select compiled -> 'templates' ->> 'check' from rbac.model where name = 'acl';
 
 select rbac.drop_model('acl');

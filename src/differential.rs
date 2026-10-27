@@ -1,4 +1,5 @@
-//! Differential tests: rbac.enforce / rbac.enforce_set against casbin-rs on the same model and policy.
+//! Differential tests: rbac.enforce against casbin-rs and casbin-go on the same model and policy,
+//! plus the rule management API.
 
 use pgrx::prelude::*;
 
@@ -7,7 +8,6 @@ mod tests {
     use casbin::function_map::key_match;
     use casbin::{CoreApi, DefaultModel, Enforcer, StringAdapter};
     use pgrx::prelude::*;
-    use std::collections::BTreeSet;
 
     const ACL: &str = "
 [request_definition]
@@ -98,15 +98,6 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
             .unwrap()
     }
 
-    fn pg_set(model: &str, req: &[Option<&str>]) -> BTreeSet<String> {
-        Spi::connect(|c| {
-            c.select(&format!("select v from rbac.enforce_set({}, '{model}') v", array(req)), None, &[])
-                .unwrap()
-                .map(|r| r.get::<String>(1).unwrap().unwrap())
-                .collect()
-        })
-    }
-
     fn cartesian<'a>(domains: &[&[&'a str]]) -> Vec<Vec<&'a str>> {
         domains.iter().fold(vec![vec![]], |acc, d| {
             acc.iter()
@@ -131,29 +122,68 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
             lit(wildcard)
         ))
         .unwrap();
-        Spi::run(&format!("select * from rbac.load_policy($p${policy}$p$, '{name}')")).unwrap();
+        load(name, policy);
     }
 
-    /// Indexes of request fields the model can enumerate with enforce_set.
-    fn invertible(name: &str) -> Vec<usize> {
-        Spi::connect(|c| {
-            c.select(
-                "select (array_position(array(select jsonb_array_elements_text(compiled->'request')), f) - 1)::int8 \
-                 from rbac.model, jsonb_array_elements_text(compiled->'invertible') f where name = $1",
-                None,
-                &[name.into()],
-            )
-            .unwrap()
-            .map(|r| r.get::<i64>(1).unwrap().unwrap() as usize)
-            .collect()
-        })
+    /// Splits a policy line the way Casbin's CSV loader does.
+    fn parse_csv_line(line: &str) -> Option<Vec<String>> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let finish = |f: &str| {
+            let f = f.trim();
+            if f.len() >= 2 && f.starts_with('"') && f.ends_with('"') {
+                f[1..f.len() - 1].to_owned()
+            } else {
+                f.to_owned()
+            }
+        };
+        let (mut fields, mut cur, mut quoted) = (vec![], String::new(), false);
+        for ch in line.chars() {
+            match ch {
+                ',' if !quoted => fields.push(finish(&std::mem::take(&mut cur))),
+                '"' => {
+                    quoted = !quoted;
+                    cur.push(ch);
+                }
+                _ => cur.push(ch),
+            }
+        }
+        fields.push(finish(&cur));
+        Some(fields)
     }
 
-    /// Checks `enforce` on every request in the cartesian product of `domains`, and the set
-    /// form for every field the model can enumerate: it must contain exactly the allowed values
-    /// of that field's domain, and anything else it returns must be allowed too.
+    /// Adds a Casbin policy file through rbac.add_policies / rbac.add_roles, one call per
+    /// rule type, keeping file order (it decides priority ties).
+    fn load(name: &str, policy: &str) {
+        let mut groups: Vec<(String, Vec<Vec<String>>)> = vec![];
+        for fields in policy.lines().filter_map(parse_csv_line) {
+            let (ptype, rule) = fields.split_first().unwrap();
+            match groups.iter_mut().find(|g| g.0 == *ptype) {
+                Some(g) => g.1.push(rule.to_vec()),
+                None => groups.push((ptype.clone(), vec![rule.to_vec()])),
+            }
+        }
+        for (ptype, rules) in groups {
+            let width = rules.iter().map(Vec::len).max().unwrap();
+            let rows: Vec<String> = rules
+                .into_iter()
+                .map(|mut r| {
+                    r.resize(width, String::new());
+                    let vals: Vec<String> = r.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect();
+                    format!("array[{}]", vals.join(", "))
+                })
+                .collect();
+            let f = if ptype.starts_with('g') { "add_roles" } else { "add_policies" };
+            let sql = format!("select rbac.{f}(array[{}]::text[], '{ptype}', '{name}')", rows.join(", "));
+            assert_eq!(Spi::get_one::<bool>(&sql).unwrap(), Some(true), "{ptype} rules of {name} were not added");
+        }
+    }
+
+    /// Checks `enforce` against casbin-rs on every request in the cartesian product of `domains`.
     fn differential(name: &str, conf: &str, policy: &str, domains: &[&[&str]]) {
-        differential_with(name, conf, policy, domains, true, None);
+        differential_with(name, conf, policy, domains, None);
     }
 
     fn differential_with(
@@ -161,7 +191,6 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         conf: &str,
         policy: &str,
         domains: &[&[&str]],
-        sets: bool,
         wildcard: Option<&str>,
     ) {
         setup_with(name, conf, policy, wildcard);
@@ -170,26 +199,6 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         let owned = |req: &[&str]| -> Vec<String> { req.iter().map(|s| s.to_string()).collect() };
         for req in cartesian(domains) {
             assert_eq!(pg_enforce(name, &req), allowed(owned(&req)), "enforce {req:?}");
-        }
-        for hole in invertible(name).into_iter().filter(|_| sets) {
-            let mut rest = domains.to_vec();
-            rest.remove(hole);
-            for others in cartesian(&rest) {
-                let with = |v: &str| {
-                    let mut r = owned(&others);
-                    r.insert(hole, v.to_owned());
-                    r
-                };
-                let mut req: Vec<Option<&str>> = others.iter().map(|v| Some(*v)).collect();
-                req.insert(hole, None);
-                let got = pg_set(name, &req);
-                for v in domains[hole] {
-                    assert_eq!(got.contains(*v), allowed(with(v)), "enforce_set {req:?} value {v}");
-                }
-                for v in &got {
-                    assert!(allowed(with(v)), "enforce_set {req:?} returned disallowed {v}");
-                }
-            }
         }
     }
 
@@ -275,7 +284,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn matcher_without_policy_rules() {
         let conf = ACL.replace("&& r.act == p.act", "&& r.act == p.act || r.sub == \"root\"");
         differential("nopol", &conf, "", &[&["root", "alice", ""], &["data1", ""], &["read", ""]]);
-        Spi::run("select rbac.load_policy('p, alice, data1, read', 'nopol')").unwrap();
+        Spi::run("select rbac.add_policy(array['alice', 'data1', 'read'], model => 'nopol')").unwrap();
         assert!(pg_enforce("nopol", &["alice", "data1", "read"]));
         assert!(!pg_enforce("nopol", &["", "", ""]));
     }
@@ -367,11 +376,9 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         let policy = format!("p, u14, data, read\n{}", chain.join("\n"));
         let subs: Vec<String> = (5..=14).map(|i| format!("u{i}")).collect();
         let subs: Vec<&str> = subs.iter().map(String::as_str).collect();
-        differential_with("chain", RBAC, &policy, &[&subs, &["data"], &["read"]], false, None);
+        differential_with("chain", RBAC, &policy, &[&subs, &["data"], &["read"]], None);
         assert!(pg_enforce("chain", &["u4", "data", "read"]));
         assert!(!pg_enforce("chain", &["u3", "data", "read"]));
-        let want: BTreeSet<String> = (4..=14).map(|i| format!("u{i}")).collect();
-        assert_eq!(pg_set("chain", &[None, Some("data"), Some("read")]), want);
     }
 
     #[pg_test]
@@ -394,39 +401,92 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         Spi::run("reset role").unwrap();
     }
 
-    #[pg_test]
-    fn principals_and_export() {
-        setup("pr", RBAC, "p, reader, data, read\ng, alice, reader\ng, reader, staff");
-        let p: Vec<String> = Spi::get_one("select rbac.principals('alice', model => 'pr')").unwrap().unwrap();
-        assert_eq!(p, ["alice", "reader", "staff"]);
-        let csv: String = Spi::get_one("select rbac.export_policy('pr')").unwrap().unwrap();
-        assert_eq!(csv, "p, reader, data, read\ng, alice, reader\ng, reader, staff\n");
+    fn bools(sql: &str) -> bool {
+        Spi::get_one::<bool>(sql).unwrap().unwrap()
+    }
+
+    fn texts(sql: &str) -> Vec<String> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
     }
 
     #[pg_test]
-    fn load_policy_replace_and_dry_run() {
-        setup("lp", RBAC, "p, reader, data, read\ng, alice, reader");
-        let counts = |sql: &str| -> Vec<(String, i64, i64, i64)> {
-            Spi::connect(|c| {
-                c.select(sql, None, &[])
-                    .unwrap()
-                    .map(|r| {
-                        (
-                            r.get::<String>(1).unwrap().unwrap(),
-                            r.get::<i64>(2).unwrap().unwrap(),
-                            r.get::<i64>(3).unwrap().unwrap(),
-                            r.get::<i64>(4).unwrap().unwrap(),
-                        )
-                    })
-                    .collect()
-            })
-        };
-        let q = "select * from rbac.load_policy('p, reader, data, read\ng, bob, reader', 'lp', 'replace', true)";
-        assert_eq!(counts(q), [("p".into(), 0, 0, 1), ("g".into(), 1, 1, 0)]);
-        assert!(pg_enforce("lp", &["alice", "data", "read"]));
-        Spi::run(&q.replace("true)", "false)")).unwrap();
-        assert!(!pg_enforce("lp", &["alice", "data", "read"]));
-        assert!(pg_enforce("lp", &["bob", "data", "read"]));
+    fn management_api() {
+        setup("mgmt", RBAC, "");
+        assert!(bools("select rbac.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"));
+        assert!(!bools("select rbac.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"));
+        // AddPolicies adds nothing if any rule already exists.
+        assert!(!bools(
+            "select rbac.add_policies(array[array['writer', 'data', 'write'], array['reader', 'data', 'read']], model => 'mgmt')"
+        ));
+        assert!(!bools("select rbac.has_policy(array['writer', 'data', 'write'], model => 'mgmt')"));
+        assert!(bools(
+            "select rbac.add_policies(array[array['writer', 'data', 'write'], array['writer', 'logs', 'write']], model => 'mgmt')"
+        ));
+        assert!(bools("select rbac.add_role(array['alice', 'writer'], model => 'mgmt')"));
+        assert!(pg_enforce("mgmt", &["alice", "data", "write"]));
+        assert!(bools(
+            "select rbac.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'mgmt')"
+        ));
+        assert!(!pg_enforce("mgmt", &["alice", "data", "write"]));
+        assert!(pg_enforce("mgmt", &["alice", "data", "append"]));
+        assert!(bools("select rbac.remove_filtered_policy(0, array['writer'], model => 'mgmt')"));
+        assert!(!bools("select rbac.remove_policy(array['nobody', 'x', 'y'], model => 'mgmt')"));
+        assert!(bools("select rbac.remove_role(array['alice', 'writer'], model => 'mgmt')"));
+        assert!(!bools("select rbac.has_role(array['alice', 'writer'], model => 'mgmt')"));
+        // '' in field_values matches any value.
+        assert!(bools(
+            "select rbac.add_policies(array[array['bob', 'a', 'read'], array['bob', 'b', 'read'], array['bob', 'b', 'write']], model => 'mgmt')"
+        ));
+        assert!(bools("select rbac.remove_filtered_policy(0, array['bob', '', 'read'], model => 'mgmt')"));
+        assert_eq!(
+            texts("select p::text from rbac.get_policy('p', 'mgmt') p"),
+            [r#"{"act": "read", "obj": "data", "sub": "reader"}"#, r#"{"act": "write", "obj": "b", "sub": "bob"}"#]
+        );
+    }
+
+    #[pg_test]
+    fn has_link_and_get_role() {
+        setup_with(
+            "hl",
+            TENANT,
+            "g, user_b, ag::pkg_manage, t1\ng, ag::pkg_manage, ag::pkg_write, *\ng, ag::pkg_write, ag::pkg_read, *",
+            Some("*"),
+        );
+        assert!(bools("select rbac.has_link('user_b', 'ag::pkg_read', 't1', model => 'hl')"));
+        assert!(!bools("select rbac.has_link('user_b', 'ag::pkg_read', 't2', model => 'hl')"));
+        assert!(bools("select rbac.has_link('nobody', 'nobody', model => 'hl')"));
+        assert_eq!(
+            texts("select r::text from rbac.get_role(model => 'hl') r where r->>'member' = 'user_b'"),
+            [r#"{"dom": "t1", "role": "ag::pkg_manage", "member": "user_b"}"#]
+        );
+    }
+
+    #[pg_test]
+    fn get_policy_filters_reach_rule_columns() {
+        setup(
+            "gp",
+            RBAC_DOM,
+            "p, admin, d1, data, read, allow\np, admin, d1, data, write, allow\np, admin, d2, data, read, allow\np, alice, d1, data, read, deny",
+        );
+        let q = "select p::text from rbac.get_policy('p', 'gp') p \
+                 where p->>'sub' = 'admin' and p @> '{\"dom\": \"d1\", \"act\": \"read\"}'";
+        let plan = texts(&format!("explain (costs off) {q}")).join("\n");
+        assert!(!plan.contains("Function Scan") && plan.contains("rule_gp__p"), "{plan}");
+        for cond in ["v0 = 'admin'", "v1 = 'd1'", "v3 = 'read'"] {
+            assert!(plan.contains(cond), "missing {cond}:\n{plan}");
+        }
+        // Same rows as the plain SQL function, which a non-constant argument keeps.
+        let plain = q.replace("'gp')", "'gp' || '')");
+        assert!(texts(&format!("explain (costs off) {plain}")).join("\n").contains("jsonb_object"));
+        assert_eq!(texts(q), texts(&plain));
+        assert_eq!(texts(q), [r#"{"act": "read", "dom": "d1", "eft": "allow", "obj": "data", "sub": "admin"}"#]);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "rule has no field \"suub\"")]
+    fn get_policy_rejects_unknown_fields() {
+        setup("gpx", RBAC, "p, reader, data, read");
+        texts("select p::text from rbac.get_policy('p', 'gpx') p where p->>'suub' = 'x'");
     }
 
     #[pg_test]
@@ -468,7 +528,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     #[pg_test]
     fn default_model() {
         Spi::run(&format!("select rbac.create_model($c${ACL}$c$)")).unwrap();
-        Spi::run("select rbac.load_policy('p, alice, data1, read')").unwrap();
+        Spi::run("select rbac.add_policy(array['alice', 'data1', 'read'])").unwrap();
         assert_eq!(Spi::get_one::<bool>("select rbac.enforce(array['alice', 'data1', 'read'])").unwrap(), Some(true));
         Spi::run("select rbac.drop_model('default')").unwrap();
         assert_eq!(Spi::get_one::<i64>("select count(*) from pg_class where relname like 'rule_default%'").unwrap(), Some(0));
@@ -514,7 +574,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
                 &["doc:public", "doc:private", "drive:x", "drive:", "drive", "other"],
                 &["read", "write"],
             ],
-            true,
             Some("*"),
         );
     }
@@ -550,7 +609,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
 
     fn replay_sample(name: &str, conf: &str, dump: &str) {
         let rows: Vec<Vec<String>> =
-            dump.lines().skip(1).filter_map(crate::policy::parse_csv_line).collect();
+            dump.lines().skip(1).filter_map(parse_csv_line).collect();
         Spi::run(&format!("select rbac.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')")).unwrap();
         let col = |i: usize| -> Vec<String> { rows.iter().map(|r| r[i].clone()).collect() };
         let ids: Vec<i64> = rows.iter().map(|r| r[0].parse().unwrap()).collect();
@@ -596,15 +655,9 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let tenants: Vec<&str> = user_tenants.iter().map(|t| t.1).collect();
         let concrete: Vec<String> = of("p").map(|r| r[4].replace('*', "zz-test")).collect();
         let acts: Vec<&str> = of("p").map(|r| r[5].as_str()).filter(|a| *a != "*").chain(["nope"]).collect();
-        let mut subjects: Vec<&str> = user_tenants.iter().map(|t| t.0).collect();
-        subjects.extend(of("p").map(|r| r[2].as_str()));
-        subjects.sort();
-        subjects.dedup();
-
         let mut rng = Rng(0x9e3779b97f4a7c15);
         let (mut checked, mut granted) = (0, 0);
-        let mut set_probes = vec![];
-        for (k, (user, tenant)) in user_tenants.iter().enumerate().step_by(2) {
+        for (user, tenant) in user_tenants.iter().step_by(2) {
             for j in 0..15 {
                 let tenant = if j % 10 == 9 { rng.pick(&tenants) } else { tenant };
                 let req = [*user, *tenant, rng.pick(&concrete).as_str(), *rng.pick(&acts)];
@@ -612,21 +665,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
                 assert_eq!(pg_enforce(name, &req), want, "{name}: enforce {req:?}");
                 checked += 1;
                 granted += want as usize;
-                if want && k % 40 == 0 && j == 0 {
-                    set_probes.push((req[1], req[2], req[3]));
-                }
             }
         }
         assert!(granted > 0 && granted < checked, "{name}: {granted}/{checked} granted");
-
-        for (tenant, obj, act) in set_probes {
-            let got = pg_set(name, &[None, Some(tenant), Some(obj), Some(act)]);
-            for s in &subjects {
-                assert_eq!(got.contains(*s), allowed(&[s, tenant, obj, act]), "{name}: enforce_set {s} {tenant} {obj} {act}");
-            }
-            for s in &got {
-                assert!(allowed(&[s, tenant, obj, act]), "{name}: enforce_set returned disallowed {s}");
-            }
-        }
     }
 }

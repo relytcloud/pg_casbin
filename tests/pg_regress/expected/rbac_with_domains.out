@@ -18,34 +18,43 @@ $$, 'kb');
  
 (1 row)
 
-select * from rbac.load_policy($$
-p, admin, t1, ds_all, read, allow
-p, team_ml, t1, ds_sales, read, allow
-p, bob, t1, src2, read, deny
-p, carol, t2, ds_hr, read, allow
-g, alice, admin, t1
-g, bob, team_ml, t1
-g, carol, admin, t2
-g2, src1, ds_sales
-g2, src2, ds_sales
-g2, src3, ds_hr
-g2, ds_sales, ds_all
-g2, ds_hr, ds_all
-$$, 'kb');
- ptype | added | removed | unchanged 
--------+-------+---------+-----------
- p     |     4 |       0 |         0
- g     |     3 |       0 |         0
- g2    |     5 |       0 |         0
-(3 rows)
+select rbac.add_policies(array[
+  array['admin', 't1', 'ds_all', 'read', 'allow'],
+  array['team_ml', 't1', 'ds_sales', 'read', 'allow'],
+  array['bob', 't1', 'src2', 'read', 'deny'],
+  array['carol', 't2', 'ds_hr', 'read', 'allow']], model => 'kb');
+ add_policies 
+--------------
+ t
+(1 row)
+
+select rbac.add_roles(array[
+  array['alice', 'admin', 't1'],
+  array['bob', 'team_ml', 't1'],
+  array['carol', 'admin', 't2']], model => 'kb');
+ add_roles 
+-----------
+ t
+(1 row)
+
+select rbac.add_roles(array[
+  array['src1', 'ds_sales'],
+  array['src2', 'ds_sales'],
+  array['src3', 'ds_hr'],
+  array['ds_sales', 'ds_all'],
+  array['ds_hr', 'ds_all']], 'g2', 'kb');
+ add_roles 
+-----------
+ t
+(1 row)
 
 create table datasource (id text primary key, emb float8);
 insert into datasource values ('src1', 0.1), ('src2', 0.2), ('src3', 0.3), ('src4', 0.4);
 -- Roles are scoped to a tenant: carol is admin in t2 only.
-select rbac.principals('alice', 't1', 'kb'), rbac.principals('carol', 't1', 'kb');
-  principals   | principals 
----------------+------------
- {alice,admin} | {carol}
+select rbac.has_link('carol', 'admin', 't2', model => 'kb'), rbac.has_link('carol', 'admin', 't1', model => 'kb');
+ has_link | has_link 
+----------+----------
+ t        | f
 (1 row)
 
 -- Datasources each user may read in a tenant; src4 belongs to no dataset.
@@ -72,27 +81,23 @@ limit 2;
  src1
 (1 row)
 
--- The same filter in set form. The set also contains granted dataset names.
-select * from rbac.enforce_set(array['alice', 't1', null, 'read'], 'kb') order by 1;
- enforce_set 
--------------
- ds_all
- ds_hr
- ds_sales
+-- Rules in t1 that apply to bob through his roles, including the deny.
+select p from rbac.get_policy('p', 'kb') p
+where p @> '{"dom": "t1"}' and rbac.has_link('bob', p->>'sub', 't1', model => 'kb');
+                                         p                                         
+-----------------------------------------------------------------------------------
+ {"act": "read", "dom": "t1", "eft": "allow", "obj": "ds_sales", "sub": "team_ml"}
+ {"act": "read", "dom": "t1", "eft": "deny", "obj": "src2", "sub": "bob"}
+(2 rows)
+
+-- Datasources inside a dataset, via the g2 role links.
+select ds.id from datasource ds where rbac.has_link(ds.id, 'ds_all', gtype => 'g2', model => 'kb') order by 1;
+  id  
+------
  src1
  src2
  src3
-(6 rows)
-
-select id from datasource ds
-where ds.id in (select rbac.enforce_set(array['alice', 't1', null, 'read'], 'kb'))
-order by abs(ds.emb - 0.22)
-limit 2;
-  id  
-------
- src2
- src3
-(2 rows)
+(3 rows)
 
 drop table datasource;
 select rbac.drop_model('kb');

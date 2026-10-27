@@ -22,23 +22,23 @@ e = priority(p.eft) || deny
 m = (r.tenant == p.tenant || p.tenant == "*") && (r.act == p.act || p.act == "*") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant)
 $$, 'saas', role_domain_wildcard => '*');
 
-select * from rbac.load_policy($$
-p, alice, t1, doc:*, read, deny, 1
-p, tenant_admin, *, doc:*, *, allow, 10
-p, tenant_member, *, doc:public, read, allow, 20
-p, ag::pkg_read, *, drive:*, read, allow, 20
-p, ag::pkg_write, *, drive:*, write, allow, 20
-p2, alice, t1, boundary
-g, alice, tenant_admin, t1
-g, bob, tenant_member, t1
-g, bob, ag::pkg_write, t1
-g, carol, tenant_admin, t2
-g, ag::pkg_manage, ag::pkg_write, *
-g, ag::pkg_write, ag::pkg_read, *
-$$, 'saas');
+select rbac.add_policies(array[
+  array['alice', 't1', 'doc:*', 'read', 'deny', '1'],
+  array['tenant_admin', '*', 'doc:*', '*', 'allow', '10'],
+  array['tenant_member', '*', 'doc:public', 'read', 'allow', '20'],
+  array['ag::pkg_read', '*', 'drive:*', 'read', 'allow', '20'],
+  array['ag::pkg_write', '*', 'drive:*', 'write', 'allow', '20']], model => 'saas');
+select rbac.add_policy(array['alice', 't1', 'boundary'], 'p2', 'saas');
+select rbac.add_roles(array[
+  array['alice', 'tenant_admin', 't1'],
+  array['bob', 'tenant_member', 't1'],
+  array['bob', 'ag::pkg_write', 't1'],
+  array['carol', 'tenant_admin', 't2'],
+  array['ag::pkg_manage', 'ag::pkg_write', '*'],
+  array['ag::pkg_write', 'ag::pkg_read', '*']], model => 'saas');
 
 -- Package roles reached through the shared '*' hierarchy.
-select rbac.principals('bob', 't1', 'saas');
+select rbac.has_link('bob', 'ag::pkg_read', 't1', model => 'saas'), rbac.has_link('bob', 'ag::pkg_read', 't2', model => 'saas');
 
 select r, rbac.enforce(r, 'saas')
 from (values
@@ -54,10 +54,11 @@ from (values
   (array['bob', 't1', 'drive', 'read']),
   (array['bob', 't2', 'drive:item-42', 'read'])) v(r);
 
--- Who may read drive:item-42 in t1? Tenant, object and action can be '*' or patterns,
--- so only the subject can be enumerated.
-select * from rbac.enforce_set(array[null, 't1', 'drive:item-42', 'read'], 'saas') order by 1;
-select compiled -> 'invertible' from rbac.model where name = 'saas';
+-- Read rules that may grant bob drive access in t1: tenant and action can be '*' and objects are
+-- prefix patterns, so match them the way the model does.
+select p from rbac.get_policy('p', 'saas') p
+where p->>'tenant' in ('t1', '*') and p->>'act' in ('read', '*') and p->>'obj' like 'drive:%'
+  and rbac.has_link('bob', p->>'sub', 't1', model => 'saas');
 
 select ptype, count(*) from rbac.rule where model = 'saas' group by ptype order by ptype;
 

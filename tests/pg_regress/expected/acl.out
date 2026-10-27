@@ -14,13 +14,12 @@ $$, 'acl');
  
 (1 row)
 
-select * from rbac.load_policy($$
-p, alice, data1, read
-p, bob, data2, write
-$$, 'acl');
- ptype | added | removed | unchanged 
--------+-------+---------+-----------
- p     |     2 |       0 |         0
+select rbac.add_policies(array[
+  array['alice', 'data1', 'read'],
+  array['bob', 'data2', 'write']], model => 'acl');
+ add_policies 
+--------------
+ t
 (1 row)
 
 -- Point checks.
@@ -49,33 +48,25 @@ select rbac.enforce(array['alice', null, 'read'], 'acl');
  f
 (1 row)
 
--- Set form: leave one field NULL to list the values that would be allowed.
-select * from rbac.enforce_set(array['alice', null, 'read'], 'acl');
- enforce_set 
--------------
+-- Rules are JSON objects keyed by field name; filter them with plain SQL.
+select p from rbac.get_policy('p', 'acl') p;
+                        p                        
+-------------------------------------------------
+ {"act": "read", "obj": "data1", "sub": "alice"}
+ {"act": "write", "obj": "data2", "sub": "bob"}
+(2 rows)
+
+select p->>'obj' as obj from rbac.get_policy('p', 'acl') p where p->>'sub' = 'alice';
+  obj  
+-------
  data1
 (1 row)
 
-select * from rbac.enforce_set(array[null, 'data2', 'write'], 'acl');
- enforce_set 
--------------
- bob
-(1 row)
-
--- Rules round-trip as Casbin CSV.
-select rbac.export_policy('acl');
-     export_policy     
------------------------
- p, alice, data1, read+
- p, bob, data2, write +
- 
-(1 row)
-
 -- The compiled form is readable for debugging.
-select jsonb_pretty(compiled -> 'templates' -> 'check') from rbac.model where name = 'acl';
-                                                                                                      jsonb_pretty                                                                                                       
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- "select case when exists (select 1 from rbac.rule_acl__p) then (select exists (select 1 from rbac.rule_acl__p p where (($1 = p.v0) and ($2 = p.v1) and ($3 = p.v2)))) else (($1 = '') and ($2 = '') and ($3 = '')) end"
+select compiled -> 'templates' ->> 'check' from rbac.model where name = 'acl';
+                                                                                                       ?column?                                                                                                        
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ select case when exists (select 1 from rbac.rule_acl__p) then (select exists (select 1 from rbac.rule_acl__p p where (($1 = p.v0) and ($2 = p.v1) and ($3 = p.v2)))) else (($1 = '') and ($2 = '') and ($3 = '')) end
 (1 row)
 
 select rbac.drop_model('acl');

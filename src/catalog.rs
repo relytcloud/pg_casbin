@@ -127,55 +127,38 @@ pub fn model(name: &str) -> Rc<Loaded> {
     }
     let c = Spi::connect(|client| load_compiled(client, name))
         .unwrap_or_else(|| error!("model \"{name}\" does not exist"));
-    let m = Rc::new(Loaded { c, stmts: RefCell::new(HashMap::new()) });
+    let m = Rc::new(Loaded { c, check: RefCell::new(None) });
     MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
     m
 }
 
 pub struct Loaded {
     pub c: Compiled,
-    /// Prepared check (None) and set-form (Some(field)) statements.
-    stmts: RefCell<HashMap<Option<usize>, Rc<OwnedPreparedStatement>>>,
+    check: RefCell<Option<Rc<OwnedPreparedStatement>>>,
 }
 
 impl Loaded {
-    fn sql(&self, hole: Option<usize>) -> &str {
-        match hole {
-            None => &self.c.templates.check,
-            Some(h) => &self.c.templates.set[&self.c.request[h]],
-        }
-    }
-
-    fn stmt(&self, client: &SpiClient, hole: Option<usize>) -> Rc<OwnedPreparedStatement> {
-        if let Some(s) = self.stmts.borrow().get(&hole) {
-            return s.clone();
-        }
-        let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.c.request.len()];
-        let s = Rc::new(client.prepare(self.sql(hole), &types).or_error().keep());
-        self.stmts.borrow_mut().insert(hole, s.clone());
-        s
-    }
-
     pub fn check(&self, request: &[&str]) -> bool {
         Spi::connect(|client| {
+            let stmt = self.check.borrow().clone();
+            let stmt = match stmt {
+                Some(s) => s,
+                None => {
+                    let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.c.request.len()];
+                    let s = Rc::new(client.prepare(self.c.templates.check.as_str(), &types)?.keep());
+                    *self.check.borrow_mut() = Some(s.clone());
+                    s
+                }
+            };
             let args: Vec<DatumWithOid> = request.iter().map(|v| (*v).into()).collect();
-            client
-                .select(&*self.stmt(client, None), Some(1), &args)?
-                .first()
-                .get_one::<bool>()
+            client.select(&*stmt, Some(1), &args)?.first().get_one::<bool>()
         })
         .or_error()
         .unwrap_or(false)
     }
+}
 
-    pub fn set(&self, request: &[Option<&str>], hole: usize) -> Vec<String> {
-        Spi::connect(|client| {
-            let args: Vec<DatumWithOid> = request.iter().map(|v| (*v).into()).collect();
-            client
-                .select(&*self.stmt(client, Some(hole)), None, &args)?
-                .map(|row| row.get::<String>(1).map(|v| v.unwrap_or_default()))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .or_error()
-    }
+/// Field names of rule type `ptype`, or None if the model or type does not exist.
+pub fn fields(model: &str, ptype: &str) -> Option<Vec<String>> {
+    Spi::connect(|client| load_compiled(client, model))?.fields.get(ptype).cloned()
 }

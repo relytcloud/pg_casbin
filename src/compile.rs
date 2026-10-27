@@ -1,6 +1,6 @@
 //! Compiles a Casbin model into SQL templates over the model's rule/closure partitions.
 
-use crate::translate::{self, conjuncts, equality, operand, role_call, unescape, Operand, Translator};
+use crate::translate::{self, equality, operand, unescape, Operand, Translator};
 use casbin::{DefaultModel, Model};
 use rhai::Expr;
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,9 @@ pub struct Compiled {
     pub request: Vec<String>,
     /// Fields of the enforced policy type `p`; field i is stored in column v{i}.
     pub policy: Vec<String>,
-    /// Other policy types (p2, ...) -> arity; stored but not enforced.
-    pub stored: BTreeMap<String, usize>,
+    /// Field names of every policy type and role definition (`member, role[, dom]`);
+    /// field i is stored in column v{i}. Only `p` is enforced; p2, ... are stored.
+    pub fields: BTreeMap<String, Vec<String>>,
     /// Role definition name -> arity (2, or 3 with domain).
     pub roles: BTreeMap<String, usize>,
     /// Role links in this domain apply in every domain.
@@ -24,7 +25,6 @@ pub struct Compiled {
     /// Matcher as escaped by casbin-rs (`r.sub` -> `r_sub`); parsed again with `translate::parse`.
     pub matcher: String,
     pub max_hierarchy_level: i32,
-    pub invertible: Vec<String>,
     pub templates: Templates,
 }
 
@@ -42,22 +42,18 @@ pub enum Effect {
 pub struct Templates {
     /// Returns one boolean; request fields are bound to $1..$n.
     pub check: String,
-    /// Keyed by the request field left open; returns the allowed values as column `v`.
-    pub set: BTreeMap<String, String>,
 }
 
 impl Compiled {
+    /// Policy types (p first) followed by role definitions.
     pub fn ptypes(&self) -> impl Iterator<Item = &str> {
-        std::iter::once("p")
-            .chain(self.stored.keys().map(String::as_str))
-            .chain(self.roles.keys().map(String::as_str))
+        let policies = self.fields.keys().filter(|t| !self.roles.contains_key(*t));
+        let (p, rest): (Vec<_>, Vec<_>) = policies.partition(|t| *t == "p");
+        p.into_iter().chain(rest).chain(self.roles.keys()).map(String::as_str)
     }
 
     pub fn arity(&self, ptype: &str) -> Option<usize> {
-        match ptype {
-            "p" => Some(self.policy.len()),
-            t => self.stored.get(t).or_else(|| self.roles.get(t)).copied(),
-        }
+        self.fields.get(ptype).map(Vec::len)
     }
 
     /// The wildcard domain, if role definition `g` is domain-scoped and one is configured.
@@ -122,19 +118,15 @@ pub fn compile(
     let fields = |v: &str| -> Vec<String> { v.split(',').map(|f| f.trim().to_owned()).collect() };
 
     let request = fields(&only("r", "r")?);
-    let mut policy = vec![];
-    let mut stored = BTreeMap::new();
+    let mut field_names = BTreeMap::new();
     for (key, a) in section("p", "p")? {
         let f = fields(&a.value);
         if f.len() > MAX_FIELDS {
             return Err(format!("policy definition {key} has more than {MAX_FIELDS} fields"));
         }
-        if key == "p" {
-            policy = f;
-        } else {
-            stored.insert(key.clone(), f.len());
-        }
+        field_names.insert(key.clone(), f);
     }
+    let policy = field_names["p"].clone();
 
     let mut roles = BTreeMap::new();
     if let Some(gs) = sections.get("g") {
@@ -143,7 +135,12 @@ pub fn compile(
             if !parts.iter().all(|p| p == "_") || !(2..=3).contains(&parts.len()) {
                 return Err(format!("role definition {key} = {} is not supported", a.value));
             }
+            if field_names.contains_key(key) {
+                return Err(format!("{key} is defined both as a policy and as a role definition"));
+            }
             roles.insert(key.clone(), parts.len());
+            let names = ["member", "role", "dom"][..parts.len()].iter().map(|n| n.to_string()).collect();
+            field_names.insert(key.clone(), names);
         }
     }
     if role_domain_wildcard.is_some() && !roles.values().any(|&n| n == 3) {
@@ -168,25 +165,16 @@ pub fn compile(
     let mut c = Compiled {
         request,
         policy,
-        stored,
+        fields: field_names,
         roles,
         role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
         effect,
         matcher,
         max_hierarchy_level,
-        invertible: vec![],
-        templates: Templates { check: String::new(), set: BTreeMap::new() },
+        templates: Templates { check: String::new() },
     };
-    let g = Gen { model, c: &c, root: translate::root(&ast) };
-    let check = g.query(None)?.expect("check form always compiles");
-    let mut set = BTreeMap::new();
-    for (i, name) in c.request.iter().enumerate() {
-        if let Some(q) = g.query(Some(i))? {
-            set.insert(name.clone(), q);
-        }
-    }
-    c.invertible = set.keys().cloned().collect();
-    c.templates = Templates { check, set };
+    let check = Gen { model, c: &c, root: translate::root(&ast) }.check()?;
+    c.templates = Templates { check };
     Ok(c)
 }
 
@@ -318,39 +306,25 @@ struct Gen<'a> {
 }
 
 impl Gen<'_> {
-    fn tr(&self, hole: Option<usize>) -> Translator<'_> {
-        Translator { model: self.model, c: self.c, hole, empty_policy: false }
+    fn tr(&self, empty_policy: bool) -> Translator<'_> {
+        Translator { model: self.model, c: self.c, empty_policy }
     }
 
-    /// Check query when `hole` is None, otherwise the set query for request field `hole`
-    /// (None if that field cannot be enumerated).
-    fn query(&self, hole: Option<usize>) -> Result<Option<String>, String> {
+    /// The check query: one boolean for request fields bound to $1..$n.
+    fn check(&self) -> Result<String, String> {
         let p = rule_leaf(self.model, "p");
-        if hole.is_some() && self.c.effect == Effect::DenyOverride {
-            return Ok(None);
-        }
-        let (from, out) = match hole {
-            None => (format!("{p} p"), "1"),
-            Some(h) => match self.generator(h) {
-                Some(g) => (format!("{p} p cross join lateral ({g}) cand(v)"), "cand.v"),
-                None => return Ok(None),
-            },
-        };
-        let matched = self.tr(hole).condition(self.root)?;
+        let matched = self.tr(false).condition(self.root)?;
         let field = |name: &str| self.c.policy.iter().position(|f| f == name).map(|i| format!("p.v{i}"));
-        let rows = |eft_value: Option<&str>| match (field("eft"), eft_value) {
-            (Some(e), Some(v)) => format!("select {out} from {from} where {e} = {} and {matched}", quote(v)),
-            _ => format!("select {out} from {from} where {matched}"),
+        let rows = |eft_value: &str| match field("eft") {
+            Some(e) => format!("select 1 from {p} p where {e} = {} and {matched}", quote(eft_value)),
+            None => format!("select 1 from {p} p where {matched}"),
         };
-        let (allow, deny) = (rows(Some("allow")), rows(Some("deny")));
-        let q = match (self.c.effect, field("eft"), hole) {
-            (Effect::DenyOverride, Some(_), _) => format!("select not exists ({deny})"),
-            (Effect::DenyOverride, None, _) => "select true".into(),
-            (Effect::AllowAndNotDeny, Some(_), None) => {
-                format!("select exists ({allow}) and not exists ({deny})")
-            }
-            (Effect::AllowAndNotDeny, Some(_), Some(_)) => format!("({allow}) except ({deny})"),
-            (Effect::Priority | Effect::SubjectPriority, Some(eft), _) => {
+        let (allow, deny) = (rows("allow"), rows("deny"));
+        let q = match (self.c.effect, field("eft")) {
+            (Effect::DenyOverride, Some(_)) => format!("select not exists ({deny})"),
+            (Effect::DenyOverride, None) => "select true".into(),
+            (Effect::AllowAndNotDeny, Some(_)) => format!("select exists ({allow}) and not exists ({deny})"),
+            (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 let mut keys = vec![];
                 if let Some(pr) = field("priority") {
                     keys.push(format!("nullif({pr}, '')::int nulls last"));
@@ -364,67 +338,20 @@ impl Gen<'_> {
                     ));
                 }
                 keys.push("p.id".into());
-                let order = keys.join(", ");
-                let decided = format!("{eft} in ('allow', 'deny') and {matched}");
-                match hole {
-                    None => format!(
-                        "select coalesce((select {eft} = 'allow' from {from} where {decided} \
-                         order by {order} limit 1), false)"
-                    ),
-                    Some(_) => format!(
-                        "select v from (select distinct on (cand.v) cand.v as v, {eft} = 'allow' as allowed \
-                         from {from} where {decided} order by cand.v, {order}) s where allowed"
-                    ),
-                }
+                format!(
+                    "select coalesce((select {eft} = 'allow' from {p} p where {eft} in ('allow', 'deny') \
+                     and {matched} order by {} limit 1), false)",
+                    keys.join(", ")
+                )
             }
-            (_, _, None) => format!("select exists ({allow})"),
-            (_, _, Some(_)) => format!("select distinct v from ({allow}) s(v)"),
+            _ => format!("select exists ({allow})"),
         };
-        if hole.is_some() {
-            return Ok(Some(q));
-        }
         // With no p rules casbin-rs evaluates the matcher once against an all-empty rule.
         let empty = match self.c.effect {
             Effect::DenyOverride => "true".into(),
-            _ => Translator { empty_policy: true, ..self.tr(None) }.condition(self.root)?,
+            _ => self.tr(true).condition(self.root)?,
         };
-        Ok(Some(format!("select case when exists (select 1 from {p}) then ({q}) else {empty} end")))
-    }
-
-    /// A row source of candidate values for request field `h`, derived from one top-level term.
-    fn generator(&self, h: usize) -> Option<String> {
-        let tr = self.tr(None);
-        let hole = Some(Operand::R(h));
-        conjuncts(self.root).into_iter().find_map(|t| {
-            if let Some((l, r)) = equality(t) {
-                let (l, r) = (operand(l, self.c), operand(r, self.c));
-                return match (&l, &r) {
-                    (a, Some(b)) if *a == hole && r != hole => Some(format!("select {} as v", tr.operand(b))),
-                    (Some(a), b) if *b == hole && l != hole => Some(format!("select {} as v", tr.operand(a))),
-                    _ => None,
-                };
-            }
-            let (g, args) = role_call(t, self.c)?;
-            let ops: Vec<Operand> = args.iter().map(|a| operand(a, self.c)).collect::<Option<_>>()?;
-            let (member, role, dom) = (&ops[0], &ops[1], ops.get(2));
-            if dom.is_some_and(|d| Some(d.clone()) == hole) {
-                return None;
-            }
-            let (other, known, wanted) = if Some(member.clone()) == hole && Some(role.clone()) != hole {
-                (role, "role", "member")
-            } else if Some(role.clone()) == hole && Some(member.clone()) != hole {
-                (member, "member", "role")
-            } else {
-                return None;
-            };
-            let x = tr.operand(other);
-            let dom = dom.map(|d| tr.operand(d));
-            Some(format!(
-                "select {x} as v union select c.{wanted} from {} c where c.{known} = {x} and {}",
-                closure_leaf(self.model, g),
-                tr.role_domain(g, dom.as_deref())
-            ))
-        })
+        Ok(format!("select case when exists (select 1 from {p}) then ({q}) else {empty} end"))
     }
 }
 
@@ -466,7 +393,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.request, ["sub", "dom", "obj", "act"]);
         assert_eq!(c.roles.get("g"), Some(&3));
         assert_eq!(c.effect, Effect::AllowAndNotDeny);
-        assert_eq!(c.invertible, ["act", "dom", "obj", "sub"]);
+        assert_eq!(c.fields["g2"], ["member", "role"]);
         assert!(c.templates.check.contains("not exists"));
     }
 
@@ -474,12 +401,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     fn compiles_tenant_model() {
         let c = compile("ent", TENANT, 10, Some("*")).unwrap();
         assert_eq!(c.effect, Effect::Priority);
-        assert_eq!(c.stored.get("p2"), Some(&3));
+        assert_eq!(c.fields["p2"], ["sub", "tenant", "obj"]);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "p2", "g"]);
-        let ast = translate::parse(&c.matcher).unwrap();
-        assert_eq!(conjuncts(translate::root(&ast)).len(), 4);
-        // Only sub is bound by a plain term; tenant/act may be '*' and obj is a pattern.
-        assert_eq!(c.invertible, ["sub"]);
         assert!(c.templates.check.contains("c.dom in ($2, '*')"));
     }
 

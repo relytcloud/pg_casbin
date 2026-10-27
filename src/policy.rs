@@ -1,15 +1,14 @@
-//! Rule changes: closure maintenance, change trigger, and Casbin CSV import/export.
+//! Rules: closure maintenance, the change trigger, and Casbin-style rule management.
 
 use crate::catalog::{load_compiled, privileged, OrError};
 use crate::compile::{closure_rebuild, subject_levels, Compiled, Effect};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::datum::DatumWithOid;
-use std::collections::BTreeSet;
 
 const FIELDS: usize = 6;
 
-type Rule = (String, [String; FIELDS]);
+type Rule = [String; FIELDS];
 
 pub fn rebuild_closure(client: &mut SpiClient, model: &str, c: &Compiled) {
     let key = format!("pg_rbac:{model}");
@@ -74,168 +73,161 @@ fn rule_changed<'a>(
     Ok(None)
 }
 
-/// Splits a policy line the way Casbin's CSV loader does.
-pub fn parse_csv_line(line: &str) -> Option<Vec<String>> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    let finish = |f: &str| {
-        let f = f.trim();
-        if f.len() >= 2 && f.starts_with('"') && f.ends_with('"') {
-            f[1..f.len() - 1].to_owned()
-        } else {
-            f.to_owned()
-        }
-    };
-    let (mut fields, mut cur, mut quoted) = (vec![], String::new(), false);
-    for ch in line.chars() {
-        match ch {
-            ',' if !quoted => fields.push(finish(&std::mem::take(&mut cur))),
-            '"' => {
-                quoted = !quoted;
-                cur.push(ch);
-            }
-            _ => cur.push(ch),
-        }
-    }
-    fields.push(finish(&cur));
-    Some(fields)
+/// Policy types (`p`, `p2`, ...) or role definitions (`g`, `g2`, ...).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Policy,
+    Role,
 }
 
-/// Rules in file order, without duplicates; order decides priority ties.
-fn parse_policy(c: &Compiled, policy: &str) -> Vec<Rule> {
-    let mut out = vec![];
-    let mut seen = BTreeSet::new();
-    for (n, line) in policy.lines().enumerate() {
-        let Some(fields) = parse_csv_line(line) else { continue };
-        let (ptype, vals) = fields.split_first().expect("at least one field");
-        let arity = c.arity(ptype).unwrap_or_else(|| error!("line {}: unknown policy type {ptype}", n + 1));
-        if vals.is_empty() || vals.len() > arity {
-            error!("line {}: {ptype} takes 1 to {arity} fields, got {}", n + 1, vals.len());
-        }
-        let mut v: [String; FIELDS] = Default::default();
-        v[..vals.len()].clone_from_slice(vals);
-        if seen.insert((ptype.clone(), v.clone())) {
-            out.push((ptype.clone(), v));
-        }
+/// The model's rule type `ptype` of the given kind, with its arity.
+fn arity(c: &Compiled, model: &str, ptype: &str, kind: Kind) -> usize {
+    let is_role = c.roles.contains_key(ptype);
+    match c.arity(ptype) {
+        Some(n) if is_role == (kind == Kind::Role) => n,
+        Some(_) if is_role => error!("{ptype} is a role definition of model \"{model}\", not a policy type"),
+        Some(_) => error!("{ptype} is a policy type of model \"{model}\", not a role definition"),
+        None => error!("model \"{model}\" has no rule type \"{ptype}\""),
     }
-    out
 }
 
-fn stored_rules(client: &SpiClient, model: &str) -> BTreeSet<Rule> {
-    client
-        .select(
-            "select ptype, v0, v1, v2, v3, v4, v5 from rbac.rule where model = $1",
-            None,
-            &[model.into()],
-        )
+fn to_rule(values: &[Option<String>], ptype: &str, arity: usize) -> Rule {
+    if values.is_empty() || values.len() > arity {
+        error!("{ptype} rules take 1 to {arity} fields, got {}", values.len());
+    }
+    let mut r: Rule = Default::default();
+    for (i, v) in values.iter().enumerate() {
+        r[i] = v.clone().unwrap_or_else(|| error!("rule fields must not be NULL"));
+    }
+    r
+}
+
+const MATCH: &str = "model = $1 and ptype = $2 and v0 = $3 and v1 = $4 and v2 = $5 and v3 = $6 and v4 = $7 and v5 = $8";
+
+fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>> {
+    let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
+    a.extend(r.iter().map(|v| v.as_str().into()));
+    a
+}
+
+fn exists(client: &SpiClient, model: &str, ptype: &str, r: &Rule) -> bool {
+    !client
+        .select(format!("select 1 from rbac.rule where {MATCH}").as_str(), Some(1), &args(model, ptype, r))
         .or_error()
-        .map(|row| {
-            let f = |i| row.get::<String>(i).or_error().unwrap_or_default();
-            (f(1), [f(2), f(3), f(4), f(5), f(6), f(7)])
-        })
-        .collect()
+        .is_empty()
 }
 
-/// unnest() arguments ($2..$8) for a batch of rules.
-fn columns<'a>(rules: impl Iterator<Item = &'a Rule>) -> Vec<Vec<String>> {
-    let mut cols = vec![vec![]; FIELDS + 1];
-    for (ptype, v) in rules {
-        cols[0].push(ptype.clone());
-        for (i, x) in v.iter().enumerate() {
-            cols[i + 1].push(x.clone());
-        }
-    }
-    cols
+fn compiled(client: &SpiClient, model: &str) -> Compiled {
+    load_compiled(client, model).unwrap_or_else(|| error!("model \"{model}\" does not exist"))
 }
 
-fn write(client: &mut SpiClient, sql: &str, model: &str, rules: &[&Rule]) {
-    if rules.is_empty() {
-        return;
-    }
-    let mut args: Vec<DatumWithOid> = vec![model.into()];
-    args.extend(columns(rules.iter().copied()).into_iter().map(DatumWithOid::from));
-    client.update(sql, None, &args).or_error();
-}
-
-pub type LoadResult = Vec<(String, i64, i64, i64)>;
-
-pub fn load_policy(policy: &str, model: &str, mode: &str, dry_run: bool) -> LoadResult {
-    let replace = match mode {
-        "merge" => false,
-        "replace" => true,
-        _ => error!("mode must be 'merge' or 'replace'"),
-    };
+/// Adds all rules, or none if any already exists (Casbin's AddPolicies).
+pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     privileged(|| {
         Spi::connect_mut(|client| {
-            let c = load_compiled(client, model).unwrap_or_else(|| error!("model \"{model}\" does not exist"));
-            let want_list = parse_policy(&c, policy);
-            let want: BTreeSet<Rule> = want_list.iter().cloned().collect();
-            let have = stored_rules(client, model);
-            let added: Vec<&Rule> = want_list.iter().filter(|r| !have.contains(*r)).collect();
-            let removed: Vec<&Rule> = if replace { have.difference(&want).collect() } else { vec![] };
-            let result = c
-                .ptypes()
-                .map(|pt| {
-                    let n = |rs: &mut dyn Iterator<Item = &Rule>| rs.filter(|r| r.0 == pt).count() as i64;
-                    let unchanged = n(&mut want.intersection(&have));
-                    (pt.to_owned(), n(&mut added.iter().copied()), n(&mut removed.iter().copied()), unchanged)
-                })
-                .collect();
-            if !dry_run {
-                write(
-                    client,
-                    "delete from rbac.rule r \
-                     using unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]) \
-                       d(ptype, v0, v1, v2, v3, v4, v5) \
-                     where r.model = $1 and r.ptype = d.ptype and r.v0 = d.v0 and r.v1 = d.v1 \
-                       and r.v2 = d.v2 and r.v3 = d.v3 and r.v4 = d.v4 and r.v5 = d.v5",
-                    model,
-                    &removed,
-                );
-                write(
-                    client,
-                    "insert into rbac.rule (model, ptype, v0, v1, v2, v3, v4, v5) \
-                     select $1, * from unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])",
-                    model,
-                    &added,
-                );
+            let n = arity(&compiled(client, model), model, ptype, kind);
+            let mut batch: Vec<Rule> = vec![];
+            for r in rules.iter().map(|r| to_rule(r, ptype, n)) {
+                if exists(client, model, ptype, &r) || batch.contains(&r) {
+                    return false;
+                }
+                batch.push(r);
             }
-            result
+            let mut cols: Vec<Vec<String>> = vec![vec![]; FIELDS];
+            for r in &batch {
+                for (i, v) in r.iter().enumerate() {
+                    cols[i].push(v.clone());
+                }
+            }
+            let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
+            a.extend(cols.into_iter().map(DatumWithOid::from));
+            client
+                .update(
+                    "insert into rbac.rule (model, ptype, v0, v1, v2, v3, v4, v5) \
+                     select $1, $2, * from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])",
+                    None,
+                    &a,
+                )
+                .or_error();
+            true
         })
     })
 }
 
-pub fn export_policy(model: &str) -> String {
+/// Removes all rules, or none if any does not exist (Casbin's RemovePolicies).
+pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     privileged(|| {
-        Spi::connect(|client| {
-            if load_compiled(client, model).is_none() {
-                error!("model \"{model}\" does not exist");
+        Spi::connect_mut(|client| {
+            let n = arity(&compiled(client, model), model, ptype, kind);
+            let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
+            if !rules.iter().all(|r| exists(client, model, ptype, r)) {
+                return false;
             }
-            let rows = client
-                .select(
-                    "select ptype, v0, v1, v2, v3, v4, v5 from rbac.rule where model = $1 \
-                     order by ptype <> 'p', ptype, id",
+            for r in &rules {
+                client
+                    .update(format!("delete from rbac.rule where {MATCH}").as_str(), None, &args(model, ptype, r))
+                    .or_error();
+            }
+            true
+        })
+    })
+}
+
+/// Removes rules whose fields from `field_index` on equal `values`; '' matches anything
+/// (Casbin's RemoveFilteredPolicy).
+pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, values: &[Option<String>]) -> bool {
+    privileged(|| {
+        Spi::connect_mut(|client| {
+            let n = arity(&compiled(client, model), model, ptype, kind);
+            let start = usize::try_from(field_index).unwrap_or(usize::MAX);
+            if values.is_empty() || start.saturating_add(values.len()) > n {
+                error!("field_index {field_index} with {} values is out of range for {ptype} ({n} fields)", values.len());
+            }
+            let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
+            let mut conds = vec!["model = $1".to_owned(), "ptype = $2".to_owned()];
+            for (i, v) in values.iter().enumerate() {
+                let v = v.as_deref().unwrap_or_else(|| error!("field values must not be NULL"));
+                if !v.is_empty() {
+                    a.push(v.into());
+                    conds.push(format!("v{} = ${}", start + i, a.len()));
+                }
+            }
+            let sql = format!("delete from rbac.rule where {} returning 1", conds.join(" and "));
+            !client.update(sql.as_str(), None, &a).or_error().is_empty()
+        })
+    })
+}
+
+/// Replaces `old` with `new`; false if `old` is missing or `new` already exists.
+pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new: &[Option<String>]) -> bool {
+    privileged(|| {
+        Spi::connect_mut(|client| {
+            let n = arity(&compiled(client, model), model, ptype, kind);
+            let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
+            if !exists(client, model, ptype, &old) || exists(client, model, ptype, &new) {
+                return false;
+            }
+            let mut a = args(model, ptype, &old);
+            a.extend(new.iter().map(|v| DatumWithOid::from(v.as_str())));
+            client
+                .update(
+                    format!(
+                        "update rbac.rule set v0 = $9, v1 = $10, v2 = $11, v3 = $12, v4 = $13, v5 = $14 where {MATCH}"
+                    )
+                    .as_str(),
                     None,
-                    &[model.into()],
+                    &a,
                 )
                 .or_error();
-            let mut out = String::new();
-            for row in rows {
-                let mut fields: Vec<String> =
-                    (1..=FIELDS + 1).map(|i| row.get::<String>(i).or_error().unwrap_or_default()).collect();
-                while fields.last().is_some_and(String::is_empty) {
-                    fields.pop();
-                }
-                let quoted: Vec<String> = fields
-                    .iter()
-                    .map(|f| if f.contains(',') || f.trim() != f { format!("\"{f}\"") } else { f.clone() })
-                    .collect();
-                out.push_str(&quoted.join(", "));
-                out.push('\n');
-            }
-            out
+            true
         })
+    })
+}
+
+/// Whether the rule is stored; runs with the caller's privileges.
+pub fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> bool {
+    Spi::connect(|client| {
+        let n = arity(&compiled(client, model), model, ptype, kind);
+        exists(client, model, ptype, &to_rule(rule, ptype, n))
     })
 }

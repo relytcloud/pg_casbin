@@ -78,21 +78,21 @@ create table rbac.subject_level (
 -- max_hierarchy_level: role links followed at most, as in casbin-go (default 10).
 -- role_domain_wildcard: role links in this domain apply in every domain, like Casbin with a
 -- keyMatch domain matching function and '*' links (default: none).
-create function rbac.create_model(conf text, name text default 'default',
+create function rbac.create_model(conf text, model text default 'default',
                                   max_hierarchy_level int default 10,
                                   role_domain_wildcard text default null) returns void
   language c volatile security definer
   as 'MODULE_PATHNAME', 'create_model_wrapper';
 
 -- Recompiles; fails if stored rules use a ptype the new conf no longer defines.
-create function rbac.alter_model(conf text, name text default 'default',
+create function rbac.alter_model(conf text, model text default 'default',
                                  max_hierarchy_level int default 10,
                                  role_domain_wildcard text default null) returns void
   language c volatile security definer
   as 'MODULE_PATHNAME', 'alter_model_wrapper';
 
 -- Drops the model and all of its rules.
-create function rbac.drop_model(name text) returns void
+create function rbac.drop_model(model text) returns void
   language c volatile strict security definer
   as 'MODULE_PATHNAME', 'drop_model_wrapper';
 
@@ -103,7 +103,7 @@ create function rbac.drop_model(name text) returns void
 -- Every model argument defaults to the model named 'default'. It is a literal, not a GUC,
 -- so cached plans compiled against it cannot go stale when a session setting changes.
 
--- Planner support for enforce/enforce_set: selectivity, cost, rows, index conditions.
+-- Planner support for enforce: selectivity, cost, rows, index conditions.
 create function rbac.enforce_support(internal) returns internal
   language c strict
   as 'MODULE_PATHNAME', 'enforce_support_wrapper';
@@ -116,21 +116,6 @@ create function rbac.enforce(request text[], model text default 'default') retur
   support rbac.enforce_support
   as 'MODULE_PATHNAME', 'enforce_wrapper';
 
--- Set form: exactly one request field is NULL; returns the distinct values of that
--- field for which enforce() is true. Errors if that field is used by a pattern matcher.
---   where ds.id in (select rbac.enforce_set(array[$sub, null, 'read']))
-create function rbac.enforce_set(request text[], model text default 'default') returns setof text
-  language c stable parallel safe called on null input
-  support rbac.enforce_support
-  as 'MODULE_PATHNAME', 'enforce_set_wrapper';
-
--- sub plus every role it reaches through role definition gtype (in domain dom).
-create function rbac.principals(sub text, dom text default '', model text default 'default',
-                                gtype text default 'g')
-  returns text[]
-  language c stable parallel safe strict
-  as 'MODULE_PATHNAME', 'principals_wrapper';
-
 -- Casbin's built-in matching functions (keyMatch, keyMatch2..5, regexMatch, globMatch,
 -- ipMatch), evaluated by casbin-rs; compiled matchers call it for non-native built-ins.
 create function rbac.casbin_match(function text, key text, pattern text) returns boolean
@@ -138,19 +123,106 @@ create function rbac.casbin_match(function text, key text, pattern text) returns
   as 'MODULE_PATHNAME', 'casbin_match_wrapper';
 
 ------------------------------------------------------------------------------
--- Policy import/export in Casbin CSV format (plain DML on rbac.rule also works)
+-- Rule management, after Casbin's management API. Rules are text[] in definition order
+-- (missing trailing fields are ''); role rules are [member, role] or [member, role, dom].
+-- Writes run as the extension owner (execute revoked from public); reads need SELECT on
+-- rbac.rule (rbac.role_closure for has_link).
 ------------------------------------------------------------------------------
 
--- mode: 'merge' adds missing rules; 'replace' also removes rules absent from policy.
-create function rbac.load_policy(policy text, model text default 'default',
-                                 mode text default 'merge', dry_run boolean default false)
-  returns table (ptype text, added bigint, removed bigint, unchanged bigint)
-  language c volatile strict security definer
-  as 'MODULE_PATHNAME', 'load_policy_wrapper';
+-- Rules of one type as JSON objects keyed by field name, in load order:
+--   select p from rbac.get_policy('p', 'docs') p where p->>'sub' = 'alice';
+--   select p from rbac.get_policy('p', 'docs') p where p @> '{"sub": "alice", "act": "read"}';
+-- With constant arguments, the planner hook (pg_rbac in session_preload_libraries) turns
+-- p->>'field' and p @> '{...}' into conditions on the rule table's columns.
+create function rbac.get_policy(ptype text default 'p', model text default 'default')
+  returns setof jsonb language sql stable
+  as $$
+    select pg_catalog.jsonb_object(f.names, (array[r.v0, r.v1, r.v2, r.v3, r.v4, r.v5])[1:cardinality(f.names)])
+    from rbac.rule r,
+         (select array(select jsonb_array_elements_text(m.compiled -> 'fields' -> get_policy.ptype)) as names
+          from rbac.model m where m.name = get_policy.model) f
+    where r.model = get_policy.model and r.ptype = get_policy.ptype
+    order by r.id
+  $$;
 
-create function rbac.export_policy(model text default 'default') returns text
-  language c stable strict security definer
-  as 'MODULE_PATHNAME', 'export_policy_wrapper';
+-- Role links of one role definition, keyed member, role[, dom]; see get_policy.
+create function rbac.get_role(gtype text default 'g', model text default 'default')
+  returns setof jsonb language sql stable
+  as $$
+    select pg_catalog.jsonb_object(f.names, (array[r.v0, r.v1, r.v2])[1:cardinality(f.names)])
+    from rbac.rule r,
+         (select array(select jsonb_array_elements_text(m.compiled -> 'fields' -> get_role.gtype)) as names
+          from rbac.model m where m.name = get_role.model) f
+    where r.model = get_role.model and r.ptype = get_role.gtype
+    order by r.id
+  $$;
+
+-- AddPolicy / AddPolicies: false (and nothing added) if any rule already exists.
+-- rules is text[][] with one rule per row.
+create function rbac.add_policy(rule text[], ptype text default 'p', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'add_policy_wrapper';
+create function rbac.add_policies(rules text[], ptype text default 'p', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'add_policies_wrapper';
+
+-- RemovePolicy / RemovePolicies: false (and nothing removed) if any rule does not exist.
+create function rbac.remove_policy(rule text[], ptype text default 'p', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'remove_policy_wrapper';
+create function rbac.remove_policies(rules text[], ptype text default 'p', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'remove_policies_wrapper';
+
+-- RemoveFilteredPolicy: removes rules whose fields from field_index (0-based) on equal
+-- field_values; '' matches any value. True if any rule was removed.
+create function rbac.remove_filtered_policy(field_index int, field_values text[],
+                                            ptype text default 'p', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'remove_filtered_policy_wrapper';
+
+-- UpdatePolicy: false if old_rule does not exist or new_rule already does.
+create function rbac.update_policy(old_rule text[], new_rule text[],
+                                   ptype text default 'p', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'update_policy_wrapper';
+
+-- HasPolicy.
+create function rbac.has_policy(rule text[], ptype text default 'p', model text default 'default')
+  returns boolean language c stable strict
+  as 'MODULE_PATHNAME', 'has_policy_wrapper';
+
+-- The same for role links (Casbin's grouping policies).
+create function rbac.add_role(rule text[], gtype text default 'g', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'add_role_wrapper';
+create function rbac.add_roles(rules text[], gtype text default 'g', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'add_roles_wrapper';
+create function rbac.remove_role(rule text[], gtype text default 'g', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'remove_role_wrapper';
+create function rbac.remove_roles(rules text[], gtype text default 'g', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'remove_roles_wrapper';
+create function rbac.remove_filtered_role(field_index int, field_values text[],
+                                          gtype text default 'g', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'remove_filtered_role_wrapper';
+create function rbac.update_role(old_rule text[], new_rule text[],
+                                 gtype text default 'g', model text default 'default')
+  returns boolean language c volatile strict security definer
+  as 'MODULE_PATHNAME', 'update_role_wrapper';
+create function rbac.has_role(rule text[], gtype text default 'g', model text default 'default')
+  returns boolean language c stable strict
+  as 'MODULE_PATHNAME', 'has_role_wrapper';
+
+-- HasLink: member reaches role directly or through other roles (in domain dom).
+--   select p from rbac.get_policy('p', 'docs') p where rbac.has_link('alice', p->>'sub', model => 'docs');
+create function rbac.has_link(member text, role text, dom text default '', gtype text default 'g',
+                              model text default 'default')
+  returns boolean language c stable strict
+  as 'MODULE_PATHNAME', 'has_link_wrapper';
 
 ------------------------------------------------------------------------------
 -- Rule change propagation: refreshes rbac.role_closure, then NOTIFY rbac_policy, '<model>'.
@@ -182,5 +254,10 @@ grant usage on schema rbac to public;
 grant select on rbac.model to public;
 revoke execute on function
   rbac.create_model(text, text, int, text), rbac.alter_model(text, text, int, text), rbac.drop_model(text),
-  rbac.load_policy(text, text, text, boolean), rbac.export_policy(text)
+  rbac.add_policy(text[], text, text), rbac.add_policies(text[], text, text),
+  rbac.remove_policy(text[], text, text), rbac.remove_policies(text[], text, text),
+  rbac.remove_filtered_policy(int, text[], text, text), rbac.update_policy(text[], text[], text, text),
+  rbac.add_role(text[], text, text), rbac.add_roles(text[], text, text),
+  rbac.remove_role(text[], text, text), rbac.remove_roles(text[], text, text),
+  rbac.remove_filtered_role(int, text[], text, text), rbac.update_role(text[], text[], text, text)
   from public;

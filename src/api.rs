@@ -2,10 +2,12 @@
 
 use crate::catalog::{self, privileged, OrError};
 use crate::compile::{self, closure_leaf, closure_table, ddl, rule_table, COMPILER_VERSION};
-use crate::policy;
+use crate::policy::{self, Kind};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
-use pgrx::JsonB;
+use pgrx::array::RawArray;
+use pgrx::{AnyArray, JsonB};
+use std::ptr::NonNull;
 
 fn check_name(name: &str) {
     if !compile::valid_model_name(name) {
@@ -157,75 +159,122 @@ fn enforce(request: Option<Array<&str>>, model: Option<&str>) -> bool {
     })
 }
 
-#[pg_extern(sql = false)]
-fn enforce_set(
-    request: Option<Array<&str>>,
-    model: Option<&str>,
-) -> SetOfIterator<'static, String> {
-    let (Some(request), Some(model)) = (request, model) else {
-        error!("request and model must not be NULL")
+fn values(rule: Array<&str>) -> Vec<Option<String>> {
+    rule.iter().map(|v| v.map(str::to_owned)).collect()
+}
+
+/// Rules from a `text[][]` (one rule per row) or a `text[]` (a single rule).
+fn rows(rules: AnyArray) -> Vec<Vec<Option<String>>> {
+    let dims = unsafe {
+        let ptr = pg_sys::pg_detoast_datum(rules.datum().cast_mut_ptr()) as *mut pg_sys::ArrayType;
+        RawArray::from_ptr(NonNull::new(ptr).expect("array is not null")).dims().to_vec()
     };
-    let vals: Vec<Option<&str>> = request.iter().collect();
-    let holes: Vec<usize> = (0..vals.len()).filter(|&i| vals[i].is_none()).collect();
-    let [hole] = holes[..] else { error!("exactly one request field must be NULL") };
-    let values = privileged(|| {
-        let m = catalog::model(model);
-        if vals.len() != m.c.request.len() {
-            error!("model \"{model}\" expects {} request fields, got {}", m.c.request.len(), vals.len());
-        }
-        let field = &m.c.request[hole];
-        if !m.c.invertible.contains(field) {
-            error!("model \"{model}\" cannot enumerate request field \"{field}\"");
-        }
-        m.set(&vals, hole)
-    });
-    SetOfIterator::new(values)
+    let flat: Vec<Option<String>> = AnyArray::into::<Vec<Option<String>>>(&rules).unwrap_or_default();
+    match dims[..] {
+        [] => vec![],
+        [_] => vec![flat],
+        [_, width] => flat.chunks(width as usize).map(<[_]>::to_vec).collect(),
+        _ => error!("rules must be a one- or two-dimensional array"),
+    }
 }
 
 #[pg_extern(sql = false)]
-fn principals(sub: &str, dom: &str, model: &str, gtype: &str) -> Vec<String> {
-    privileged(|| {
-        let m = catalog::model(model);
-        if !m.c.roles.contains_key(gtype) {
-            error!("model \"{model}\" has no role definition \"{gtype}\"");
-        }
-        let wildcard = m.c.wildcard(gtype).unwrap_or(dom);
-        let roles = Spi::connect(|client| {
-            client
-                .select(
-                    format!(
-                        "select role from {} where member = $1 and dom in ($2, $3) \
-                         group by role order by min(depth), role",
-                        closure_leaf(model, gtype)
-                    )
-                    .as_str(),
-                    None,
-                    &[sub.into(), dom.into(), wildcard.into()],
-                )?
-                .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .or_error();
-        std::iter::once(sub.to_owned()).chain(roles).collect()
+fn add_policy(rule: Array<&str>, ptype: &str, model: &str) -> bool {
+    policy::add(model, ptype, Kind::Policy, &[values(rule)])
+}
+
+#[pg_extern(sql = false)]
+fn add_policies(rules: AnyArray, ptype: &str, model: &str) -> bool {
+    policy::add(model, ptype, Kind::Policy, &rows(rules))
+}
+
+#[pg_extern(sql = false)]
+fn remove_policy(rule: Array<&str>, ptype: &str, model: &str) -> bool {
+    policy::remove(model, ptype, Kind::Policy, &[values(rule)])
+}
+
+#[pg_extern(sql = false)]
+fn remove_policies(rules: AnyArray, ptype: &str, model: &str) -> bool {
+    policy::remove(model, ptype, Kind::Policy, &rows(rules))
+}
+
+#[pg_extern(sql = false)]
+fn remove_filtered_policy(field_index: i32, field_values: Array<&str>, ptype: &str, model: &str) -> bool {
+    policy::remove_filtered(model, ptype, Kind::Policy, field_index, &values(field_values))
+}
+
+#[pg_extern(sql = false)]
+fn update_policy(old_rule: Array<&str>, new_rule: Array<&str>, ptype: &str, model: &str) -> bool {
+    policy::update(model, ptype, Kind::Policy, &values(old_rule), &values(new_rule))
+}
+
+#[pg_extern(sql = false)]
+fn has_policy(rule: Array<&str>, ptype: &str, model: &str) -> bool {
+    policy::has(model, ptype, Kind::Policy, &values(rule))
+}
+
+#[pg_extern(sql = false)]
+fn add_role(rule: Array<&str>, gtype: &str, model: &str) -> bool {
+    policy::add(model, gtype, Kind::Role, &[values(rule)])
+}
+
+#[pg_extern(sql = false)]
+fn add_roles(rules: AnyArray, gtype: &str, model: &str) -> bool {
+    policy::add(model, gtype, Kind::Role, &rows(rules))
+}
+
+#[pg_extern(sql = false)]
+fn remove_role(rule: Array<&str>, gtype: &str, model: &str) -> bool {
+    policy::remove(model, gtype, Kind::Role, &[values(rule)])
+}
+
+#[pg_extern(sql = false)]
+fn remove_roles(rules: AnyArray, gtype: &str, model: &str) -> bool {
+    policy::remove(model, gtype, Kind::Role, &rows(rules))
+}
+
+#[pg_extern(sql = false)]
+fn remove_filtered_role(field_index: i32, field_values: Array<&str>, gtype: &str, model: &str) -> bool {
+    policy::remove_filtered(model, gtype, Kind::Role, field_index, &values(field_values))
+}
+
+#[pg_extern(sql = false)]
+fn update_role(old_rule: Array<&str>, new_rule: Array<&str>, gtype: &str, model: &str) -> bool {
+    policy::update(model, gtype, Kind::Role, &values(old_rule), &values(new_rule))
+}
+
+#[pg_extern(sql = false)]
+fn has_role(rule: Array<&str>, gtype: &str, model: &str) -> bool {
+    policy::has(model, gtype, Kind::Role, &values(rule))
+}
+
+/// Whether `member` reaches `role`, directly or through other roles (Casbin's HasLink).
+#[pg_extern(sql = false)]
+fn has_link(member: &str, role: &str, dom: &str, gtype: &str, model: &str) -> bool {
+    if member == role {
+        return true;
+    }
+    let m = catalog::model(model);
+    if !m.c.roles.contains_key(gtype) {
+        error!("model \"{model}\" has no role definition \"{gtype}\"");
+    }
+    let wildcard = m.c.wildcard(gtype).unwrap_or(dom);
+    Spi::connect(|client| {
+        client
+            .select(
+                format!(
+                    "select exists (select 1 from {} where member = $1 and role = $2 and dom in ($3, $4))",
+                    closure_leaf(model, gtype)
+                )
+                .as_str(),
+                None,
+                &[member.into(), role.into(), dom.into(), wildcard.into()],
+            )?
+            .first()
+            .get_one::<bool>()
     })
-}
-
-#[pg_extern(sql = false)]
-fn load_policy(
-    policy: &str,
-    model: &str,
-    mode: &str,
-    dry_run: bool,
-) -> TableIterator<
-    'static,
-    (name!(ptype, String), name!(added, i64), name!(removed, i64), name!(unchanged, i64)),
-> {
-    TableIterator::new(policy::load_policy(policy, model, mode, dry_run))
-}
-
-#[pg_extern(sql = false)]
-fn export_policy(model: &str) -> String {
-    policy::export_policy(model)
+    .or_error()
+    .unwrap_or(false)
 }
 
 #[no_mangle]

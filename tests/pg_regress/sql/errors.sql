@@ -66,11 +66,15 @@ $$, 'err');
 
 select rbac.create_model(conf, 'err') from rbac.model where name = 'err';
 select rbac.enforce(array['alice', 'data'], 'err');
-select * from rbac.enforce_set(array['alice', 'data', 'read'], 'err');
-select * from rbac.enforce_set(array[null, null, 'read'], 'err');
-select * from rbac.load_policy('g, alice, admin', 'err');
-select * from rbac.load_policy('p, a, b, c, d', 'err');
-select * from rbac.load_policy('p, a, b, c', 'err', mode => 'upsert');
+-- Rules are checked against the model's definitions.
+select rbac.add_policy(array['alice', 'data', 'read'], 'g', 'err');
+select rbac.add_role(array['alice', 'admin'], 'g', 'err');
+select rbac.add_policy(array['alice', 'data', 'read', 'extra'], model => 'err');
+select rbac.add_policy(array['alice', null, 'read'], model => 'err');
+select rbac.remove_filtered_policy(2, array['read', 'x'], model => 'err');
+select rbac.add_policy(array['alice', 'data', 'read'], model => 'missing');
+select rbac.add_policy(array['alice', 'data', 'read'], model => 'err');
+select p from rbac.get_policy('p', 'err') p where p->>'subject' = 'alice';
 insert into rbac.rule (model, ptype, v0) values ('err', 'g', 'alice');
 
 select rbac.drop_model('err');

@@ -36,14 +36,6 @@ pub fn root(ast: &AST) -> &Expr {
     }
 }
 
-/// Top-level terms of a conjunction.
-pub fn conjuncts(e: &Expr) -> Vec<&Expr> {
-    match e {
-        Expr::And(xs, _) => xs.iter().flat_map(conjuncts).collect(),
-        e => vec![e],
-    }
-}
-
 pub fn walk<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     f(e);
     match e {
@@ -59,16 +51,6 @@ pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
     match e {
         Expr::FnCall(c, _) if c.op_token.is_some() && c.name == "==" && c.args.len() == 2 => {
             Some((&c.args[0], &c.args[1]))
-        }
-        _ => None,
-    }
-}
-
-/// A call of role definition `g`, with its arguments.
-pub fn role_call<'a>(e: &'a Expr, c: &Compiled) -> Option<(&'a str, &'a [Expr])> {
-    match e {
-        Expr::FnCall(f, _) if f.op_token.is_none() && c.roles.contains_key(f.name.as_str()) => {
-            Some((f.name.as_str(), &f.args))
         }
         _ => None,
     }
@@ -97,11 +79,10 @@ enum Ty {
     Int,
 }
 
-/// Emits SQL for a matcher; request field `hole`, if any, is read from `cand.v`.
+/// Emits SQL for a matcher; request fields are bound to $1..$n.
 pub struct Translator<'a> {
     pub model: &'a str,
     pub c: &'a Compiled,
-    pub hole: Option<usize>,
     /// Read every rule field as '', as casbin-rs does when there are no p rules.
     pub empty_policy: bool,
 }
@@ -113,7 +94,6 @@ impl Translator<'_> {
 
     pub fn operand(&self, o: &Operand) -> String {
         match o {
-            Operand::R(i) if Some(*i) == self.hole => "cand.v".into(),
             Operand::R(i) => format!("${}", i + 1),
             Operand::P(_) if self.empty_policy => "''".into(),
             Operand::P(i) => format!("p.v{i}"),

@@ -3,6 +3,7 @@ use pgrx::prelude::*;
 mod api;
 mod catalog;
 mod compile;
+mod hook;
 mod policy;
 mod translate;
 
@@ -16,6 +17,7 @@ extension_sql_file!("../sql/pg_rbac--1.0.0.sql", name = "interface", bootstrap);
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     catalog::register_invalidation();
+    hook::register();
 }
 
 /// This module is required by `cargo pgrx test` invocations.
@@ -26,6 +28,6 @@ pub mod pg_test {
 
     #[must_use]
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec![]
+        vec!["session_preload_libraries = 'pg_rbac'"]
     }
 }
