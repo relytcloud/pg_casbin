@@ -1,0 +1,4 @@
+user_a, user_b, user_c, user_d, tenant_admin
+t1, t2
+doc:public, doc:private, drive:x, drive:, drive, other
+read, write

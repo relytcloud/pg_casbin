@@ -50,16 +50,31 @@ create table rbac.role_closure (
 ) partition by list (model);
 create index on rbac.role_closure (model, gtype, dom, role, member);
 
+-- Level of each subject in role definition g (roots are 0), per domain, for models with
+-- subjectPriority(p.eft) || deny: rules of deeper subjects take precedence, as in casbin-go.
+-- Maintained together with rbac.role_closure.
+create table rbac.subject_level (
+  model text not null,
+  dom   text not null,
+  name  text not null,
+  level int  not null,
+  primary key (model, dom, name)
+);
+
 ------------------------------------------------------------------------------
 -- Model management (security definer; execute revoked from public)
 ------------------------------------------------------------------------------
 
 -- Parses and compiles conf; creates rule/closure partitions, indexes and triggers.
--- Supported in 1.0: matchers built from `&&`, `||`, parentheses, `==` on r/p fields and string
--- literals, keyMatch(), and g-style calls with 2 or 3 (domain) args on either side; effects
--- some(allow), some(allow) && !some(deny), and priority(p.eft) || deny (lowest p.priority wins,
--- as in casbin-go). Only policy type p is enforced; p2, p3, ... are stored. Anything else is
--- rejected here, including role-name matching functions and conditional role links.
+-- Matchers are parsed by casbin-rs and translated to SQL: `&&`, `||`, `!`, comparisons and `in`
+-- on r/p fields and literals, role calls (g, g2, ...), keyMatch, and keyMatch2..5, regexMatch,
+-- globMatch, ipMatch (via rbac.casbin_match); eval() and attribute access are rejected. Effects
+-- some(allow), some(allow) && !some(deny), !some(deny), priority(p.eft) || deny and
+-- subjectPriority(p.eft) || deny, ordered as in casbin-go (p.priority ascending, then subject
+-- level descending, then load order). With no p rules, the matcher is evaluated once against an
+-- all-empty rule, as Casbin does. Only policy type p is enforced; p2, p3, ... are stored.
+-- Anything else is rejected here, including role-name matching functions and conditional role
+-- links.
 -- max_hierarchy_level: role links followed at most, as in casbin-go (default 10).
 -- role_domain_wildcard: role links in this domain apply in every domain, like Casbin with a
 -- keyMatch domain matching function and '*' links (default: none).
@@ -115,6 +130,12 @@ create function rbac.principals(sub text, dom text default '', model text defaul
   returns text[]
   language c stable parallel safe strict
   as 'MODULE_PATHNAME', 'principals_wrapper';
+
+-- Casbin's built-in matching functions (keyMatch, keyMatch2..5, regexMatch, globMatch,
+-- ipMatch), evaluated by casbin-rs; compiled matchers call it for non-native built-ins.
+create function rbac.casbin_match(function text, key text, pattern text) returns boolean
+  language c immutable strict parallel safe
+  as 'MODULE_PATHNAME', 'casbin_match_wrapper';
 
 ------------------------------------------------------------------------------
 -- Policy import/export in Casbin CSV format (plain DML on rbac.rule also works)

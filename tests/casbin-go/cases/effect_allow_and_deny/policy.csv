@@ -1,0 +1,8 @@
+p, alice, data1, read, allow
+p, staff, data1, read, deny
+p, staff, data2, write, allow
+p, bob, data2, write, deny
+p, carol, data2, read, indeterminate
+g, alice, staff
+g, bob, staff
+g, carol, staff

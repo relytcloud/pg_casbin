@@ -1,10 +1,12 @@
 //! Compiles a Casbin model into SQL templates over the model's rule/closure partitions.
 
+use crate::translate::{self, conjuncts, equality, operand, role_call, unescape, Operand, Translator};
 use casbin::{DefaultModel, Model};
+use rhai::Expr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const COMPILER_VERSION: i32 = 2;
+pub const COMPILER_VERSION: i32 = 3;
 const MAX_FIELDS: usize = 6;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -19,7 +21,8 @@ pub struct Compiled {
     /// Role links in this domain apply in every domain.
     pub role_domain_wildcard: Option<String>,
     pub effect: Effect,
-    pub matcher: Expr,
+    /// Matcher as escaped by casbin-rs (`r.sub` -> `r_sub`); parsed again with `translate::parse`.
+    pub matcher: String,
     pub max_hierarchy_level: i32,
     pub invertible: Vec<String>,
     pub templates: Templates,
@@ -31,55 +34,8 @@ pub enum Effect {
     Allow,
     AllowAndNotDeny,
     Priority,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Operand {
-    R(usize),
-    P(usize),
-    Lit(String),
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum Expr {
-    And { args: Vec<Expr> },
-    Or { args: Vec<Expr> },
-    Eq { left: Operand, right: Operand },
-    KeyMatch { key: Operand, pattern: Operand },
-    Role { g: String, member: Operand, role: Operand, dom: Option<Operand> },
-}
-
-impl Expr {
-    fn conjuncts(&self) -> &[Expr] {
-        match self {
-            Expr::And { args } => args,
-            e => std::slice::from_ref(e),
-        }
-    }
-
-    fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
-        f(self);
-        if let Expr::And { args } | Expr::Or { args } = self {
-            args.iter().for_each(|a| a.walk(f));
-        }
-    }
-
-    fn join(and: bool, parts: Vec<Expr>) -> Expr {
-        let mut args = vec![];
-        for p in parts {
-            match (and, p) {
-                (true, Expr::And { args: a }) | (false, Expr::Or { args: a }) => args.extend(a),
-                (_, p) => args.push(p),
-            }
-        }
-        match (args.len(), and) {
-            (1, _) => args.pop().unwrap(),
-            (_, true) => Expr::And { args },
-            (_, false) => Expr::Or { args },
-        }
-    }
+    DenyOverride,
+    SubjectPriority,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -198,10 +154,16 @@ pub fn compile(
         "some(where (p_eft == allow))" => Effect::Allow,
         "some(where (p_eft == allow)) && !some(where (p_eft == deny))" => Effect::AllowAndNotDeny,
         "priority(p_eft) || deny" => Effect::Priority,
+        "!some(where (p_eft == deny))" => Effect::DenyOverride,
+        "subjectPriority(p_eft) || deny" => Effect::SubjectPriority,
         e => return Err(format!("policy effect {} is not supported", unescape(e))),
     };
+    if effect == Effect::SubjectPriority && !roles.contains_key("g") {
+        return Err("subjectPriority requires role definition g".into());
+    }
 
-    let matcher = Parser::new(&only("m", "m")?, &request, &policy, &roles)?.parse()?;
+    let matcher = only("m", "m")?;
+    let ast = translate::parse(&matcher)?;
 
     let mut c = Compiled {
         request,
@@ -215,11 +177,14 @@ pub fn compile(
         invertible: vec![],
         templates: Templates { check: String::new(), set: BTreeMap::new() },
     };
-    let g = Gen { model, c: &c };
-    let check = g.query(None).expect("check form always compiles");
-    let set: BTreeMap<String, String> = (0..c.request.len())
-        .filter_map(|i| Some((c.request[i].clone(), g.query(Some(i))?)))
-        .collect();
+    let g = Gen { model, c: &c, root: translate::root(&ast) };
+    let check = g.query(None)?.expect("check form always compiles");
+    let mut set = BTreeMap::new();
+    for (i, name) in c.request.iter().enumerate() {
+        if let Some(q) = g.query(Some(i))? {
+            set.insert(name.clone(), q);
+        }
+    }
     c.invertible = set.keys().cloned().collect();
     c.templates = Templates { check, set };
     Ok(c)
@@ -249,10 +214,12 @@ pub fn ddl(model: &str, c: &Compiled) -> Vec<String> {
         ));
     }
     let mut cols: Vec<usize> = vec![];
-    c.matcher.walk(&mut |e| {
-        if let Expr::Eq { left, right } = e {
-            for (a, b) in [(left, right), (right, left)] {
-                if let (Operand::P(i), Operand::R(_)) = (a, b) {
+    let ast = translate::parse(&c.matcher).expect("compiled matcher parses");
+    translate::walk(translate::root(&ast), &mut |e| {
+        if let Some((l, r)) = equality(e) {
+            let (l, r) = (operand(l, c), operand(r, c));
+            for (a, b) in [(&l, &r), (&r, &l)] {
+                if let (Some(Operand::P(i)), Some(Operand::R(_))) = (a, b) {
                     if !cols.contains(i) {
                         cols.push(*i);
                     }
@@ -315,36 +282,89 @@ pub fn closure_rebuild(model: &str, c: &Compiled, g: &str) -> [String; 2] {
     ]
 }
 
+/// Statements that recompute rbac.subject_level the way casbin-go orders subjects: BFS levels
+/// from the roots of g per literal domain; with several paths the deepest wins; members never
+/// reached from a root (cycles) get level 1.
+pub fn subject_levels(model: &str, c: &Compiled) -> [String; 2] {
+    let m = quote(model);
+    let dom = if c.roles["g"] == 3 { "v2" } else { "''" };
+    [
+        format!("delete from rbac.subject_level where model = {m}"),
+        format!(
+            "insert into rbac.subject_level (model, dom, name, level) \
+             with recursive e as ( \
+               select distinct v0 as child, v1 as parent, {dom} as dom from {rules} \
+             ), nodes as ( \
+               select dom, child as name from e union select dom, parent from e \
+             ), walk(dom, name, level) as ( \
+               select n.dom, n.name, 0 from nodes n \
+               where not exists (select 1 from e where e.dom = n.dom and e.child = n.name) \
+               union \
+               select w.dom, e.child, w.level + 1 from walk w \
+               join e on e.dom = w.dom and e.parent = w.name where w.level < 64 \
+             ) \
+             select {m}, n.dom, n.name, \
+               coalesce((select max(w.level) from walk w where w.dom = n.dom and w.name = n.name), 1) \
+             from nodes n",
+            rules = rule_leaf(model, "g"),
+        ),
+    ]
+}
+
 struct Gen<'a> {
     model: &'a str,
     c: &'a Compiled,
+    root: &'a Expr,
 }
 
 impl Gen<'_> {
-    /// Check query when `hole` is None, otherwise the set query for request field `hole`.
-    fn query(&self, hole: Option<usize>) -> Option<String> {
+    fn tr(&self, hole: Option<usize>) -> Translator<'_> {
+        Translator { model: self.model, c: self.c, hole, empty_policy: false }
+    }
+
+    /// Check query when `hole` is None, otherwise the set query for request field `hole`
+    /// (None if that field cannot be enumerated).
+    fn query(&self, hole: Option<usize>) -> Result<Option<String>, String> {
         let p = rule_leaf(self.model, "p");
+        if hole.is_some() && self.c.effect == Effect::DenyOverride {
+            return Ok(None);
+        }
         let (from, out) = match hole {
             None => (format!("{p} p"), "1"),
-            Some(h) => (format!("{p} p cross join lateral ({}) cand(v)", self.generator(h)?), "cand.v"),
+            Some(h) => match self.generator(h) {
+                Some(g) => (format!("{p} p cross join lateral ({g}) cand(v)"), "cand.v"),
+                None => return Ok(None),
+            },
         };
-        let matched = self.sql(&self.c.matcher, hole);
+        let matched = self.tr(hole).condition(self.root)?;
         let field = |name: &str| self.c.policy.iter().position(|f| f == name).map(|i| format!("p.v{i}"));
         let rows = |eft_value: Option<&str>| match (field("eft"), eft_value) {
             (Some(e), Some(v)) => format!("select {out} from {from} where {e} = {} and {matched}", quote(v)),
             _ => format!("select {out} from {from} where {matched}"),
         };
         let (allow, deny) = (rows(Some("allow")), rows(Some("deny")));
-        Some(match (self.c.effect, field("eft"), hole) {
+        let q = match (self.c.effect, field("eft"), hole) {
+            (Effect::DenyOverride, Some(_), _) => format!("select not exists ({deny})"),
+            (Effect::DenyOverride, None, _) => "select true".into(),
             (Effect::AllowAndNotDeny, Some(_), None) => {
                 format!("select exists ({allow}) and not exists ({deny})")
             }
             (Effect::AllowAndNotDeny, Some(_), Some(_)) => format!("({allow}) except ({deny})"),
-            (Effect::Priority, Some(eft), _) => {
-                let order = match field("priority") {
-                    Some(pr) => format!("nullif({pr}, '')::int nulls last, p.id"),
-                    None => "p.id".into(),
-                };
+            (Effect::Priority | Effect::SubjectPriority, Some(eft), _) => {
+                let mut keys = vec![];
+                if let Some(pr) = field("priority") {
+                    keys.push(format!("nullif({pr}, '')::int nulls last"));
+                }
+                if self.c.effect == Effect::SubjectPriority {
+                    let dom = field("dom").unwrap_or_else(|| "''".into());
+                    keys.push(format!(
+                        "coalesce((select l.level from rbac.subject_level l \
+                         where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
+                        quote(self.model)
+                    ));
+                }
+                keys.push("p.id".into());
+                let order = keys.join(", ");
                 let decided = format!("{eft} in ('allow', 'deny') and {matched}");
                 match hole {
                     None => format!(
@@ -359,275 +379,52 @@ impl Gen<'_> {
             }
             (_, _, None) => format!("select exists ({allow})"),
             (_, _, Some(_)) => format!("select distinct v from ({allow}) s(v)"),
-        })
-    }
-
-    fn operand(&self, o: &Operand, hole: Option<usize>) -> String {
-        match o {
-            Operand::R(i) if Some(*i) == hole => "cand.v".into(),
-            Operand::R(i) => format!("${}", i + 1),
-            Operand::P(i) => format!("p.v{i}"),
-            Operand::Lit(s) => quote(s),
-        }
-    }
-
-    /// Condition on closure row `c` for the domain argument of a role check.
-    fn dom(&self, g: &str, dom: &Option<Operand>, hole: Option<usize>) -> String {
-        let d = dom.as_ref().map_or("''".into(), |d| self.operand(d, hole));
-        match self.c.wildcard(g) {
-            Some(w) => format!("c.dom in ({d}, {})", quote(w)),
-            None => format!("c.dom = {d}"),
-        }
-    }
-
-    fn sql(&self, e: &Expr, hole: Option<usize>) -> String {
-        let join = |args: &[Expr], op: &str| {
-            let parts: Vec<String> = args.iter().map(|a| self.sql(a, hole)).collect();
-            format!("({})", parts.join(op))
         };
-        match e {
-            Expr::And { args } => join(args, " and "),
-            Expr::Or { args } => join(args, " or "),
-            Expr::Eq { left, right } => {
-                format!("{} = {}", self.operand(left, hole), self.operand(right, hole))
-            }
-            Expr::KeyMatch { key, pattern } => {
-                let (k, p) = (self.operand(key, hole), self.operand(pattern, hole));
-                format!("({k} = {p} or (strpos({p}, '*') > 0 and starts_with({k}, left({p}, strpos({p}, '*') - 1))))")
-            }
-            Expr::Role { g, member, role, dom } => {
-                let (m, r) = (self.operand(member, hole), self.operand(role, hole));
-                format!(
-                    "({m} = {r} or exists (select 1 from {} c where c.member = {m} and c.role = {r} and {}))",
-                    closure_leaf(self.model, g),
-                    self.dom(g, dom, hole)
-                )
-            }
+        if hole.is_some() {
+            return Ok(Some(q));
         }
+        // With no p rules casbin-rs evaluates the matcher once against an all-empty rule.
+        let empty = match self.c.effect {
+            Effect::DenyOverride => "true".into(),
+            _ => Translator { empty_policy: true, ..self.tr(None) }.condition(self.root)?,
+        };
+        Ok(Some(format!("select case when exists (select 1 from {p}) then ({q}) else {empty} end")))
     }
 
     /// A row source of candidate values for request field `h`, derived from one top-level term.
     fn generator(&self, h: usize) -> Option<String> {
-        let is_hole = |o: &Operand| *o == Operand::R(h);
-        self.c.matcher.conjuncts().iter().find_map(|t| match t {
-            Expr::Eq { left, right } if is_hole(left) && !is_hole(right) => {
-                Some(format!("select {} as v", self.operand(right, None)))
-            }
-            Expr::Eq { left, right } if is_hole(right) && !is_hole(left) => {
-                Some(format!("select {} as v", self.operand(left, None)))
-            }
-            Expr::Role { g, member, role, dom } if !dom.as_ref().is_some_and(is_hole) => {
-                let (other, known, wanted) = if is_hole(member) && !is_hole(role) {
-                    (role, "role", "member")
-                } else if is_hole(role) && !is_hole(member) {
-                    (member, "member", "role")
-                } else {
-                    return None;
+        let tr = self.tr(None);
+        let hole = Some(Operand::R(h));
+        conjuncts(self.root).into_iter().find_map(|t| {
+            if let Some((l, r)) = equality(t) {
+                let (l, r) = (operand(l, self.c), operand(r, self.c));
+                return match (&l, &r) {
+                    (a, Some(b)) if *a == hole && r != hole => Some(format!("select {} as v", tr.operand(b))),
+                    (Some(a), b) if *b == hole && l != hole => Some(format!("select {} as v", tr.operand(a))),
+                    _ => None,
                 };
-                let x = self.operand(other, None);
-                Some(format!(
-                    "select {x} as v union select c.{wanted} from {} c where c.{known} = {x} and {}",
-                    closure_leaf(self.model, g),
-                    self.dom(g, dom, None)
-                ))
             }
-            _ => None,
-        })
-    }
-}
-
-/// Undoes casbin-rs's `r.x` -> `r_x` rewriting for error messages.
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_ident = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if !prev_ident && (c == 'r' || c == 'p') {
-            while let Some(d) = chars.next_if(char::is_ascii_digit) {
-                out.push(d);
+            let (g, args) = role_call(t, self.c)?;
+            let ops: Vec<Operand> = args.iter().map(|a| operand(a, self.c)).collect::<Option<_>>()?;
+            let (member, role, dom) = (&ops[0], &ops[1], ops.get(2));
+            if dom.is_some_and(|d| Some(d.clone()) == hole) {
+                return None;
             }
-            if chars.next_if_eq(&'_').is_some() {
-                out.push('.');
-            }
-        }
-        prev_ident = c.is_ascii_alphanumeric() || c == '_';
-    }
-    out
-}
-
-#[derive(Debug, PartialEq, Clone)]
-enum Tok {
-    Ident(String),
-    Str(String),
-    EqEq,
-    AndAnd,
-    OrOr,
-    LParen,
-    RParen,
-    Comma,
-}
-
-fn lex(s: &str) -> Result<Vec<Tok>, String> {
-    let mut out = vec![];
-    let mut it = s.char_indices().peekable();
-    while let Some((i, ch)) = it.next() {
-        match ch {
-            c if c.is_whitespace() => {}
-            '(' => out.push(Tok::LParen),
-            ')' => out.push(Tok::RParen),
-            ',' => out.push(Tok::Comma),
-            '=' | '&' | '|' if it.peek().map(|p| p.1) == Some(ch) => {
-                it.next();
-                out.push(match ch {
-                    '=' => Tok::EqEq,
-                    '&' => Tok::AndAnd,
-                    _ => Tok::OrOr,
-                });
-            }
-            '"' => {
-                let mut lit = String::new();
-                loop {
-                    match it.next() {
-                        Some((_, '"')) => break,
-                        Some((_, c)) => lit.push(c),
-                        None => return Err("unterminated string literal in matcher".into()),
-                    }
-                }
-                out.push(Tok::Str(lit));
-            }
-            c if c.is_ascii_alphabetic() || c == '_' => {
-                let mut id = c.to_string();
-                while let Some(&(_, c)) = it.peek() {
-                    if !(c.is_ascii_alphanumeric() || c == '_') {
-                        break;
-                    }
-                    id.push(c);
-                    it.next();
-                }
-                out.push(Tok::Ident(id));
-            }
-            _ => return Err(format!("matcher syntax not supported near \"{}\"", unescape(&s[i..]))),
-        }
-    }
-    Ok(out)
-}
-
-struct Parser<'a> {
-    toks: Vec<Tok>,
-    pos: usize,
-    request: &'a [String],
-    policy: &'a [String],
-    roles: &'a BTreeMap<String, usize>,
-}
-
-impl<'a> Parser<'a> {
-    fn new(
-        m: &str,
-        request: &'a [String],
-        policy: &'a [String],
-        roles: &'a BTreeMap<String, usize>,
-    ) -> Result<Self, String> {
-        Ok(Parser { toks: lex(m)?, pos: 0, request, policy, roles })
-    }
-
-    fn parse(mut self) -> Result<Expr, String> {
-        let e = self.disj()?;
-        match self.toks.get(self.pos) {
-            None => Ok(e),
-            Some(t) => Err(format!("unexpected {t:?} in matcher")),
-        }
-    }
-
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos)
-    }
-
-    fn eat(&mut self, t: &Tok) -> bool {
-        let hit = self.peek() == Some(t);
-        self.pos += hit as usize;
-        hit
-    }
-
-    fn expect(&mut self, t: Tok) -> Result<(), String> {
-        if self.eat(&t) {
-            Ok(())
-        } else {
-            Err(format!("expected {t:?} in matcher, found {:?}", self.peek()))
-        }
-    }
-
-    fn disj(&mut self) -> Result<Expr, String> {
-        let mut parts = vec![self.conj()?];
-        while self.eat(&Tok::OrOr) {
-            parts.push(self.conj()?);
-        }
-        Ok(Expr::join(false, parts))
-    }
-
-    fn conj(&mut self) -> Result<Expr, String> {
-        let mut parts = vec![self.atom()?];
-        while self.eat(&Tok::AndAnd) {
-            parts.push(self.atom()?);
-        }
-        Ok(Expr::join(true, parts))
-    }
-
-    fn atom(&mut self) -> Result<Expr, String> {
-        if self.eat(&Tok::LParen) {
-            let e = self.disj()?;
-            self.expect(Tok::RParen)?;
-            return Ok(e);
-        }
-        if let (Some(Tok::Ident(f)), Some(Tok::LParen)) = (self.peek(), self.toks.get(self.pos + 1)) {
-            let f = f.clone();
-            let arity = match (f.as_str(), self.roles.get(&f)) {
-                (_, Some(&n)) => n,
-                ("keyMatch", None) => 2,
-                _ => return Err(format!("matcher function {f}() is not supported")),
-            };
-            self.pos += 2;
-            let mut args = vec![self.operand()?];
-            while self.eat(&Tok::Comma) {
-                args.push(self.operand()?);
-            }
-            self.expect(Tok::RParen)?;
-            if args.len() != arity {
-                return Err(format!("{f}() takes {arity} arguments, got {}", args.len()));
-            }
-            let mut args = args.into_iter();
-            let (a, b) = (args.next().unwrap(), args.next().unwrap());
-            return Ok(if f == "keyMatch" && !self.roles.contains_key(&f) {
-                Expr::KeyMatch { key: a, pattern: b }
+            let (other, known, wanted) = if Some(member.clone()) == hole && Some(role.clone()) != hole {
+                (role, "role", "member")
+            } else if Some(role.clone()) == hole && Some(member.clone()) != hole {
+                (member, "member", "role")
             } else {
-                Expr::Role { g: f, member: a, role: b, dom: args.next() }
-            });
-        }
-        let left = self.operand()?;
-        self.expect(Tok::EqEq)?;
-        let right = self.operand()?;
-        Ok(Expr::Eq { left, right })
-    }
-
-    fn operand(&mut self) -> Result<Operand, String> {
-        let field = |prefix: &str, id: &str, fields: &[String]| {
-            id.strip_prefix(prefix).and_then(|f| fields.iter().position(|x| x == f))
-        };
-        let t = self.peek().cloned();
-        self.pos += 1;
-        match t {
-            Some(Tok::Str(s)) => Ok(Operand::Lit(s)),
-            Some(Tok::Ident(id)) => {
-                if let Some(i) = field("r_", &id, self.request) {
-                    Ok(Operand::R(i))
-                } else if let Some(i) = field("p_", &id, self.policy) {
-                    Ok(Operand::P(i))
-                } else {
-                    Err(format!("unknown identifier {} in matcher", unescape(&id)))
-                }
-            }
-            t => Err(format!("expected a field or string literal in matcher, found {t:?}")),
-        }
+                return None;
+            };
+            let x = tr.operand(other);
+            let dom = dom.map(|d| tr.operand(d));
+            Some(format!(
+                "select {x} as v union select c.{wanted} from {} c where c.{known} = {x} and {}",
+                closure_leaf(self.model, g),
+                tr.role_domain(g, dom.as_deref())
+            ))
+        })
     }
 }
 
@@ -679,7 +476,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.effect, Effect::Priority);
         assert_eq!(c.stored.get("p2"), Some(&3));
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "p2", "g"]);
-        assert!(matches!(&c.matcher, Expr::And { args } if args.len() == 4));
+        let ast = translate::parse(&c.matcher).unwrap();
+        assert_eq!(conjuncts(translate::root(&ast)).len(), 4);
         // Only sub is bound by a plain term; tenant/act may be '*' and obj is a pattern.
         assert_eq!(c.invertible, ["sub"]);
         assert!(c.templates.check.contains("c.dom in ($2, '*')"));
@@ -687,10 +485,14 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
 
     #[test]
     fn rejects_unsupported_matchers() {
-        let conf = RBAC_DOM.replace("r.act == p.act", "keyMatch2(r.act, p.act)");
-        assert!(compile("docs", &conf, 10, None).unwrap_err().contains("keyMatch2"));
-        let conf = RBAC_DOM.replace("&& r.act == p.act", "&& !(r.act == p.act)");
-        assert!(compile("docs", &conf, 10, None).unwrap_err().contains("not supported"));
+        let conf = RBAC_DOM.replace("r.act == p.act", "myFunc(r.act, p.act)");
+        assert!(compile("docs", &conf, 10, None).unwrap_err().contains("myFunc"));
+        let conf = RBAC_DOM.replace("r.act == p.act", "r.sub.Owner == p.sub");
+        assert!(compile("docs", &conf, 10, None).unwrap_err().contains("ABAC"));
+        let conf = RBAC_DOM.replace("r.act == p.act", "eval(p.act)");
+        assert!(compile("docs", &conf, 10, None).unwrap_err().contains("eval"));
+        let conf = RBAC_DOM.replace("r.act == p.act", "r.act == p.act && r.sub != \"root\" && !(r.act in [\"purge\"])");
+        assert!(compile("docs", &conf, 10, None).is_ok());
         let conf = RBAC_DOM.replace("g = _, _, _", "g = _, _");
         assert!(compile("docs", &conf, 10, Some("*")).unwrap_err().contains("role_domain_wildcard"));
     }

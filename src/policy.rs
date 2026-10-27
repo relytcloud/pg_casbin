@@ -1,7 +1,7 @@
 //! Rule changes: closure maintenance, change trigger, and Casbin CSV import/export.
 
 use crate::catalog::{load_compiled, privileged, OrError};
-use crate::compile::{closure_rebuild, Compiled};
+use crate::compile::{closure_rebuild, subject_levels, Compiled, Effect};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::datum::DatumWithOid;
@@ -16,6 +16,11 @@ pub fn rebuild_closure(client: &mut SpiClient, model: &str, c: &Compiled) {
     client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_error();
     for g in c.roles.keys() {
         for sql in closure_rebuild(model, c, g) {
+            client.update(sql.as_str(), None, &[]).or_error();
+        }
+    }
+    if c.effect == Effect::SubjectPriority {
+        for sql in subject_levels(model, c) {
             client.update(sql.as_str(), None, &[]).or_error();
         }
     }

@@ -1,0 +1,12 @@
+p, admin, d1, data, read, allow, 1
+p, member, d1, data, read, deny, 1
+p, alice, d1, data, read, allow, 1
+p, member, d2, data, read, allow, 1
+p, bob, d2, data, read, deny, 1
+p, admin, d1, data, write, deny, 2
+p, member, d1, data, write, allow, 1
+g, member, admin, d1
+g, alice, member, d1
+g, bob, member, d1
+g, bob, member, d2
+g, carol, admin, d2

@@ -1,0 +1,2 @@
+root, data1, read, true
+alice, data1, read, false

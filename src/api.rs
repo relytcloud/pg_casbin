@@ -33,6 +33,7 @@ fn create_objects(client: &mut SpiClient, name: &str, c: &compile::Compiled) {
 }
 
 fn drop_objects(client: &mut SpiClient, name: &str) {
+    client.update("delete from rbac.subject_level where model = $1", None, &[name.into()]).or_error();
     for t in [rule_table(name), closure_table(name)] {
         client.update(format!("drop table if exists {t}").as_str(), None, &[]).or_error();
     }
@@ -237,4 +238,20 @@ pub extern "C" fn pg_finfo_enforce_support_wrapper() -> &'static pg_sys::Pg_finf
 #[no_mangle]
 pub extern "C-unwind" fn enforce_support_wrapper(_fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
     pg_sys::Datum::from(0usize)
+}
+
+#[pg_extern(sql = false)]
+fn casbin_match(function: &str, key: &str, pattern: &str) -> bool {
+    use casbin::function_map::*;
+    match function {
+        "keyMatch" => key_match(key, pattern),
+        "keyMatch2" => key_match2(key, pattern),
+        "keyMatch3" => key_match3(key, pattern),
+        "keyMatch4" => key_match4(key, pattern),
+        "keyMatch5" => key_match5(key, pattern),
+        "regexMatch" => regex_match(key, pattern),
+        "globMatch" => glob_match(key, pattern),
+        "ipMatch" => ip_match(key, pattern),
+        _ => error!("unknown Casbin function {function}"),
+    }
 }

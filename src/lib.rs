@@ -4,6 +4,7 @@ mod api;
 mod catalog;
 mod compile;
 mod policy;
+mod translate;
 
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;

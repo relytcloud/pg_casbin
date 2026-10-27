@@ -47,6 +47,28 @@ e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
 m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.act
 ";
 
+    const OPERATORS: &str = "
+[request_definition]
+r = sub, obj, act, ip
+[policy_definition]
+p = sub, obj, act, ip
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = (r.sub == p.sub || r.sub in [\"root\", \"admin\"]) && keyMatch2(r.obj, p.obj) && regexMatch(r.act, p.act) && ipMatch(r.ip, p.ip) && r.sub != \"banned\" && !(r.act == \"purge\")
+";
+
+    const PATTERNS: &str = "
+[request_definition]
+r = sub, obj
+[policy_definition]
+p = sub, obj
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || keyMatch5(r.obj, p.obj) || globMatch(r.obj, p.obj))
+";
+
     /// With `wildcard`, role links in domain '*' apply in every domain (keyMatch domain matching).
     fn casbin(conf: &str, policy: &str, wildcard: bool) -> Enforcer {
         pollster::block_on(async {
@@ -178,6 +200,111 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.a
             ACL,
             "p, alice, data1, read\np, bob, data2, write",
             &[&["alice", "bob", "cathy"], &["data1", "data2"], &["read", "write"]],
+        );
+    }
+
+    #[pg_test]
+    fn operators_and_casbin_functions() {
+        differential(
+            "ops",
+            OPERATORS,
+            "p, alice, /books/:id, ^(read|list)$, 192.168.0.0/16
+             p, bob, /files/*, write, 10.0.0.1
+             p, banned, /books/:id, read, 192.168.0.0/16
+             p, alice, /admin/:x, purge|read, 10.0.0.0/8",
+            &[
+                &["alice", "bob", "root", "banned", "eve"],
+                &["/books/1", "/books/1/x", "/files/a/b", "/admin/x", "/x"],
+                &["read", "list", "write", "purge", "reading"],
+                &["192.168.1.5", "10.0.0.1", "10.0.0.2"],
+            ],
+        );
+    }
+
+    /// Compares rbac.enforce with casbin-go's answers in tests/casbin-go/cases/*/expected.csv
+    /// (regenerate them with `go run . cases/*` in tests/casbin-go).
+    #[pg_test]
+    fn casbin_go_reference() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/casbin-go/cases");
+        let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        let mut failures = vec![];
+        for dir in dirs {
+            let case = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            let name = format!("go_{case}");
+            let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+            let wildcard = dir.join("wildcard").exists().then_some("*");
+            setup_with(&name, &read("model.conf"), &read("policy.csv"), wildcard);
+            for line in read("expected.csv").lines() {
+                let mut req: Vec<&str> = line.split(", ").collect();
+                let want = req.pop() == Some("true");
+                if pg_enforce(&name, &req) != want {
+                    failures.push(format!("{case}: {line}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "casbin-go disagrees on:\n{}", failures.join("\n"));
+    }
+
+    #[pg_test]
+    fn deny_override_effect() {
+        differential(
+            "denyov",
+            "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+",
+            "p, alice, data1, write, deny
+             p, staff, data2, read, deny
+             p, bob, data1, read, allow
+             g, carol, staff",
+            &[&["alice", "bob", "carol", "staff"], &["data1", "data2"], &["read", "write"]],
+        );
+    }
+
+    /// With no p rules casbin-rs evaluates the matcher once against an all-empty rule.
+    #[pg_test]
+    fn matcher_without_policy_rules() {
+        let conf = ACL.replace("&& r.act == p.act", "&& r.act == p.act || r.sub == \"root\"");
+        differential("nopol", &conf, "", &[&["root", "alice", ""], &["data1", ""], &["read", ""]]);
+        Spi::run("select rbac.load_policy('p, alice, data1, read', 'nopol')").unwrap();
+        assert!(pg_enforce("nopol", &["alice", "data1", "read"]));
+        assert!(!pg_enforce("nopol", &["", "", ""]));
+    }
+
+    #[pg_test]
+    fn path_and_glob_patterns() {
+        differential(
+            "pat",
+            PATTERNS,
+            "p, alice, /books/{id}
+             p, bob, /parent/{id}/child/{id}
+             p, carol, /api/*/info
+             p, dave, /data/**
+             p, erin, /static/*.css",
+            &[
+                &["alice", "bob", "carol", "dave", "erin"],
+                &[
+                    "/books/7",
+                    "/books/7/x",
+                    "/books/7?x=1",
+                    "/parent/1/child/1",
+                    "/parent/1/child/2",
+                    "/api/v1/info",
+                    "/api/v1/v2/info",
+                    "/data/a/b",
+                    "/static/site.css",
+                    "/static/a/b.css",
+                ],
+            ],
         );
     }
 
@@ -332,9 +459,9 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.a
     }
 
     #[pg_test]
-    #[should_panic(expected = "keyMatch2() is not supported")]
+    #[should_panic(expected = "myFunc() is not supported")]
     fn unsupported_matcher_is_rejected() {
-        Spi::run(&format!("select rbac.create_model($c${}$c$, 'bad')", ACL.replace("r.obj == p.obj", "keyMatch2(r.obj, p.obj)")))
+        Spi::run(&format!("select rbac.create_model($c${}$c$, 'bad')", ACL.replace("r.obj == p.obj", "myFunc(r.obj, p.obj)")))
             .unwrap();
     }
 

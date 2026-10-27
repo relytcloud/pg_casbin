@@ -1,0 +1,4 @@
+alice, bob, carol, member, admin
+d1, d2
+data
+read, write

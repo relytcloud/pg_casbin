@@ -1,4 +1,5 @@
--- Unsupported Casbin features are rejected when the model is created.
+-- Unsupported Casbin features are rejected when the model is created: application-defined
+-- functions, attribute access (ABAC) and unsupported effects.
 select rbac.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -7,7 +8,7 @@ p = sub, obj, act
 [policy_effect]
 e = some(where (p.eft == allow))
 [matchers]
-m = r.sub == p.sub && keyMatch2(r.obj, p.obj) && r.act == p.act
+m = r.sub == p.sub && myFunc(r.obj, p.obj) && r.act == p.act
 $$, 'bad');
 
 select rbac.create_model($$
@@ -18,7 +19,7 @@ p = sub, obj, act
 [policy_effect]
 e = some(where (p.eft == allow))
 [matchers]
-m = r.sub == p.sub && r.obj == p.obj && r.act != "delete"
+m = r.sub.Owner == p.sub && r.obj == p.obj
 $$, 'bad');
 
 select rbac.create_model($$
@@ -27,7 +28,7 @@ r = sub, obj, act
 [policy_definition]
 p = sub, obj, act
 [policy_effect]
-e = !some(where (p.eft == deny))
+e = some(where (p.eft == permit))
 [matchers]
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
