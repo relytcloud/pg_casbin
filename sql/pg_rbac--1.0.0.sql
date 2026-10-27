@@ -109,10 +109,13 @@ create function rbac.enforce_support(internal) returns internal
   as 'MODULE_PATHNAME', 'enforce_support_wrapper';
 
 -- Casbin enforce(). request follows request_definition order; a NULL field yields false.
+-- With a constant model, the planner hook inlines the model's decision expression instead
+-- (see templates.expr in rbac.model), so the planner can join it with the rest of the query.
 --   where rbac.enforce(array[$sub, ds.id, 'read'])
 --   where rbac.enforce(array[$sub, $dom, ds.id, 'read'], 'docs')
 create function rbac.enforce(request text[], model text default 'default') returns boolean
   language c stable parallel safe called on null input
+  cost 1000
   support rbac.enforce_support
   as 'MODULE_PATHNAME', 'enforce_wrapper';
 

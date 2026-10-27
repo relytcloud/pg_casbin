@@ -83,8 +83,35 @@ enum Ty {
 pub struct Translator<'a> {
     pub model: &'a str,
     pub c: &'a Compiled,
-    /// Read every rule field as '', as casbin-rs does when there are no p rules.
-    pub empty_policy: bool,
+}
+
+/// `p.x == a || p.x == b || ...` with request fields or literals on the other side: the rule
+/// column and its alternatives, which become one `= any(...)` index condition.
+pub fn any_of(alternatives: &[Expr], c: &Compiled) -> Option<(Operand, Vec<Operand>)> {
+    let mut col = None;
+    let mut values = vec![];
+    for alt in alternatives {
+        let (l, r) = equality(alt)?;
+        let (l, r) = (operand(l, c)?, operand(r, c)?);
+        let (p, v) = match (&l, &r) {
+            (Operand::P(_), Operand::R(_) | Operand::Lit(_)) => (l, r),
+            (Operand::R(_) | Operand::Lit(_), Operand::P(_)) => (r, l),
+            _ => return None,
+        };
+        if col.get_or_insert_with(|| p.clone()) != &p {
+            return None;
+        }
+        values.push(v);
+    }
+    Some((col?, values))
+}
+
+/// The arguments of a call of a role definition.
+pub fn role_args<'a>(e: &'a Expr, c: &Compiled) -> Option<&'a [Expr]> {
+    match e {
+        Expr::FnCall(f, _) if f.op_token.is_none() && c.roles.contains_key(f.name.as_str()) => Some(&f.args),
+        _ => None,
+    }
 }
 
 impl Translator<'_> {
@@ -95,7 +122,6 @@ impl Translator<'_> {
     pub fn operand(&self, o: &Operand) -> String {
         match o {
             Operand::R(i) => format!("${}", i + 1),
-            Operand::P(_) if self.empty_policy => "''".into(),
             Operand::P(i) => format!("p.v{i}"),
             Operand::Lit(s) => quote(s),
         }
@@ -120,6 +146,11 @@ impl Translator<'_> {
 
     fn expr(&self, e: &Expr) -> Result<(String, Ty), String> {
         match e {
+            Expr::Or(xs, _) if any_of(xs, self.c).is_some() => {
+                let (col, values) = any_of(xs, self.c).expect("checked");
+                let values: Vec<String> = values.iter().map(|v| self.operand(v)).collect();
+                Ok((format!("({} = any(array[{}]::text[]))", self.operand(&col), values.join(", ")), Ty::Bool))
+            }
             Expr::And(xs, _) | Expr::Or(xs, _) => {
                 let op = if matches!(e, Expr::And(..)) { " and " } else { " or " };
                 let parts = xs.iter().map(|x| self.condition(x)).collect::<Result<Vec<_>, _>>()?;
@@ -168,14 +199,22 @@ impl Translator<'_> {
             }
             let (m, r) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
-            return Ok((
-                format!(
-                    "({m} = {r} or exists (select 1 from {} c where c.member = {m} and c.role = {r} and {}))",
-                    closure_leaf(self.model, g),
-                    self.role_domain(g, dom.as_deref())
+            let (closure, dom) = (closure_leaf(self.model, g), self.role_domain(g, dom.as_deref()));
+            // When one side does not depend on the rule, list what it reaches with an
+            // uncorrelated subquery the planner turns into a join.
+            let rule_bound = |a: &Expr| !matches!(operand(a, self.c), Some(Operand::R(_) | Operand::Lit(_)));
+            let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
+                (false, true) => format!(
+                    "({r} in (select {m} union all select c.role from {closure} c where c.member = {m} and {dom}))"
                 ),
-                Ty::Bool,
-            ));
+                (true, false) => format!(
+                    "({m} in (select {r} union all select c.member from {closure} c where c.role = {r} and {dom}))"
+                ),
+                _ => format!(
+                    "({m} = {r} or exists (select 1 from {closure} c where c.member = {m} and c.role = {r} and {dom}))"
+                ),
+            };
+            return Ok((sql, Ty::Bool));
         }
         match (name, args.len()) {
             ("contains", 2) => match &args[0] {

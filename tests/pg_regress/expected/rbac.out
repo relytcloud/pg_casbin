@@ -100,14 +100,30 @@ where rbac.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
-                                                                     QUERY PLAN                                                                      
------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Sort
-         Sort Key: (abs((v - '0.15'::double precision)))
-         ->  Seq Scan on vec
-               Filter: (rbac.enforce(ARRAY['alice'::text, datasource_id, 'write'::text], 'rbac'::text) AND (dataset_id = ANY ('{ds1,ds2}'::text[])))
-(5 rows)
+         Sort Key: (abs((vec.v - '0.15'::double precision)))
+         ->  Nested Loop Semi Join
+               Join Filter: (rule_rbac__p.v1 = vec.datasource_id)
+               ->  Seq Scan on vec
+                     Filter: ((datasource_id IS NOT NULL) AND (dataset_id = ANY ('{ds1,ds2}'::text[])))
+               ->  Materialize
+                     ->  Nested Loop Semi Join
+                           Join Filter: (rule_rbac__p.v0 = ('alice'::text))
+                           ->  Append
+                                 ->  Index Only Scan using rule_rbac__p_v2_v0_v1_idx on rule_rbac__p
+                                       Index Cond: (v2 = 'write'::text)
+                                 ->  Subquery Scan on "*SELECT* 2"
+                                       ->  Result
+                                             One-Time Filter: false
+                           ->  Materialize
+                                 ->  Append
+                                       ->  Result
+                                       ->  Index Only Scan using role_closure_rbac__g_member_dom_role_idx on role_closure_rbac__g c
+                                             Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
+(21 rows)
 
 select datasource_id, dataset_id from vec
 where rbac.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')

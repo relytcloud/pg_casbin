@@ -121,15 +121,25 @@ pub fn exists(client: &SpiClient, name: &str) -> bool {
 
 /// Cached model for `name`; call inside `privileged`.
 pub fn model(name: &str) -> Rc<Loaded> {
+    try_model(name).unwrap_or_else(|| error!("model \"{name}\" does not exist"))
+}
+
+/// Cached model for `name`, or None if it does not exist.
+pub fn try_model(name: &str) -> Option<Rc<Loaded>> {
     check_stale();
     if let Some(m) = MODELS.with(|m| m.borrow().get(name).cloned()) {
-        return m;
+        return Some(m);
     }
-    let c = Spi::connect(|client| load_compiled(client, name))
-        .unwrap_or_else(|| error!("model \"{name}\" does not exist"));
+    let c = Spi::connect(|client| load_compiled(client, name))?;
     let m = Rc::new(Loaded { c, check: RefCell::new(None) });
     MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
-    m
+    Some(m)
+}
+
+/// The extension owner, as whom rule tables are read on behalf of callers.
+pub fn owner() -> pg_sys::Oid {
+    model_relid();
+    OWNER.get()
 }
 
 pub struct Loaded {

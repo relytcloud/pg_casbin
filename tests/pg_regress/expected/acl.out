@@ -64,9 +64,9 @@ select p->>'obj' as obj from rbac.get_policy('p', 'acl') p where p->>'sub' = 'al
 
 -- The compiled form is readable for debugging.
 select compiled -> 'templates' ->> 'check' from rbac.model where name = 'acl';
-                                                                                                       ?column?                                                                                                        
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- select case when exists (select 1 from rbac.rule_acl__p) then (select exists (select 1 from rbac.rule_acl__p p where (($1 = p.v0) and ($2 = p.v1) and ($3 = p.v2)))) else (($1 = '') and ($2 = '') and ($3 = '')) end
+                                                                                                                       ?column?                                                                                                                        
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ select exists (select 1 from (select id, v0, v1, v2, v3, v4, v5 from rbac.rule_acl__p union all select null::bigint, '', '', '', '', '', '' where not exists (select 1 from rbac.rule_acl__p)) p where (($1 = p.v0) and ($2 = p.v1) and ($3 = p.v2)))
 (1 row)
 
 select rbac.drop_model('acl');

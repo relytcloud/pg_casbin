@@ -91,11 +91,17 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         format!("array[{}]::text[]", items.join(", "))
     }
 
+    /// rbac.enforce both inlined by the planner hook (constant model) and run as the C function
+    /// (non-constant model); the two must agree.
     fn pg_enforce(model: &str, req: &[&str]) -> bool {
         let req: Vec<Option<&str>> = req.iter().map(|v| Some(*v)).collect();
-        Spi::get_one(&format!("select rbac.enforce({}, '{model}')", array(&req)))
-            .unwrap()
-            .unwrap()
+        let (inlined, called) = Spi::get_two::<bool, bool>(&format!(
+            "select rbac.enforce({a}, '{model}'), rbac.enforce({a}, '{model}' || '')",
+            a = array(&req)
+        ))
+        .unwrap();
+        assert_eq!(inlined, called, "inlined and called enforce disagree on {req:?}");
+        inlined.unwrap()
     }
 
     fn cartesian<'a>(domains: &[&[&'a str]]) -> Vec<Vec<&'a str>> {
@@ -480,6 +486,26 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         assert!(texts(&format!("explain (costs off) {plain}")).join("\n").contains("jsonb_object"));
         assert_eq!(texts(q), texts(&plain));
         assert_eq!(texts(q), [r#"{"act": "read", "dom": "d1", "eft": "allow", "obj": "data", "sub": "admin"}"#]);
+    }
+
+    #[pg_test]
+    fn enforce_is_inlined_as_a_join() {
+        setup(
+            "inl",
+            RBAC_DOM,
+            "p, reader, d1, folder, read, allow\np, alice, d1, secret, read, deny\n\
+             g, alice, reader, d1\ng2, doc1, folder\ng2, secret, folder",
+        );
+        Spi::run("create table inl_docs as select 'doc' || g as id from generate_series(1, 1000) g").unwrap();
+        Spi::run("insert into inl_docs values ('secret'), ('folder')").unwrap();
+        Spi::run("analyze inl_docs").unwrap();
+        let q = "select id from inl_docs d where rbac.enforce(array['alice', 'd1', d.id, 'read'], 'inl') order by id";
+        let plan = texts(&format!("explain (costs off) {q}")).join("\n");
+        assert!(!plan.contains("rbac.enforce") && plan.contains("Semi Join") && plan.contains("Anti Join"), "{plan}");
+        let called = q.replace("'inl')", "'inl' || '')");
+        assert!(texts(&format!("explain (costs off) {called}")).join("\n").contains("rbac.enforce"));
+        assert_eq!(texts(q), ["doc1", "folder"]);
+        assert_eq!(texts(q), texts(&called));
     }
 
     #[pg_test]

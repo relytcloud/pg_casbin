@@ -1,0 +1,244 @@
+-- Plans for inlined enforce(): the user's roles come from the role closure (index on member) and
+-- lead to their rules (one index led by each rule column bound to a request field). The planner
+-- estimates from per-table statistics, so the number of roles a member has shapes the plan; how
+-- many rules those roles grant lives in another table, which the estimates cannot see.
+set max_parallel_workers_per_gather = 0;
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+$$, 'card');
+ create_model 
+--------------
+ 
+(1 row)
+
+create table docs (id text primary key, body text);
+insert into docs select 'doc' || g, repeat('x', 50) from generate_series(1, 20000) g;
+-- alice's role grants 5 documents, bob's 15000.
+select rbac.add_policies(array(select array['reader', 'doc' || g, 'read'] from generate_series(1, 5) g), model => 'card');
+ add_policies 
+--------------
+ t
+(1 row)
+
+select rbac.add_policies(array(select array['staff', 'doc' || g, 'read'] from generate_series(1, 15000) g), model => 'card');
+ add_policies 
+--------------
+ t
+(1 row)
+
+select rbac.add_roles(array[array['alice', 'reader'], array['bob', 'staff']], model => 'card');
+ add_roles 
+-----------
+ t
+(1 row)
+
+-- carol has one small team, dave 200 teams of 50 documents each.
+select rbac.add_policies(array(
+  select array['team' || t, 'doc' || (t * 50 + d), 'write'] from generate_series(1, 200) t, generate_series(1, 50) d),
+  model => 'card');
+ add_policies 
+--------------
+ t
+(1 row)
+
+select rbac.add_role(array['carol', 'team1'], model => 'card');
+ add_role 
+----------
+ t
+(1 row)
+
+select rbac.add_roles(array(select array['dave', 'team' || t] from generate_series(1, 200) t), model => 'card');
+ add_roles 
+-----------
+ t
+(1 row)
+
+analyze docs;
+analyze rbac.rule;
+analyze rbac.role_closure;
+-- alice's role grants 5 documents and bob's 15000, yet both get the same plan: roles, then an
+-- index-only lookup of their rules, hashed against docs.
+explain (costs off) select id from docs d where rbac.enforce(array['alice', d.id, 'read'], 'card');
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = rule_card__p.v1)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: rule_card__p.v1
+               ->  Nested Loop
+                     ->  HashAggregate
+                           Group Key: ('alice'::text)
+                           ->  Append
+                                 ->  Result
+                                 ->  Seq Scan on role_closure_card__g c
+                                       Filter: ((member = 'alice'::text) AND (dom = ''::text))
+                     ->  Append
+                           ->  Index Only Scan using rule_card__p_v2_v0_v1_idx on rule_card__p
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ('alice'::text)))
+                           ->  Subquery Scan on "*SELECT* 2"
+                                 Filter: (('alice'::text) = "*SELECT* 2"."?column?")
+                                 ->  Result
+                                       One-Time Filter: false
+(20 rows)
+
+explain (costs off) select id from docs d where rbac.enforce(array['bob', d.id, 'read'], 'card');
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = rule_card__p.v1)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: rule_card__p.v1
+               ->  Nested Loop
+                     ->  HashAggregate
+                           Group Key: ('bob'::text)
+                           ->  Append
+                                 ->  Result
+                                 ->  Seq Scan on role_closure_card__g c
+                                       Filter: ((member = 'bob'::text) AND (dom = ''::text))
+                     ->  Append
+                           ->  Index Only Scan using rule_card__p_v2_v0_v1_idx on rule_card__p
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ('bob'::text)))
+                           ->  Subquery Scan on "*SELECT* 2"
+                                 Filter: (('bob'::text) = "*SELECT* 2"."?column?")
+                                 ->  Result
+                                       One-Time Filter: false
+(20 rows)
+
+-- The number of roles does show: carol's one role looks its rules up through the index, dave's
+-- 200 roles switch that step to a hash join over the rules.
+explain (costs off) select id from docs d where rbac.enforce(array['carol', d.id, 'write'], 'card');
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = rule_card__p.v1)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: rule_card__p.v1
+               ->  Nested Loop
+                     ->  HashAggregate
+                           Group Key: ('carol'::text)
+                           ->  Append
+                                 ->  Result
+                                 ->  Seq Scan on role_closure_card__g c
+                                       Filter: ((member = 'carol'::text) AND (dom = ''::text))
+                     ->  Append
+                           ->  Index Only Scan using rule_card__p_v2_v0_v1_idx on rule_card__p
+                                 Index Cond: ((v2 = 'write'::text) AND (v0 = ('carol'::text)))
+                           ->  Subquery Scan on "*SELECT* 2"
+                                 Filter: (('carol'::text) = "*SELECT* 2"."?column?")
+                                 ->  Result
+                                       One-Time Filter: false
+(20 rows)
+
+explain (costs off) select id from docs d where rbac.enforce(array['dave', d.id, 'write'], 'card');
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = rule_card__p.v1)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: rule_card__p.v1
+               ->  Hash Join
+                     Hash Cond: (rule_card__p.v0 = ('dave'::text))
+                     ->  Append
+                           ->  Seq Scan on rule_card__p
+                                 Filter: ('write'::text = v2)
+                           ->  Subquery Scan on "*SELECT* 2"
+                                 ->  Result
+                                       One-Time Filter: false
+                     ->  Hash
+                           ->  HashAggregate
+                                 Group Key: ('dave'::text)
+                                 ->  Append
+                                       ->  Result
+                                       ->  Seq Scan on role_closure_card__g c
+                                             Filter: ((member = 'dave'::text) AND (dom = ''::text))
+(21 rows)
+
+-- A prepared statement plans per user the same way.
+prepare readable(text) as select id from docs d where rbac.enforce(array[$1, d.id, 'read'], 'card');
+explain (costs off) execute readable('alice');
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = rule_card__p.v1)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: rule_card__p.v1
+               ->  Nested Loop
+                     ->  HashAggregate
+                           Group Key: ('alice'::text)
+                           ->  Append
+                                 ->  Result
+                                 ->  Seq Scan on role_closure_card__g c
+                                       Filter: ((member = 'alice'::text) AND (dom = ''::text))
+                     ->  Append
+                           ->  Index Only Scan using rule_card__p_v2_v0_v1_idx on rule_card__p
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ('alice'::text)))
+                           ->  Subquery Scan on "*SELECT* 2"
+                                 Filter: (('alice'::text) = "*SELECT* 2"."?column?")
+                                 ->  Result
+                                       One-Time Filter: false
+(20 rows)
+
+explain (costs off) execute readable('bob');
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = rule_card__p.v1)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: rule_card__p.v1
+               ->  Nested Loop
+                     ->  HashAggregate
+                           Group Key: ('bob'::text)
+                           ->  Append
+                                 ->  Result
+                                 ->  Seq Scan on role_closure_card__g c
+                                       Filter: ((member = 'bob'::text) AND (dom = ''::text))
+                     ->  Append
+                           ->  Index Only Scan using rule_card__p_v2_v0_v1_idx on rule_card__p
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ('bob'::text)))
+                           ->  Subquery Scan on "*SELECT* 2"
+                                 Filter: (('bob'::text) = "*SELECT* 2"."?column?")
+                                 ->  Result
+                                       One-Time Filter: false
+(20 rows)
+
+deallocate readable;
+-- The answers do not depend on the plan.
+select u, (select count(*) from docs d where rbac.enforce(array[u, d.id, a], 'card')) as inlined,
+       (select count(*) from docs d where rbac.enforce(array[u, d.id, a], 'card' || '')) as called
+from (values ('alice', 'read'), ('bob', 'read'), ('carol', 'write'), ('dave', 'write')) v(u, a);
+   u   | inlined | called 
+-------+---------+--------
+ alice |       5 |      5
+ bob   |   15000 |  15000
+ carol |      50 |     50
+ dave  |   10000 |  10000
+(4 rows)
+
+drop table docs;
+select rbac.drop_model('card');
+ drop_model 
+------------
+ 
+(1 row)
+

@@ -1,12 +1,12 @@
 //! Compiles a Casbin model into SQL templates over the model's rule/closure partitions.
 
-use crate::translate::{self, equality, operand, unescape, Operand, Translator};
+use crate::translate::{self, any_of, equality, operand, role_args, unescape, Operand, Translator};
 use casbin::{DefaultModel, Model};
 use rhai::Expr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const COMPILER_VERSION: i32 = 3;
+pub const COMPILER_VERSION: i32 = 6;
 const MAX_FIELDS: usize = 6;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -40,7 +40,10 @@ pub enum Effect {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Templates {
-    /// Returns one boolean; request fields are bound to $1..$n.
+    /// Boolean expression deciding a request whose fields are $1..$n (never NULL); the
+    /// planner hook inlines it in place of rbac.enforce().
+    pub expr: String,
+    /// `select <expr>`, run by rbac.enforce() itself.
     pub check: String,
 }
 
@@ -171,10 +174,10 @@ pub fn compile(
         effect,
         matcher,
         max_hierarchy_level,
-        templates: Templates { check: String::new() },
+        templates: Templates { expr: String::new(), check: String::new() },
     };
-    let check = Gen { model, c: &c, root: translate::root(&ast) }.check()?;
-    c.templates = Templates { check };
+    let expr = Gen { model, c: &c, root: translate::root(&ast) }.expr()?;
+    c.templates = Templates { check: format!("select {expr}"), expr };
     Ok(c)
 }
 
@@ -201,23 +204,24 @@ pub fn ddl(model: &str, c: &Compiled) -> Vec<String> {
             quote(g)
         ));
     }
-    let mut cols: Vec<usize> = vec![];
-    let ast = translate::parse(&c.matcher).expect("compiled matcher parses");
-    translate::walk(translate::root(&ast), &mut |e| {
-        if let Some((l, r)) = equality(e) {
-            let (l, r) = (operand(l, c), operand(r, c));
-            for (a, b) in [(&l, &r), (&r, &l)] {
-                if let (Some(Operand::P(i)), Some(Operand::R(_))) = (a, b) {
-                    if !cols.contains(i) {
-                        cols.push(*i);
-                    }
-                }
-            }
-        }
-    });
-    if !cols.is_empty() {
-        let cols: Vec<String> = cols.iter().map(|i| format!("v{i}")).collect();
-        out.push(format!("create index on {} ({})", rule_leaf(model, "p"), cols.join(", ")));
+    let leaf = rule_leaf(model, "p");
+    let cols: Vec<String> = bound_columns(c).iter().map(|i| format!("v{i}")).collect();
+    // One index led by each bound column: whichever request field varies per row of the
+    // enclosing query, the others narrow the rules, and either side of the join can drive.
+    for (i, lead) in cols.iter().enumerate() {
+        let rest = cols.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.as_str());
+        let keys: Vec<&str> = std::iter::once(lead.as_str()).chain(rest).collect();
+        out.push(format!("create index on {leaf} ({})", keys.join(", ")));
+    }
+    if cols.len() > 1 {
+        out.push(format!("create statistics on {} from {leaf}", cols.join(", ")));
+    }
+    // Indexes inherited from rbac.role_closure lead with its constant model/gtype columns.
+    for g in c.roles.keys() {
+        let closure = closure_leaf(model, g);
+        out.push(format!("create index on {closure} (member, dom, role)"));
+        out.push(format!("create index on {closure} (role, dom, member)"));
+        out.push(format!("create statistics on dom, member, role from {closure}"));
     }
     for t in triggered {
         out.push(format!(
@@ -230,6 +234,50 @@ pub fn ddl(model: &str, c: &Compiled) -> Vec<String> {
         ));
     }
     out
+}
+
+/// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as the
+/// rule side of a role call whose other side is a request field or literal.
+fn bound_columns(c: &Compiled) -> Vec<usize> {
+    let ast = translate::parse(&c.matcher).expect("compiled matcher parses");
+    let mut cols: Vec<usize> = vec![];
+    let mut add = |o: Option<Operand>| {
+        if let Some(Operand::P(i)) = o {
+            if !cols.contains(&i) {
+                cols.push(i);
+            }
+        }
+    };
+    let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
+    translate::walk(translate::root(&ast), &mut |e| {
+        if let Some((l, r)) = equality(e) {
+            let (l, r) = (operand(l, c), operand(r, c));
+            if request(&r) {
+                add(l.clone());
+            }
+            if request(&l) {
+                add(r);
+            }
+        }
+        if let Expr::Or(xs, _) = e {
+            if let Some((col, values)) = any_of(xs, c) {
+                if values.iter().any(|v| matches!(v, Operand::R(_))) {
+                    add(Some(col));
+                }
+            }
+        }
+        if let Some(args) = role_args(e, c) {
+            let ops: Vec<Option<Operand>> = args.iter().take(2).map(|a| operand(a, c)).collect();
+            let fixed = |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
+            if fixed(&ops[0]) {
+                add(ops[1].clone());
+            }
+            if fixed(&ops[1]) {
+                add(ops[0].clone());
+            }
+        }
+    });
+    cols
 }
 
 /// Statements that recompute the closure of role definition `g` up to the hierarchy limit.
@@ -306,24 +354,32 @@ struct Gen<'a> {
 }
 
 impl Gen<'_> {
-    fn tr(&self, empty_policy: bool) -> Translator<'_> {
-        Translator { model: self.model, c: self.c, empty_policy }
+    /// The p rules, or a single all-empty allow rule when there are none: with no p rules
+    /// casbin-rs evaluates the matcher once against an empty rule.
+    fn rows(&self) -> String {
+        let p = rule_leaf(self.model, "p");
+        let eft = self.c.policy.iter().position(|f| f == "eft");
+        let empty: Vec<&str> = (0..6).map(|i| if Some(i) == eft { "'allow'" } else { "''" }).collect();
+        format!(
+            "(select id, v0, v1, v2, v3, v4, v5 from {p} \
+             union all select null::bigint, {} where not exists (select 1 from {p})) p",
+            empty.join(", ")
+        )
     }
 
-    /// The check query: one boolean for request fields bound to $1..$n.
-    fn check(&self) -> Result<String, String> {
-        let p = rule_leaf(self.model, "p");
-        let matched = self.tr(false).condition(self.root)?;
+    /// The decision for request fields $1..$n as one boolean expression.
+    fn expr(&self) -> Result<String, String> {
+        let rows = self.rows();
+        let matched = Translator { model: self.model, c: self.c }.condition(self.root)?;
         let field = |name: &str| self.c.policy.iter().position(|f| f == name).map(|i| format!("p.v{i}"));
-        let rows = |eft_value: &str| match field("eft") {
-            Some(e) => format!("select 1 from {p} p where {e} = {} and {matched}", quote(eft_value)),
-            None => format!("select 1 from {p} p where {matched}"),
+        let matching = |eft_value: &str| match field("eft") {
+            Some(e) => format!("exists (select 1 from {rows} where {e} = {} and {matched})", quote(eft_value)),
+            None => format!("exists (select 1 from {rows} where {matched})"),
         };
-        let (allow, deny) = (rows("allow"), rows("deny"));
-        let q = match (self.c.effect, field("eft")) {
-            (Effect::DenyOverride, Some(_)) => format!("select not exists ({deny})"),
-            (Effect::DenyOverride, None) => "select true".into(),
-            (Effect::AllowAndNotDeny, Some(_)) => format!("select exists ({allow}) and not exists ({deny})"),
+        Ok(match (self.c.effect, field("eft")) {
+            (Effect::DenyOverride, Some(_)) => format!("not {}", matching("deny")),
+            (Effect::DenyOverride, None) => "true".into(),
+            (Effect::AllowAndNotDeny, Some(_)) => format!("{} and not {}", matching("allow"), matching("deny")),
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 let mut keys = vec![];
                 if let Some(pr) = field("priority") {
@@ -339,19 +395,13 @@ impl Gen<'_> {
                 }
                 keys.push("p.id".into());
                 format!(
-                    "select coalesce((select {eft} = 'allow' from {p} p where {eft} in ('allow', 'deny') \
+                    "coalesce((select {eft} = 'allow' from {rows} where {eft} in ('allow', 'deny') \
                      and {matched} order by {} limit 1), false)",
                     keys.join(", ")
                 )
             }
-            _ => format!("select exists ({allow})"),
-        };
-        // With no p rules casbin-rs evaluates the matcher once against an all-empty rule.
-        let empty = match self.c.effect {
-            Effect::DenyOverride => "true".into(),
-            _ => self.tr(true).condition(self.root)?,
-        };
-        Ok(format!("select case when exists (select 1 from {p}) then ({q}) else {empty} end"))
+            _ => matching("allow"),
+        })
     }
 }
 
@@ -404,6 +454,17 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.fields["p2"], ["sub", "tenant", "obj"]);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "p2", "g"]);
         assert!(c.templates.check.contains("c.dom in ($2, '*')"));
+        assert!(c.templates.check.contains("(p.v1 = any(array[$2, '*']::text[]))"), "{}", c.templates.check);
+        let ddl = ddl("ent", &c);
+        for stmt in [
+            "create index on rbac.rule_ent__p (v1, v3, v0)",
+            "create index on rbac.rule_ent__p (v3, v1, v0)",
+            "create index on rbac.rule_ent__p (v0, v1, v3)",
+            "create statistics on v1, v3, v0 from rbac.rule_ent__p",
+            "create index on rbac.role_closure_ent__g (member, dom, role)",
+        ] {
+            assert!(ddl.iter().any(|s| s == stmt), "missing {stmt}: {ddl:#?}");
+        }
     }
 
     #[test]
