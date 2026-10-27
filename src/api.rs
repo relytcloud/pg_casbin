@@ -16,8 +16,13 @@ fn check_name(name: &str) {
     }
 }
 
-fn compile_or_error(name: &str, conf: &str, max_hierarchy_level: i32) -> compile::Compiled {
-    compile::compile(name, conf, max_hierarchy_level)
+fn compile_or_error(
+    name: &str,
+    conf: &str,
+    max_hierarchy_level: i32,
+    role_domain_wildcard: Option<&str>,
+) -> compile::Compiled {
+    compile::compile(name, conf, max_hierarchy_level, role_domain_wildcard)
         .unwrap_or_else(|e| error!("cannot compile model \"{name}\": {e}"))
 }
 
@@ -34,9 +39,9 @@ fn drop_objects(client: &mut SpiClient, name: &str) {
 }
 
 #[pg_extern(sql = false)]
-fn create_model(conf: &str, name: &str, max_hierarchy_level: i32) {
+fn create_model(conf: &str, name: &str, max_hierarchy_level: i32, role_domain_wildcard: Option<&str>) {
     check_name(name);
-    let c = compile_or_error(name, conf, max_hierarchy_level);
+    let c = compile_or_error(name, conf, max_hierarchy_level, role_domain_wildcard);
     privileged(|| {
         Spi::connect_mut(|client| {
             if catalog::exists(client, name) {
@@ -57,9 +62,9 @@ fn create_model(conf: &str, name: &str, max_hierarchy_level: i32) {
 }
 
 #[pg_extern(sql = false)]
-fn alter_model(conf: &str, name: &str, max_hierarchy_level: i32) {
+fn alter_model(conf: &str, name: &str, max_hierarchy_level: i32, role_domain_wildcard: Option<&str>) {
     check_name(name);
-    let c = compile_or_error(name, conf, max_hierarchy_level);
+    let c = compile_or_error(name, conf, max_hierarchy_level, role_domain_wildcard);
     privileged(|| {
         Spi::connect_mut(|client| {
             let exists = !client
@@ -183,16 +188,18 @@ fn principals(sub: &str, dom: &str, model: &str, gtype: &str) -> Vec<String> {
         if !m.c.roles.contains_key(gtype) {
             error!("model \"{model}\" has no role definition \"{gtype}\"");
         }
+        let wildcard = m.c.wildcard(gtype).unwrap_or(dom);
         let roles = Spi::connect(|client| {
             client
                 .select(
                     format!(
-                        "select role from {} where member = $1 and dom = $2 order by depth, role",
+                        "select role from {} where member = $1 and dom in ($2, $3) \
+                         group by role order by min(depth), role",
                         closure_leaf(model, gtype)
                     )
                     .as_str(),
                     None,
-                    &[sub.into(), dom.into()],
+                    &[sub.into(), dom.into(), wildcard.into()],
                 )?
                 .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
                 .collect::<Result<Vec<_>, _>>()

@@ -73,12 +73,9 @@ select rbac.export_policy('acl');
 
 -- The compiled form is readable for debugging.
 select jsonb_pretty(compiled -> 'templates' -> 'check') from rbac.model where name = 'acl';
-                                        jsonb_pretty                                         
----------------------------------------------------------------------------------------------
- {                                                                                          +
-     "deny": null,                                                                          +
-     "allow": "select 1 from rbac.rule_acl__p p where $1 = p.v0 and $2 = p.v1 and $3 = p.v2"+
- }
+                                           jsonb_pretty                                           
+--------------------------------------------------------------------------------------------------
+ "select exists (select 1 from rbac.rule_acl__p p where ($1 = p.v0 and $2 = p.v1 and $3 = p.v2))"
 (1 row)
 
 select rbac.drop_model('acl');

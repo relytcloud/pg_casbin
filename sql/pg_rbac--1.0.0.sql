@@ -55,20 +55,25 @@ create index on rbac.role_closure (model, gtype, dom, role, member);
 ------------------------------------------------------------------------------
 
 -- Parses and compiles conf; creates rule/closure partitions, indexes and triggers.
--- Supported in 1.0: matchers built from `&&`, `==` on r/p fields and string literals,
--- g-style calls with 2 or 3 (domain) args on either subject or object side;
--- effects some(allow) and some(allow) && !some(deny). Anything else is rejected here,
--- including domain/role-name matching functions and conditional role links.
+-- Supported in 1.0: matchers built from `&&`, `||`, parentheses, `==` on r/p fields and string
+-- literals, keyMatch(), and g-style calls with 2 or 3 (domain) args on either side; effects
+-- some(allow), some(allow) && !some(deny), and priority(p.eft) || deny (lowest p.priority wins,
+-- as in casbin-go). Only policy type p is enforced; p2, p3, ... are stored. Anything else is
+-- rejected here, including role-name matching functions and conditional role links.
 -- max_hierarchy_level: role links followed at most, as in casbin-go (default 10).
+-- role_domain_wildcard: role links in this domain apply in every domain, like Casbin with a
+-- keyMatch domain matching function and '*' links (default: none).
 create function rbac.create_model(conf text, name text default 'default',
-                                  max_hierarchy_level int default 10) returns void
-  language c volatile strict security definer
+                                  max_hierarchy_level int default 10,
+                                  role_domain_wildcard text default null) returns void
+  language c volatile security definer
   as 'MODULE_PATHNAME', 'create_model_wrapper';
 
 -- Recompiles; fails if stored rules use a ptype the new conf no longer defines.
 create function rbac.alter_model(conf text, name text default 'default',
-                                 max_hierarchy_level int default 10) returns void
-  language c volatile strict security definer
+                                 max_hierarchy_level int default 10,
+                                 role_domain_wildcard text default null) returns void
+  language c volatile security definer
   as 'MODULE_PATHNAME', 'alter_model_wrapper';
 
 -- Drops the model and all of its rules.
@@ -155,6 +160,6 @@ create trigger rule_truncate after truncate on rbac.rule
 grant usage on schema rbac to public;
 grant select on rbac.model to public;
 revoke execute on function
-  rbac.create_model(text, text, int), rbac.alter_model(text, text, int), rbac.drop_model(text),
+  rbac.create_model(text, text, int, text), rbac.alter_model(text, text, int, text), rbac.drop_model(text),
   rbac.load_policy(text, text, text, boolean), rbac.export_policy(text)
   from public;

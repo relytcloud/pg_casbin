@@ -7,9 +7,9 @@ p = sub, obj, act
 [policy_effect]
 e = some(where (p.eft == allow))
 [matchers]
-m = r.sub == p.sub && keyMatch(r.obj, p.obj) && r.act == p.act
+m = r.sub == p.sub && keyMatch2(r.obj, p.obj) && r.act == p.act
 $$, 'bad');
-ERROR:  cannot compile model "bad": matcher function keyMatch() is not supported
+ERROR:  cannot compile model "bad": matcher function keyMatch2() is not supported
 select rbac.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -18,25 +18,39 @@ p = sub, obj, act
 [policy_effect]
 e = some(where (p.eft == allow))
 [matchers]
-m = r.sub == p.sub && r.obj == p.obj || r.sub == "root"
+m = r.sub == p.sub && r.obj == p.obj && r.act != "delete"
 $$, 'bad');
-ERROR:  cannot compile model "bad": matcher syntax not supported near "|| r.sub == "root""
+ERROR:  cannot compile model "bad": matcher syntax not supported near "!= "delete""
 select rbac.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
 p = sub, obj, act
 [policy_effect]
-e = priority(p.eft) || deny
+e = !some(where (p.eft == deny))
 [matchers]
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
-ERROR:  cannot compile model "bad": policy effect priority(p.eft) || deny is not supported
+ERROR:  cannot compile model "bad": policy effect !some(where (p.eft == deny)) is not supported
 -- Model names become part of table names.
 select rbac.create_model('', 'Bad-Name');
 ERROR:  invalid model name "Bad-Name": use at most 32 lowercase letters, digits and single underscores, starting with a letter
 select rbac.create_model('', 'a__b');
 ERROR:  invalid model name "a__b": use at most 32 lowercase letters, digits and single underscores, starting with a letter
+-- A wildcard role domain needs a domain-scoped role definition.
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+$$, 'bad', role_domain_wildcard => '*');
+ERROR:  cannot compile model "bad": role_domain_wildcard requires a role definition with a domain
 select rbac.enforce(array['alice', 'data', 'read'], 'missing');
 ERROR:  model "missing" does not exist
 select rbac.create_model($$

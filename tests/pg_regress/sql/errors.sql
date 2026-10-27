@@ -7,7 +7,7 @@ p = sub, obj, act
 [policy_effect]
 e = some(where (p.eft == allow))
 [matchers]
-m = r.sub == p.sub && keyMatch(r.obj, p.obj) && r.act == p.act
+m = r.sub == p.sub && keyMatch2(r.obj, p.obj) && r.act == p.act
 $$, 'bad');
 
 select rbac.create_model($$
@@ -18,7 +18,7 @@ p = sub, obj, act
 [policy_effect]
 e = some(where (p.eft == allow))
 [matchers]
-m = r.sub == p.sub && r.obj == p.obj || r.sub == "root"
+m = r.sub == p.sub && r.obj == p.obj && r.act != "delete"
 $$, 'bad');
 
 select rbac.create_model($$
@@ -27,7 +27,7 @@ r = sub, obj, act
 [policy_definition]
 p = sub, obj, act
 [policy_effect]
-e = priority(p.eft) || deny
+e = !some(where (p.eft == deny))
 [matchers]
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
@@ -35,6 +35,20 @@ $$, 'bad');
 -- Model names become part of table names.
 select rbac.create_model('', 'Bad-Name');
 select rbac.create_model('', 'a__b');
+
+-- A wildcard role domain needs a domain-scoped role definition.
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+$$, 'bad', role_domain_wildcard => '*');
 
 select rbac.enforce(array['alice', 'data', 'read'], 'missing');
 

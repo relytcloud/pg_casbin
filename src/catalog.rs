@@ -1,6 +1,6 @@
 //! Model catalog access: privilege switching, per-backend model cache and its invalidation.
 
-use crate::compile::{Compiled, Rows, COMPILER_VERSION};
+use crate::compile::{Compiled, COMPILER_VERSION};
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use pgrx::datum::DatumWithOid;
@@ -139,22 +139,10 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    fn sql(&self, hole: Option<usize>) -> String {
+    fn sql(&self, hole: Option<usize>) -> &str {
         match hole {
-            None => {
-                let Rows { allow, deny } = &self.c.templates.check;
-                match deny {
-                    Some(d) => format!("select exists ({allow}) and not exists ({d})"),
-                    None => format!("select exists ({allow})"),
-                }
-            }
-            Some(h) => {
-                let Rows { allow, deny } = &self.c.templates.set[&self.c.request[h]];
-                match deny {
-                    Some(d) => format!("({allow}) except ({d})"),
-                    None => format!("select distinct v from ({allow}) s"),
-                }
-            }
+            None => &self.c.templates.check,
+            Some(h) => &self.c.templates.set[&self.c.request[h]],
         }
     }
 
@@ -163,7 +151,7 @@ impl Loaded {
             return s.clone();
         }
         let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.c.request.len()];
-        let s = Rc::new(client.prepare(self.sql(hole).as_str(), &types).or_error().keep());
+        let s = Rc::new(client.prepare(self.sql(hole), &types).or_error().keep());
         self.stmts.borrow_mut().insert(hole, s.clone());
         s
     }

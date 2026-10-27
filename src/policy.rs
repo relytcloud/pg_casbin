@@ -98,8 +98,10 @@ pub fn parse_csv_line(line: &str) -> Option<Vec<String>> {
     Some(fields)
 }
 
-fn parse_policy(c: &Compiled, policy: &str) -> BTreeSet<Rule> {
-    let mut out = BTreeSet::new();
+/// Rules in file order, without duplicates; order decides priority ties.
+fn parse_policy(c: &Compiled, policy: &str) -> Vec<Rule> {
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
     for (n, line) in policy.lines().enumerate() {
         let Some(fields) = parse_csv_line(line) else { continue };
         let (ptype, vals) = fields.split_first().expect("at least one field");
@@ -109,7 +111,9 @@ fn parse_policy(c: &Compiled, policy: &str) -> BTreeSet<Rule> {
         }
         let mut v: [String; FIELDS] = Default::default();
         v[..vals.len()].clone_from_slice(vals);
-        out.insert((ptype.clone(), v));
+        if seen.insert((ptype.clone(), v.clone())) {
+            out.push((ptype.clone(), v));
+        }
     }
     out
 }
@@ -161,9 +165,10 @@ pub fn load_policy(policy: &str, model: &str, mode: &str, dry_run: bool) -> Load
     privileged(|| {
         Spi::connect_mut(|client| {
             let c = load_compiled(client, model).unwrap_or_else(|| error!("model \"{model}\" does not exist"));
-            let want = parse_policy(&c, policy);
+            let want_list = parse_policy(&c, policy);
+            let want: BTreeSet<Rule> = want_list.iter().cloned().collect();
             let have = stored_rules(client, model);
-            let added: Vec<&Rule> = want.difference(&have).collect();
+            let added: Vec<&Rule> = want_list.iter().filter(|r| !have.contains(*r)).collect();
             let removed: Vec<&Rule> = if replace { have.difference(&want).collect() } else { vec![] };
             let result = c
                 .ptypes()
