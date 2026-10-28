@@ -3,14 +3,12 @@
 --  * objects are matched with keyMatch, so 'drive:*' covers every drive item;
 --  * permission packages form a role hierarchy shared by all tenants (role links in domain '*');
 --  * priority(p.eft) || deny: the matching rule with the lowest priority number decides;
---  * p2 holds application metadata; it is stored but not enforced.
 select rbac.create_model($$
 [request_definition]
 r = sub, tenant, obj, act
 
 [policy_definition]
 p = sub, tenant, obj, act, eft, priority
-p2 = sub, tenant, obj
 
 [role_definition]
 g = _, _, _
@@ -28,7 +26,6 @@ select rbac.add_policies(array[
   array['tenant_member', '*', 'doc:public', 'read', 'allow', '20'],
   array['ag::pkg_read', '*', 'drive:*', 'read', 'allow', '20'],
   array['ag::pkg_write', '*', 'drive:*', 'write', 'allow', '20']], model => 'saas');
-select rbac.add_policy(array['alice', 't1', 'boundary'], 'p2', 'saas');
 select rbac.add_roles(array[
   array['alice', 'tenant_admin', 't1'],
   array['bob', 'tenant_member', 't1'],

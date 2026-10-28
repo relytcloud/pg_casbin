@@ -6,17 +6,20 @@ pub mod matcher;
 
 pub use ddl::{closure_rebuild, ddl, subject_levels};
 
-use crate::model::Model;
+use crate::model::{Model, RoleDefinition};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ops::Deref;
 
-pub const COMPILER_VERSION: i32 = 7;
+pub const COMPILER_VERSION: i32 = 9;
 
 /// A model with pg_rbac's options and the SQL generated for it; stored in rbac.model.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Compiled {
     #[serde(flatten)]
     pub model: Model,
+    /// Field names per policy type and role definition, for rbac.get_policy/get_role.
+    pub fields: BTreeMap<String, Vec<String>>,
     /// Role links in this domain apply in every domain.
     pub role_domain_wildcard: Option<String>,
     pub max_hierarchy_level: i32,
@@ -50,11 +53,13 @@ impl Compiled {
         if max_hierarchy_level < 1 {
             return Err("max_hierarchy_level must be at least 1".into());
         }
-        if role_domain_wildcard.is_some() && !model.roles.values().any(|&n| n == 3) {
+        if role_domain_wildcard.is_some() && !model.roles.iter().any(|r| r.has_domain()) {
             return Err("role_domain_wildcard requires a role definition with a domain".into());
         }
+        let fields = model.ptypes().into_iter().map(|t| (t.clone(), model.field_names(&t).expect("listed"))).collect();
         let mut c = Compiled {
             model,
+            fields,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             max_hierarchy_level,
             templates: Templates { expr: String::new(), check: String::new() },
@@ -66,7 +71,7 @@ impl Compiled {
 
     /// The wildcard domain, if role definition `g` is domain-scoped and one is configured.
     pub fn wildcard(&self, g: &str) -> Option<&str> {
-        self.role_domain_wildcard.as_deref().filter(|_| self.roles[g] == 3)
+        self.role_domain_wildcard.as_deref().filter(|_| self.role(g).is_some_and(RoleDefinition::has_domain))
     }
 }
 
@@ -124,7 +129,6 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.a
 r = sub, tenant, obj, act
 [policy_definition]
 p = sub, tenant, obj, act, eft, priority
-p2 = sub, tenant, obj
 [role_definition]
 g = _, _, _
 [policy_effect]
@@ -141,7 +145,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     fn compiles_rbac_with_domains() {
         let c = compile("docs", RBAC_DOM, 10, None).unwrap();
         assert_eq!(c.request, ["sub", "dom", "obj", "act"]);
-        assert_eq!(c.roles.get("g"), Some(&3));
+        assert_eq!(c.role("g"), Some(RoleDefinition::GroupingWithDomain));
         assert_eq!(c.effect, Effect::AllowAndNotDeny);
         assert_eq!(c.fields["g2"], ["member", "role"]);
         assert!(c.templates.check.contains("not exists"));
@@ -151,8 +155,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     fn compiles_tenant_model() {
         let c = compile("ent", TENANT, 10, Some("*")).unwrap();
         assert_eq!(c.effect, Effect::Priority);
-        assert_eq!(c.fields["p2"], ["sub", "tenant", "obj"]);
-        assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "p2", "g"]);
+        assert_eq!(c.ptypes(), ["p", "g"]);
         assert!(c.templates.check.contains("c.dom in ($2, '*')"));
         assert!(c.templates.check.contains("(p.v1 = any(array[$2, '*']::text[]))"), "{}", c.templates.check);
         let ddl = ddl("ent", &c);

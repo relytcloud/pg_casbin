@@ -96,7 +96,7 @@ fn alter_model(
                 .select(
                     "select string_agg(distinct ptype, ', ') from rbac.rule where model = $1 and ptype <> all($2)",
                     Some(1),
-                    &[model.into(), c.ptypes().map(str::to_owned).collect::<Vec<_>>().into()],
+                    &[model.into(), c.ptypes().into()],
                 )
                 .or_error()
                 .first()

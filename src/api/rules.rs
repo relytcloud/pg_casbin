@@ -173,7 +173,7 @@ fn has_link(
         return true;
     }
     let m = catalog::model(model);
-    if !m.c.roles.contains_key(gtype) {
+    if m.c.role(gtype).is_none() {
         error!("model \"{model}\" has no role definition \"{gtype}\"");
     }
     let wildcard = m.c.wildcard(gtype).unwrap_or(dom);

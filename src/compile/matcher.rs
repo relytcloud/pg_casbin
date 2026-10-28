@@ -66,7 +66,7 @@ pub fn operand(e: &Expr, c: &Compiled) -> Option<Operand> {
             let name = v.1.as_str();
             field("r_", name, &c.request)
                 .map(Operand::R)
-                .or_else(|| field("p_", name, c.policy()).map(Operand::P))
+                .or_else(|| field("p_", name, c.policy.fields()).map(Operand::P))
         }
         _ => None,
     }
@@ -109,7 +109,7 @@ pub fn any_of(alternatives: &[Expr], c: &Compiled) -> Option<(Operand, Vec<Opera
 /// The arguments of a call of a role definition.
 pub fn role_args<'a>(e: &'a Expr, c: &Compiled) -> Option<&'a [Expr]> {
     match e {
-        Expr::FnCall(f, _) if f.op_token.is_none() && c.roles.contains_key(f.name.as_str()) => Some(&f.args),
+        Expr::FnCall(f, _) if f.op_token.is_none() && c.role(f.name.as_str()).is_some() => Some(&f.args),
         _ => None,
     }
 }
@@ -192,7 +192,7 @@ impl Translator<'_> {
                 _ => Err(format!("matcher operator {name} is not supported")),
             };
         }
-        if let Some(&arity) = self.c.roles.get(name) {
+        if let Some(arity) = self.c.role(name).map(|r| r.fields().len()) {
             let g = name;
             if args.len() != arity {
                 return Err(format!("{g}() takes {arity} arguments, got {}", args.len()));

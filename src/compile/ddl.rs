@@ -3,6 +3,7 @@
 
 use super::matcher::{self, any_of, equality, operand, role_args, Operand};
 use super::{closure_leaf, closure_table, quote, rule_leaf, rule_table, Compiled};
+use crate::model::RoleDefinition;
 use rhai::Expr;
 
 /// DDL that creates the model's partitions, indexes, statistics and triggers.
@@ -17,15 +18,15 @@ pub fn ddl(model: &str, c: &Compiled) -> Vec<String> {
     ];
     let mut triggered = vec![rule.clone()];
     for pt in c.ptypes() {
-        let leaf = rule_leaf(model, pt);
-        out.push(format!("create table {leaf} partition of {rule} for values in ({})", quote(pt)));
+        let leaf = rule_leaf(model, &pt);
+        out.push(format!("create table {leaf} partition of {rule} for values in ({})", quote(&pt)));
         triggered.push(leaf);
     }
-    for g in c.roles.keys() {
+    for (g, _) in c.role_types() {
         out.push(format!(
             "create table {} partition of {closure} for values in ({})",
-            closure_leaf(model, g),
-            quote(g)
+            closure_leaf(model, &g),
+            quote(&g)
         ));
     }
     let leaf = rule_leaf(model, "p");
@@ -41,8 +42,8 @@ pub fn ddl(model: &str, c: &Compiled) -> Vec<String> {
         out.push(format!("create statistics on {} from {leaf}", cols.join(", ")));
     }
     // Indexes inherited from rbac.role_closure lead with its constant model/gtype columns.
-    for g in c.roles.keys() {
-        let closure = closure_leaf(model, g);
+    for (g, _) in c.role_types() {
+        let closure = closure_leaf(model, &g);
         out.push(format!("create index on {closure} (member, dom, role)"));
         out.push(format!("create index on {closure} (role, dom, member)"));
         out.push(format!("create statistics on dom, member, role from {closure}"));
@@ -108,7 +109,7 @@ fn bound_columns(c: &Compiled) -> Vec<usize> {
 /// With a wildcard domain W, a path may mix W-links with links of one concrete domain.
 pub fn closure_rebuild(model: &str, c: &Compiled, g: &str) -> [String; 2] {
     let leaf = closure_leaf(model, g);
-    let dom = if c.roles[g] == 3 { "v2" } else { "''" };
+    let dom = if c.role(g).is_some_and(RoleDefinition::has_domain) { "v2" } else { "''" };
     let (link, next_dom) = match c.wildcard(g) {
         Some(w) => {
             let w = quote(w);
@@ -147,7 +148,7 @@ pub fn closure_rebuild(model: &str, c: &Compiled, g: &str) -> [String; 2] {
 /// reached from a root (cycles) get level 1.
 pub fn subject_levels(model: &str, c: &Compiled) -> [String; 2] {
     let m = quote(model);
-    let dom = if c.roles["g"] == 3 { "v2" } else { "''" };
+    let dom = if c.role("g").is_some_and(RoleDefinition::has_domain) { "v2" } else { "''" };
     [
         format!("delete from rbac.subject_level where model = {m}"),
         format!(

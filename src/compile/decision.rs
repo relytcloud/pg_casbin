@@ -9,7 +9,7 @@ pub(super) fn expr(model: &str, c: &Compiled) -> Result<String, String> {
     let ast = matcher::parse(&c.matcher)?;
     let matched = Translator { model, c }.condition(matcher::root(&ast))?;
     let rows = rows(model, c);
-    let field = |name: &str| c.policy().iter().position(|f| f == name).map(|i| format!("p.v{i}"));
+    let field = |name: &str| c.policy.position(name).map(|i| format!("p.v{i}"));
     let matching = |eft_value: &str| match field("eft") {
         Some(e) => format!("exists (select 1 from {rows} where {e} = {} and {matched})", quote(eft_value)),
         None => format!("exists (select 1 from {rows} where {matched})"),
@@ -46,7 +46,7 @@ pub(super) fn expr(model: &str, c: &Compiled) -> Result<String, String> {
 /// casbin-rs evaluates the matcher once against an empty rule.
 fn rows(model: &str, c: &Compiled) -> String {
     let p = rule_leaf(model, "p");
-    let eft = c.policy().iter().position(|f| f == "eft");
+    let eft = c.policy.position("eft");
     let empty: Vec<&str> = (0..6).map(|i| if Some(i) == eft { "'allow'" } else { "''" }).collect();
     format!(
         "(select id, v0, v1, v2, v3, v4, v5 from {p} \

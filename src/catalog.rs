@@ -170,5 +170,5 @@ impl Loaded {
 
 /// Field names of rule type `ptype`, or None if the model or type does not exist.
 pub fn fields(model: &str, ptype: &str) -> Option<Vec<String>> {
-    Spi::connect(|client| load_compiled(client, model))?.fields.get(ptype).cloned()
+    Spi::connect(|client| load_compiled(client, model))?.field_names(ptype)
 }

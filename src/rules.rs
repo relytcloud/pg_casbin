@@ -14,8 +14,8 @@ type Rule = [String; FIELDS];
 pub fn rebuild_closure(client: &mut SpiClient, model: &str, c: &Compiled) {
     let key = format!("pg_rbac:{model}");
     client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_error();
-    for g in c.roles.keys() {
-        for sql in closure_rebuild(model, c, g) {
+    for (g, _) in c.role_types() {
+        for sql in closure_rebuild(model, c, &g) {
             client.update(sql.as_str(), None, &[]).or_error();
         }
     }
@@ -83,7 +83,7 @@ pub enum Kind {
 
 /// The model's rule type `ptype` of the given kind, with its arity.
 fn arity(c: &Compiled, model: &str, ptype: &str, kind: Kind) -> usize {
-    let is_role = c.roles.contains_key(ptype);
+    let is_role = c.role(ptype).is_some();
     match c.arity(ptype) {
         Some(n) if is_role == (kind == Kind::Role) => n,
         Some(_) if is_role => error!("{ptype} is a role definition of model \"{model}\", not a policy type"),

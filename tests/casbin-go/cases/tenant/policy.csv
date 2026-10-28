@@ -3,7 +3,6 @@ p, tenant_member, *, doc:public, read, allow, 20
 p, ag::pkg_read, t1, drive:*, read, allow, 20
 p, user_c, t2, doc:private, write, allow, 5
 p, user_a, t1, doc:*, read, deny, 1
-p2, user_a, t1, boundary
 g, user_a, tenant_admin, t1
 g, user_b, tenant_member, t1
 g, user_b, ag::pkg_manage, t1

@@ -565,7 +565,6 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 r = sub, tenant, obj, act
 [policy_definition]
 p = sub, tenant, obj, act, eft, priority
-p2 = sub, tenant, obj
 [role_definition]
 g = _, _, _
 [policy_effect]
@@ -586,7 +585,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
              p, tenant_admin, *, doc:*, *, allow, 10
              p, tenant_member, *, doc:public, read, allow, 20
              p, ag::pkg_read, t1, drive:*, read, allow, 20
-             p2, user_a, t1, boundary
              g, user_a, tenant_admin, t1
              g, user_b, tenant_member, t1
              g, user_b, ag::pkg_manage, t1
@@ -633,9 +631,20 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         }
     }
 
+    fn is_extra_ptype(name: &str) -> bool {
+        name.trim().strip_prefix('p').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    }
+
     fn replay_sample(name: &str, conf: &str, dump: &str) {
-        let rows: Vec<Vec<String>> =
-            dump.lines().skip(1).filter_map(parse_csv_line).collect();
+        // pg_rbac enforces Casbin's default context only: drop p2, p3, ... definitions and rules.
+        let conf: String = conf.lines().filter(|l| !is_extra_ptype(l.split('=').next().unwrap_or(""))).collect::<Vec<_>>().join("\n");
+        let conf = conf.as_str();
+        let rows: Vec<Vec<String>> = dump
+            .lines()
+            .skip(1)
+            .filter_map(parse_csv_line)
+            .filter(|r| !is_extra_ptype(&r[1]))
+            .collect();
         Spi::run(&format!("select rbac.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')")).unwrap();
         let col = |i: usize| -> Vec<String> { rows.iter().map(|r| r[i].clone()).collect() };
         let ids: Vec<i64> = rows.iter().map(|r| r[0].parse().unwrap()).collect();

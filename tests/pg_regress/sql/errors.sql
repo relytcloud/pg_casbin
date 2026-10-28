@@ -33,6 +33,19 @@ e = some(where (p.eft == permit))
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
 
+-- One policy type per model, like Casbin's default enforce context.
+select rbac.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+p2 = sub, obj
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+$$, 'bad');
+
 -- Model names become part of table names.
 select rbac.create_model('', 'Bad-Name');
 select rbac.create_model('', 'a__b');
