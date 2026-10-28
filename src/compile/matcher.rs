@@ -1,6 +1,6 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
-use crate::compile::{closure_leaf, quote, Compiled};
+use super::{closure_leaf, quote, Compiled};
 use rhai::{Engine, Expr, FnCallExpr, Stmt, AST};
 
 /// Casbin built-ins evaluated by rbac.casbin_match, i.e. by casbin-rs itself.
@@ -66,7 +66,7 @@ pub fn operand(e: &Expr, c: &Compiled) -> Option<Operand> {
             let name = v.1.as_str();
             field("r_", name, &c.request)
                 .map(Operand::R)
-                .or_else(|| field("p_", name, &c.policy).map(Operand::P))
+                .or_else(|| field("p_", name, c.policy()).map(Operand::P))
         }
         _ => None,
     }

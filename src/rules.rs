@@ -1,7 +1,8 @@
 //! Rules: closure maintenance, the change trigger, and Casbin-style rule management.
 
 use crate::catalog::{load_compiled, privileged, OrError};
-use crate::compile::{closure_rebuild, subject_levels, Compiled, Effect};
+use crate::compile::{closure_rebuild, subject_levels, Compiled};
+use crate::model::Effect;
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::datum::DatumWithOid;
@@ -53,7 +54,7 @@ fn changed_models(trigger: &PgTrigger) -> Vec<String> {
     .or_error()
 }
 
-#[pg_trigger(sql = false)]
+#[pg_trigger]
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, PgTriggerError> {

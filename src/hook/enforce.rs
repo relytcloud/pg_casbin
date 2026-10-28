@@ -1,0 +1,132 @@
+//! Inlines `rbac.enforce(request, 'model')` as the model's decision expression.
+
+use super::{is_node, function_is, text_const};
+use crate::catalog;
+use pgrx::pg_sys::{self, NodeTag, Oid};
+use pgrx::prelude::*;
+use pgrx::{FromDatum, IntoDatum, PgList};
+use std::ffi::{c_int, c_void, CString};
+use std::ptr::null_mut;
+
+pub(super) unsafe fn enforce_call(node: *mut pg_sys::Node) -> Option<*mut pg_sys::FuncExpr> {
+    let call = node as *mut pg_sys::FuncExpr;
+    (is_node(node, NodeTag::T_FuncExpr) && function_is((*call).funcid, &["enforce"])).then_some(call)
+}
+
+/// The request expressions of an enforce call: an ARRAY[...] constructor or a constant array.
+unsafe fn request_elements(node: *mut pg_sys::Node) -> Option<Vec<*mut pg_sys::Node>> {
+    if is_node(node, NodeTag::T_ArrayExpr) {
+        let arr = node as *mut pg_sys::ArrayExpr;
+        if (*arr).multidims {
+            return None;
+        }
+        return Some(PgList::<pg_sys::Node>::from_pg((*arr).elements).iter_ptr().collect());
+    }
+    if !is_node(node, NodeTag::T_Const) || (*(node as *mut pg_sys::Const)).constisnull {
+        return None;
+    }
+    let values = Vec::<Option<String>>::from_datum((*(node as *mut pg_sys::Const)).constvalue, false)?;
+    Some(
+        values
+            .into_iter()
+            .map(|v| {
+                let (datum, null) = match v.and_then(|v| v.into_datum()) {
+                    Some(d) => (d, false),
+                    None => (pg_sys::Datum::from(0usize), true),
+                };
+                pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, datum, null, false).cast()
+            })
+            .collect(),
+    )
+}
+
+/// Replaces rbac.enforce(request, 'model') by the model's decision expression.
+pub(super) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+    let args = PgList::<pg_sys::Node>::from_pg((*call).args);
+    let model = text_const(args.get_ptr(1)?)?;
+    let elems = request_elements(args.get_ptr(0)?)?;
+    let m = catalog::try_model(&model)?;
+    if elems.len() != m.c.request.len() || elems.iter().any(|e| pg_sys::contain_volatile_functions(*e)) {
+        return None;
+    }
+    let sql = CString::new(m.c.templates.check.as_str()).expect("no NUL in SQL");
+    let sql = pg_sys::pstrdup(sql.as_ptr());
+    let types = vec![pg_sys::TEXTOID; elems.len()];
+    let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql)).get_ptr(0)?;
+    let q = pg_sys::parse_analyze_fixedparams(raw, sql, types.as_ptr(), types.len() as c_int, null_mut());
+    let expr = (*PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList).get_ptr(0)?).expr as *mut pg_sys::Node;
+    let owner = catalog::owner();
+    check_as(expr, owner);
+    let mut sub = Substitution { elems: &elems, depth: 0 };
+    let expr = substitute(expr, &mut sub as *mut Substitution as *mut c_void);
+    // enforce() is false, never NULL, when a request field is NULL.
+    let mut conds = PgList::<pg_sys::Node>::new();
+    for e in &elems {
+        if is_node(*e, NodeTag::T_Const) && !(*(*e as *mut pg_sys::Const)).constisnull {
+            continue;
+        }
+        let test = pg_sys::palloc0(std::mem::size_of::<pg_sys::NullTest>()) as *mut pg_sys::NullTest;
+        (*test).xpr.type_ = NodeTag::T_NullTest;
+        (*test).arg = pg_sys::copyObjectImpl((*e).cast()).cast();
+        (*test).nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;
+        (*test).location = -1;
+        conds.push(test.cast());
+    }
+    if conds.is_empty() {
+        return Some(expr);
+    }
+    conds.push(expr);
+    Some(pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, conds.into_pg(), -1).cast())
+}
+
+/// Makes the rule tables read by inserted subqueries be checked as the extension owner, as
+/// rbac.enforce() itself reads them.
+unsafe fn check_as(node: *mut pg_sys::Node, owner: Oid) {
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        if node.is_null() {
+            return false;
+        }
+        if is_node(node, NodeTag::T_Query) {
+            let q = node as *mut pg_sys::Query;
+            for info in PgList::<pg_sys::RTEPermissionInfo>::from_pg((*q).rteperminfos).iter_ptr() {
+                (*info).checkAsUser = *(cx as *const Oid);
+            }
+            return pg_sys::query_tree_walker_impl(q, Some(walk), cx, 0);
+        }
+        pg_sys::expression_tree_walker_impl(node, Some(walk), cx)
+    }
+    let mut owner = owner;
+    walk(node, &mut owner as *mut Oid as *mut c_void);
+}
+
+struct Substitution<'a> {
+    elems: &'a [*mut pg_sys::Node],
+    depth: u32,
+}
+
+/// Replaces parameters $1..$n by the request expressions, adjusting their outer references
+/// for the subquery level they land in.
+#[pg_guard]
+unsafe extern "C-unwind" fn substitute(node: *mut pg_sys::Node, cx: *mut c_void) -> *mut pg_sys::Node {
+    if node.is_null() {
+        return node;
+    }
+    let sub = &mut *(cx as *mut Substitution);
+    if is_node(node, NodeTag::T_Param) {
+        let param = node as *mut pg_sys::Param;
+        if (*param).paramkind == pg_sys::ParamKind::PARAM_EXTERN {
+            let e = pg_sys::copyObjectImpl(sub.elems[(*param).paramid as usize - 1].cast()) as *mut pg_sys::Node;
+            if sub.depth > 0 {
+                pg_sys::IncrementVarSublevelsUp(e, sub.depth as c_int, 0);
+            }
+            return e;
+        }
+    }
+    if is_node(node, NodeTag::T_Query) {
+        sub.depth += 1;
+        let q = pg_sys::query_tree_mutator_impl(node.cast(), Some(substitute), cx, 0);
+        sub.depth -= 1;
+        return q.cast();
+    }
+    pg_sys::expression_tree_mutator_impl(node, Some(substitute), cx)
+}

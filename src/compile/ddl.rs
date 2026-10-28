@@ -1,0 +1,172 @@
+//! Objects and maintenance statements for a model's partitions: rule and closure leaves, their
+//! indexes and statistics, the change triggers, and the role closure and subject levels.
+
+use super::matcher::{self, any_of, equality, operand, role_args, Operand};
+use super::{closure_leaf, closure_table, quote, rule_leaf, rule_table, Compiled};
+use rhai::Expr;
+
+/// DDL that creates the model's partitions, indexes, statistics and triggers.
+pub fn ddl(model: &str, c: &Compiled) -> Vec<String> {
+    let rule = rule_table(model);
+    let closure = closure_table(model);
+    let m = quote(model);
+    let mut out = vec![
+        format!("create table {rule} partition of rbac.rule for values in ({m}) partition by list (ptype)"),
+        format!("alter table {rule} alter column model set default {m}"),
+        format!("create table {closure} partition of rbac.role_closure for values in ({m}) partition by list (gtype)"),
+    ];
+    let mut triggered = vec![rule.clone()];
+    for pt in c.ptypes() {
+        let leaf = rule_leaf(model, pt);
+        out.push(format!("create table {leaf} partition of {rule} for values in ({})", quote(pt)));
+        triggered.push(leaf);
+    }
+    for g in c.roles.keys() {
+        out.push(format!(
+            "create table {} partition of {closure} for values in ({})",
+            closure_leaf(model, g),
+            quote(g)
+        ));
+    }
+    let leaf = rule_leaf(model, "p");
+    let cols: Vec<String> = bound_columns(c).iter().map(|i| format!("v{i}")).collect();
+    // One index led by each bound column: whichever request field varies per row of the
+    // enclosing query, the others narrow the rules, and either side of the join can drive.
+    for (i, lead) in cols.iter().enumerate() {
+        let rest = cols.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.as_str());
+        let keys: Vec<&str> = std::iter::once(lead.as_str()).chain(rest).collect();
+        out.push(format!("create index on {leaf} ({})", keys.join(", ")));
+    }
+    if cols.len() > 1 {
+        out.push(format!("create statistics on {} from {leaf}", cols.join(", ")));
+    }
+    // Indexes inherited from rbac.role_closure lead with its constant model/gtype columns.
+    for g in c.roles.keys() {
+        let closure = closure_leaf(model, g);
+        out.push(format!("create index on {closure} (member, dom, role)"));
+        out.push(format!("create index on {closure} (role, dom, member)"));
+        out.push(format!("create statistics on dom, member, role from {closure}"));
+    }
+    for t in triggered {
+        out.push(format!(
+            "create trigger rule_changed after insert or update or delete on {t} \
+             for each statement execute function rbac.rule_changed({m})"
+        ));
+        out.push(format!(
+            "create trigger rule_truncated after truncate on {t} \
+             for each statement execute function rbac.rule_changed({m})"
+        ));
+    }
+    out
+}
+
+/// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as the
+/// rule side of a role call whose other side is a request field or literal.
+fn bound_columns(c: &Compiled) -> Vec<usize> {
+    let ast = matcher::parse(&c.matcher).expect("compiled matcher parses");
+    let mut cols: Vec<usize> = vec![];
+    let mut add = |o: Option<Operand>| {
+        if let Some(Operand::P(i)) = o {
+            if !cols.contains(&i) {
+                cols.push(i);
+            }
+        }
+    };
+    let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
+    matcher::walk(matcher::root(&ast), &mut |e| {
+        if let Some((l, r)) = equality(e) {
+            let (l, r) = (operand(l, c), operand(r, c));
+            if request(&r) {
+                add(l.clone());
+            }
+            if request(&l) {
+                add(r);
+            }
+        }
+        if let Expr::Or(xs, _) = e {
+            if let Some((col, values)) = any_of(xs, c) {
+                if values.iter().any(|v| matches!(v, Operand::R(_))) {
+                    add(Some(col));
+                }
+            }
+        }
+        if let Some(args) = role_args(e, c) {
+            let ops: Vec<Option<Operand>> = args.iter().take(2).map(|a| operand(a, c)).collect();
+            let fixed = |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
+            if fixed(&ops[0]) {
+                add(ops[1].clone());
+            }
+            if fixed(&ops[1]) {
+                add(ops[0].clone());
+            }
+        }
+    });
+    cols
+}
+
+/// Statements that recompute the closure of role definition `g` up to the hierarchy limit.
+/// With a wildcard domain W, a path may mix W-links with links of one concrete domain.
+pub fn closure_rebuild(model: &str, c: &Compiled, g: &str) -> [String; 2] {
+    let leaf = closure_leaf(model, g);
+    let dom = if c.roles[g] == 3 { "v2" } else { "''" };
+    let (link, next_dom) = match c.wildcard(g) {
+        Some(w) => {
+            let w = quote(w);
+            (
+                format!("(e.dom = c.dom or e.dom = {w} or c.dom = {w})"),
+                format!("case when c.dom = {w} then e.dom else c.dom end"),
+            )
+        }
+        None => ("e.dom = c.dom".to_owned(), "c.dom".to_owned()),
+    };
+    [
+        format!("delete from {leaf}"),
+        format!(
+            "insert into {leaf} (model, gtype, dom, member, role, depth) \
+             with recursive e as ( \
+               select distinct v0 as member, v1 as role, {dom} as dom from {rules} where v0 <> v1 \
+             ), c(member, role, dom, depth) as ( \
+               select member, role, dom, 1 from e \
+               union \
+               select c.member, e.role, {next_dom}, c.depth + 1 from c \
+               join e on e.member = c.role and {link} \
+               where c.depth < {max} \
+             ) \
+             select {m}, {gq}, dom, member, role, min(depth) from c \
+             where member <> role group by dom, member, role",
+            rules = rule_leaf(model, g),
+            max = c.max_hierarchy_level,
+            m = quote(model),
+            gq = quote(g),
+        ),
+    ]
+}
+
+/// Statements that recompute rbac.subject_level the way casbin-go orders subjects: BFS levels
+/// from the roots of g per literal domain; with several paths the deepest wins; members never
+/// reached from a root (cycles) get level 1.
+pub fn subject_levels(model: &str, c: &Compiled) -> [String; 2] {
+    let m = quote(model);
+    let dom = if c.roles["g"] == 3 { "v2" } else { "''" };
+    [
+        format!("delete from rbac.subject_level where model = {m}"),
+        format!(
+            "insert into rbac.subject_level (model, dom, name, level) \
+             with recursive e as ( \
+               select distinct v0 as child, v1 as parent, {dom} as dom from {rules} \
+             ), nodes as ( \
+               select dom, child as name from e union select dom, parent from e \
+             ), walk(dom, name, level) as ( \
+               select n.dom, n.name, 0 from nodes n \
+               where not exists (select 1 from e where e.dom = n.dom and e.child = n.name) \
+               union \
+               select w.dom, e.child, w.level + 1 from walk w \
+               join e on e.dom = w.dom and e.parent = w.name where w.level < 64 \
+             ) \
+             select {m}, n.dom, n.name, \
+               coalesce((select max(w.level) from walk w where w.dom = n.dom and w.name = n.name), 1) \
+             from nodes n",
+            rules = rule_leaf(model, "g"),
+        ),
+    ]
+}
