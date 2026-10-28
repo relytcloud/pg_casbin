@@ -7,11 +7,9 @@
 //!
 //! Anything else keeps the plain functions.
 
-mod enforce;
-mod get_policy;
 
-use enforce::{enforce_call, rewrite_enforce};
-use get_policy::{policy_call, replace_rte, rewrite_op};
+use crate::enforce::{enforce_call, rewrite_enforce};
+use crate::get_policy::{policy_call, replace_rte, rewrite_op};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, PgList};
@@ -45,17 +43,17 @@ unsafe extern "C-unwind" fn planner(
 
 /// A rewritten FROM item: range table index `rti`, `depth` query levels up.
 #[derive(Clone)]
-pub(super) struct Target {
-    depth: u32,
-    rti: u32,
-    pub(super) fields: Vec<String>,
+pub(crate) struct Target {
+    pub(crate) depth: u32,
+    pub(crate) rti: u32,
+    pub(crate) fields: Vec<String>,
 }
 
-pub(super) unsafe fn is_node(node: *mut pg_sys::Node, tag: NodeTag) -> bool {
+pub(crate) unsafe fn is_node(node: *mut pg_sys::Node, tag: NodeTag) -> bool {
     !node.is_null() && (*node).type_ == tag
 }
 
-pub(super) unsafe fn function_is(funcid: Oid, names: &[&str]) -> bool {
+pub(crate) unsafe fn function_is(funcid: Oid, names: &[&str]) -> bool {
     let name = pg_sys::get_func_name(funcid);
     let nsp = pg_sys::get_namespace_name(pg_sys::get_func_namespace(funcid));
     !name.is_null()
@@ -81,7 +79,7 @@ unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bo
     pg_sys::expression_tree_walker_impl(node, Some(find), cx)
 }
 
-pub(super) unsafe fn text_const(node: *mut pg_sys::Node) -> Option<String> {
+pub(crate) unsafe fn text_const(node: *mut pg_sys::Node) -> Option<String> {
     if !is_node(node, NodeTag::T_Const) {
         return None;
     }

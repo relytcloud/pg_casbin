@@ -1,6 +1,6 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
-use super::{closure_leaf, quote, Compiled};
+use crate::model::{closure_leaf, quote, Model, MODEL_NAME};
 use rhai::{Engine, Expr, FnCallExpr, Stmt, AST};
 
 /// Casbin built-ins evaluated by rbac.casbin_match, i.e. by casbin-rs itself.
@@ -56,7 +56,7 @@ pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
-pub fn operand(e: &Expr, c: &Compiled) -> Option<Operand> {
+pub fn operand(e: &Expr, c: &Model) -> Option<Operand> {
     let field = |prefix: &str, name: &str, fields: &[String]| {
         name.strip_prefix(prefix).and_then(|f| fields.iter().position(|x| x == f))
     };
@@ -81,13 +81,12 @@ enum Ty {
 
 /// Emits SQL for a matcher; request fields are bound to $1..$n.
 pub struct Translator<'a> {
-    pub model: &'a str,
-    pub c: &'a Compiled,
+    pub m: &'a Model,
 }
 
 /// `p.x == a || p.x == b || ...` with request fields or literals on the other side: the rule
 /// column and its alternatives, which become one `= any(...)` index condition.
-pub fn any_of(alternatives: &[Expr], c: &Compiled) -> Option<(Operand, Vec<Operand>)> {
+pub fn any_of(alternatives: &[Expr], c: &Model) -> Option<(Operand, Vec<Operand>)> {
     let mut col = None;
     let mut values = vec![];
     for alt in alternatives {
@@ -107,7 +106,7 @@ pub fn any_of(alternatives: &[Expr], c: &Compiled) -> Option<(Operand, Vec<Opera
 }
 
 /// The arguments of a call of a role definition.
-pub fn role_args<'a>(e: &'a Expr, c: &Compiled) -> Option<&'a [Expr]> {
+pub fn role_args<'a>(e: &'a Expr, c: &Model) -> Option<&'a [Expr]> {
     match e {
         Expr::FnCall(f, _) if f.op_token.is_none() && c.role(f.name.as_str()).is_some() => Some(&f.args),
         _ => None,
@@ -130,7 +129,7 @@ impl Translator<'_> {
     /// Condition on closure row `c` for the domain argument of a role check.
     pub fn role_domain(&self, g: &str, dom: Option<&str>) -> String {
         let d = dom.unwrap_or("''");
-        match self.c.wildcard(g) {
+        match self.m.wildcard(g) {
             Some(w) => format!("c.dom in ({d}, {})", quote(w)),
             None => format!("c.dom = {d}"),
         }
@@ -146,8 +145,8 @@ impl Translator<'_> {
 
     fn expr(&self, e: &Expr) -> Result<(String, Ty), String> {
         match e {
-            Expr::Or(xs, _) if any_of(xs, self.c).is_some() => {
-                let (col, values) = any_of(xs, self.c).expect("checked");
+            Expr::Or(xs, _) if any_of(xs, self.m).is_some() => {
+                let (col, values) = any_of(xs, self.m).expect("checked");
                 let values: Vec<String> = values.iter().map(|v| self.operand(v)).collect();
                 Ok((format!("({} = any(array[{}]::text[]))", self.operand(&col), values.join(", ")), Ty::Bool))
             }
@@ -159,7 +158,7 @@ impl Translator<'_> {
             Expr::BoolConstant(b, _) => Ok((b.to_string(), Ty::Bool)),
             Expr::IntegerConstant(i, _) => Ok((i.to_string(), Ty::Int)),
             Expr::StringConstant(s, _) => Ok((quote(s), Ty::Text)),
-            Expr::Variable(v, _, _) => match operand(e, self.c) {
+            Expr::Variable(v, _, _) => match operand(e, self.m) {
                 Some(o) => Ok((self.operand(&o), Ty::Text)),
                 None => Err(format!("unknown identifier {} in matcher", unescape(&v.1))),
             },
@@ -192,17 +191,17 @@ impl Translator<'_> {
                 _ => Err(format!("matcher operator {name} is not supported")),
             };
         }
-        if let Some(arity) = self.c.role(name).map(|r| r.fields().len()) {
+        if let Some(arity) = self.m.role(name).map(|r| r.fields().len()) {
             let g = name;
             if args.len() != arity {
                 return Err(format!("{g}() takes {arity} arguments, got {}", args.len()));
             }
             let (m, r) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
-            let (closure, dom) = (closure_leaf(self.model, g), self.role_domain(g, dom.as_deref()));
+            let (closure, dom) = (closure_leaf(MODEL_NAME, g), self.role_domain(g, dom.as_deref()));
             // When one side does not depend on the rule, list what it reaches with an
             // uncorrelated subquery the planner turns into a join.
-            let rule_bound = |a: &Expr| !matches!(operand(a, self.c), Some(Operand::R(_) | Operand::Lit(_)));
+            let rule_bound = |a: &Expr| !matches!(operand(a, self.m), Some(Operand::R(_) | Operand::Lit(_)));
             let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
                 (false, true) => format!(
                     "({r} in (select {m} union all select c.role from {closure} c where c.member = {m} and {dom}))"

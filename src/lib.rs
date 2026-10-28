@@ -1,13 +1,19 @@
 //! pg_rbac: Casbin-compatible authorization in Postgres. Casbin models are compiled into SQL over
 //! per-model rule partitions; `rbac.enforce` checks requests, and a planner hook inlines those
 //! checks so the planner can join them with the rest of a query.
+//!
+//! Every `model` argument of the SQL functions defaults to the model named 'default'; it is a
+//! literal, not a setting, so cached plans compiled against it cannot go stale.
 
 use pgrx::prelude::*;
 
-mod api;
 mod catalog;
-mod compile;
+mod ddl;
+mod decision;
+mod enforce;
+mod get_policy;
 mod hook;
+mod matcher;
 mod model;
 mod rules;
 

@@ -1,6 +1,6 @@
 //! Model catalog access: privilege switching, per-backend model cache and its invalidation.
 
-use crate::compile::{Compiled, COMPILER_VERSION};
+use crate::model::{bind, Model, COMPILER_VERSION};
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use pgrx::datum::DatumWithOid;
@@ -97,7 +97,7 @@ pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Reads a model's compiled form, bypassing the cache.
-pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Compiled> {
+pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Model> {
     let t = client
         .select(
             "select compiled, compiler_version from rbac.model where name = $1",
@@ -131,7 +131,7 @@ pub fn try_model(name: &str) -> Option<Rc<Loaded>> {
         return Some(m);
     }
     let c = Spi::connect(|client| load_compiled(client, name))?;
-    let m = Rc::new(Loaded { c, check: RefCell::new(None) });
+    let m = Rc::new(Loaded { check_sql: bind(&c.check, name), c, check: RefCell::new(None) });
     MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
     Some(m)
 }
@@ -143,7 +143,9 @@ pub fn owner() -> pg_sys::Oid {
 }
 
 pub struct Loaded {
-    pub c: Compiled,
+    pub c: Model,
+    /// `c.check` for this model.
+    pub check_sql: String,
     check: RefCell<Option<Rc<OwnedPreparedStatement>>>,
 }
 
@@ -155,7 +157,7 @@ impl Loaded {
                 Some(s) => s,
                 None => {
                     let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.c.request.len()];
-                    let s = Rc::new(client.prepare(self.c.templates.check.as_str(), &types)?.keep());
+                    let s = Rc::new(client.prepare(self.check_sql.as_str(), &types)?.keep());
                     *self.check.borrow_mut() = Some(s.clone());
                     s
                 }

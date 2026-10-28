@@ -27,6 +27,6 @@ select p from rbac.get_policy('p', 'acl') p;
 select p->>'obj' as obj from rbac.get_policy('p', 'acl') p where p->>'sub' = 'alice';
 
 -- The compiled form is readable for debugging.
-select compiled -> 'templates' ->> 'check' from rbac.model where name = 'acl';
+select compiled ->> 'check' from rbac.model where name = 'acl';
 
 select rbac.drop_model('acl');

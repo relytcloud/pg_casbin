@@ -1,9 +1,9 @@
 //! Replaces `rbac.get_policy`/`rbac.get_role` in FROM by a subquery over the rule table, and
 //! their `->> 'field'` / `@> '{...}'` filters by conditions on its columns.
 
-use super::{function_is, is_node, text_const, Target};
+use crate::hook::{function_is, is_node, text_const, Target};
 use crate::catalog;
-use crate::compile::quote;
+use crate::model::quote;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
@@ -11,7 +11,7 @@ use std::ffi::CString;
 use std::ptr::null_mut;
 
 /// The single function call of a function RTE, if it is rbac.get_policy or rbac.get_role.
-pub(super) unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::FuncExpr> {
+pub(crate) unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::FuncExpr> {
     if (*rte).rtekind != pg_sys::RTEKind::RTE_FUNCTION || (*rte).funcordinality {
         return None;
     }
@@ -28,7 +28,7 @@ pub(super) unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut
 }
 
 /// Replaces our function RTE by a subquery; returns the rule's field names.
-pub(super) unsafe fn replace_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
+pub(crate) unsafe fn replace_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
     let call = policy_call(rte)?;
     let args = PgList::<pg_sys::Node>::from_pg((*call).args);
     let ptype = text_const(args.get_ptr(0)?)?;
@@ -72,7 +72,7 @@ unsafe fn field_var(var: *mut pg_sys::Var, i: usize) -> *mut pg_sys::Node {
     v.cast()
 }
 
-pub(super) unsafe fn rewrite_op(op: *mut pg_sys::OpExpr, targets: &[Target]) -> Option<*mut pg_sys::Node> {
+pub(crate) unsafe fn rewrite_op(op: *mut pg_sys::OpExpr, targets: &[Target]) -> Option<*mut pg_sys::Node> {
     let args = PgList::<pg_sys::Node>::from_pg((*op).args);
     if args.len() != 2 || !is_node(args.get_ptr(0)?, NodeTag::T_Var) {
         return None;

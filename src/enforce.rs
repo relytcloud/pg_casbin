@@ -1,14 +1,15 @@
-//! Inlines `rbac.enforce(request, 'model')` as the model's decision expression.
+//! rbac.enforce, and its inlining as the model's decision expression by the planner hook.
+//! Callers need no privileges on the rule tables.
 
-use super::{is_node, function_is, text_const};
-use crate::catalog;
+use crate::catalog::{self, privileged};
+use crate::hook::{function_is, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, PgList};
 use std::ffi::{c_int, c_void, CString};
 use std::ptr::null_mut;
 
-pub(super) unsafe fn enforce_call(node: *mut pg_sys::Node) -> Option<*mut pg_sys::FuncExpr> {
+pub(crate) unsafe fn enforce_call(node: *mut pg_sys::Node) -> Option<*mut pg_sys::FuncExpr> {
     let call = node as *mut pg_sys::FuncExpr;
     (is_node(node, NodeTag::T_FuncExpr) && function_is((*call).funcid, &["enforce"])).then_some(call)
 }
@@ -41,7 +42,7 @@ unsafe fn request_elements(node: *mut pg_sys::Node) -> Option<Vec<*mut pg_sys::N
 }
 
 /// Replaces rbac.enforce(request, 'model') by the model's decision expression.
-pub(super) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
     let args = PgList::<pg_sys::Node>::from_pg((*call).args);
     let model = text_const(args.get_ptr(1)?)?;
     let elems = request_elements(args.get_ptr(0)?)?;
@@ -49,7 +50,7 @@ pub(super) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
     if elems.len() != m.c.request.len() || elems.iter().any(|e| pg_sys::contain_volatile_functions(*e)) {
         return None;
     }
-    let sql = CString::new(m.c.templates.check.as_str()).expect("no NUL in SQL");
+    let sql = CString::new(m.check_sql.as_str()).expect("no NUL in SQL");
     let sql = pg_sys::pstrdup(sql.as_ptr());
     let types = vec![pg_sys::TEXTOID; elems.len()];
     let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql)).get_ptr(0)?;
@@ -129,4 +130,41 @@ unsafe extern "C-unwind" fn substitute(node: *mut pg_sys::Node, cx: *mut c_void)
         return q.cast();
     }
     pg_sys::expression_tree_mutator_impl(node, Some(substitute), cx)
+}
+
+/// Casbin's enforce(): `request` follows request_definition order; a NULL field yields false.
+/// With a constant model, the planner hook inlines the model's decision expression instead
+/// (expr in rbac.model), so the planner can join it with the rest of the query.
+///   where rbac.enforce(array[$sub, ds.id, 'read'])
+///   where rbac.enforce(array[$sub, $dom, ds.id, 'read'], 'docs')
+#[pg_extern(stable, parallel_safe, cost = 1000)]
+fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default'")) -> bool {
+    let (Some(request), Some(model)) = (request, model) else { return false };
+    let vals: Option<Vec<&str>> = request.iter().collect();
+    let Some(vals) = vals else { return false };
+    privileged(|| {
+        let m = catalog::model(model);
+        if vals.len() != m.c.request.len() {
+            error!("model \"{model}\" expects {} request fields, got {}", m.c.request.len(), vals.len());
+        }
+        m.check(&vals)
+    })
+}
+
+/// Casbin's built-in matching functions, evaluated by casbin-rs; compiled matchers call it for
+/// built-ins without a native SQL form.
+#[pg_extern(immutable, parallel_safe)]
+fn casbin_match(function: &str, key: &str, pattern: &str) -> bool {
+    use casbin::function_map::*;
+    match function {
+        "keyMatch" => key_match(key, pattern),
+        "keyMatch2" => key_match2(key, pattern),
+        "keyMatch3" => key_match3(key, pattern),
+        "keyMatch4" => key_match4(key, pattern),
+        "keyMatch5" => key_match5(key, pattern),
+        "regexMatch" => regex_match(key, pattern),
+        "globMatch" => glob_match(key, pattern),
+        "ipMatch" => ip_match(key, pattern),
+        _ => error!("unknown Casbin function {function}"),
+    }
 }
