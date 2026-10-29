@@ -3,7 +3,7 @@
 
 use crate::hook::{function_is, Target};
 use crate::catalog;
-use crate::pg::{is_node, quote, text_const};
+use crate::pg::{is_node, text_const, Quote};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
@@ -35,15 +35,15 @@ pub(crate) unsafe fn replace_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<
     let model = text_const(args.get_ptr(1)?)?;
     let fields = catalog::fields(&model, &ptype)?;
     let cols: Vec<String> = (0..fields.len()).map(|i| format!("v{i}")).collect();
-    let keys: Vec<String> = fields.iter().map(|f| quote(f)).collect();
+    let keys: Vec<String> = fields.iter().map(|f| f.quoted()).collect();
     let sql = format!(
         "select pg_catalog.jsonb_object(array[{keys}]::text[], array[{cols}]::text[]), {cols} \
          from casbin.rule where model operator(pg_catalog.=) {m} and ptype operator(pg_catalog.=) {pt} \
          order by id",
         keys = keys.join(", "),
         cols = cols.join(", "),
-        m = quote(&model),
-        pt = quote(&ptype),
+        m = model.quoted(),
+        pt = ptype.quoted(),
     );
     let sql = pg_sys::pstrdup(CString::new(sql).expect("no NUL in SQL").as_ptr());
     let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql)).get_ptr(0)?;

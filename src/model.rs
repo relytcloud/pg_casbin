@@ -5,7 +5,7 @@
 
 use crate::catalog;
 use crate::pg::OrPgError;
-use crate::matcher;
+use crate::matcher::Unescape;
 use crate::Error;
 use casbin::Model as _;
 use pgrx::prelude::*;
@@ -197,7 +197,7 @@ impl Model {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let e = matcher::unescape(definition("e")?.trim());
+        let e = definition("e")?.trim().unescaped();
         let effect: Effect = e.parse().map_err(|_| Error::UnsupportedEffect(e.clone()))?;
         if effect == Effect::SubjectPriority && roles.is_empty() {
             return Err(Error::SubjectPriorityWithoutRoles);
@@ -293,11 +293,13 @@ impl fmt::Display for Model {
             }
         }
         writeln!(f, "\n[policy_effect]\ne = {}\n", self.effect)?;
-        writeln!(f, "[matchers]\nm = {}", matcher::unescape(&self.matcher))
+        writeln!(f, "[matchers]\nm = {}", self.matcher.unescaped())
     }
 }
 
-pub fn valid_model_name(name: &str) -> bool {
+/// Model names: at most 32 lowercase letters, digits and single underscores, starting with a
+/// letter, so they can be part of table names.
+pub fn is_valid_name(name: &str) -> bool {
     let b = name.as_bytes();
     name.len() <= 32
         && b.first().is_some_and(u8::is_ascii_lowercase)
@@ -308,7 +310,7 @@ pub fn valid_model_name(name: &str) -> bool {
 }
 
 fn check_name(name: &str) {
-    if !valid_model_name(name) {
+    if !is_valid_name(name) {
         error!(
             "invalid model name \"{name}\": use at most 32 lowercase letters, digits and single underscores, \
              starting with a letter"
@@ -445,7 +447,7 @@ fn drop_model(model: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matcher::unescape;
+    use crate::matcher::Unescape;
 
     const RBAC_DOM: &str = "
 [request_definition]
@@ -542,11 +544,11 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     #[test]
     fn unescapes_casbin_identifiers() {
         assert_eq!(
-            unescape("|| r_sub == \"root\" && p2_eft"),
+            "|| r_sub == \"root\" && p2_eft".unescaped(),
             "|| r.sub == \"root\" && p2.eft"
         );
         assert_eq!(
-            unescape("priority(p_eft) || deny_x"),
+            "priority(p_eft) || deny_x".unescaped(),
             "priority(p.eft) || deny_x"
         );
     }
@@ -737,9 +739,9 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
 
     #[test]
     fn model_names() {
-        assert!(valid_model_name("docs_v2"));
+        assert!(is_valid_name("docs_v2"));
         for bad in ["", "Docs", "a__b", "a_", "1a", "a-b"] {
-            assert!(!valid_model_name(bad), "{bad}");
+            assert!(!is_valid_name(bad), "{bad}");
         }
     }
 }

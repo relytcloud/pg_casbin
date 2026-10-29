@@ -4,7 +4,7 @@
 
 use crate::matcher::{self, Operand, equality};
 use crate::model::{Model, RoleDefinition, rule_columns};
-use crate::pg::quote;
+use crate::pg::Quote;
 use rhai::Expr;
 
 impl Model {
@@ -37,7 +37,7 @@ impl Model {
         gen move {
             let rule = self.rule_table_name();
             let closure = self.closure_table_name();
-            let m = quote(&self.name);
+            let m = self.name.quoted();
             yield format!(
                 "create table {rule} partition of casbin.rule for values in ({m}) partition by list (ptype)"
             );
@@ -49,14 +49,14 @@ impl Model {
                 yield format!(
                     "create table {} partition of {rule} for values in ({})",
                     self.rule_leaf_name(&pt),
-                    quote(&pt)
+                    pt.quoted()
                 );
             }
             for (g, _) in self.role_types() {
                 yield format!(
                     "create table {} partition of {closure} for values in ({})",
                     self.closure_leaf_name(&g),
-                    quote(&g)
+                    g.quoted()
                 );
             }
             let leaf = self.rule_leaf_name("p");
@@ -162,7 +162,7 @@ impl Model {
             };
             let (link, next_dom) = match self.wildcard(g) {
                 Some(w) => {
-                    let w = quote(w);
+                    let w = w.quoted();
                     (
                         format!("(e.dom = c.dom or e.dom = {w} or c.dom = {w})"),
                         format!("case when c.dom = {w} then e.dom else c.dom end"),
@@ -186,8 +186,8 @@ impl Model {
                      where member <> role group by dom, member, role",
                 rules = self.rule_leaf_name(g),
                 max = self.max_hierarchy_level,
-                m = quote(&self.name),
-                gq = quote(g),
+                m = self.name.quoted(),
+                gq = g.quoted(),
             );
         }
     }
@@ -197,7 +197,7 @@ impl Model {
     /// reached from a root (cycles) get level 1.
     pub fn subject_levels_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
-            let m = quote(&self.name);
+            let m = self.name.quoted();
             let dom = if self.role("g").is_some_and(RoleDefinition::has_domain) {
                 "v2"
             } else {
@@ -231,7 +231,7 @@ impl Model {
         gen move {
             yield format!(
                 "delete from casbin.subject_level where model = {}",
-                quote(name)
+                name.quoted()
             );
             yield format!("drop table if exists casbin.rule_{name}");
             yield format!("drop table if exists casbin.role_closure_{name}");
@@ -245,7 +245,7 @@ impl Model {
             "create temp table pg_casbin_saved on commit drop as \
              select id, ptype, {} from casbin.rule where model = {}",
             rule_columns(", ", |i| format!("v{i}")),
-            quote(name)
+            name.quoted()
         )
     }
 

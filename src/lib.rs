@@ -91,9 +91,15 @@ pub(crate) mod pg {
         }
     }
 
-    /// A SQL string literal.
-    pub fn quote(s: &str) -> String {
-        format!("'{}'", s.replace('\'', "''"))
+    /// Quotes text as a SQL string literal: `it's` becomes `'it''s'`.
+    pub trait Quote {
+        fn quoted(&self) -> String;
+    }
+
+    impl Quote for str {
+        fn quoted(&self) -> String {
+            format!("'{}'", self.replace('\'', "''"))
+        }
     }
 
     pub unsafe fn is_node(node: *mut pg_sys::Node, tag: NodeTag) -> bool {

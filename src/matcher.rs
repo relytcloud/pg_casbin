@@ -2,7 +2,7 @@
 
 use crate::model::Model;
 use crate::Error;
-use crate::pg::quote;
+use crate::pg::Quote;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
 /// Casbin built-ins evaluated by casbin.casbin_match, i.e. by casbin-rs itself.
@@ -158,7 +158,7 @@ impl Deparse for Operand {
         let sql = match self {
             Operand::R(i) => format!("${}", i + 1),
             Operand::P(i) => format!("p.v{i}"),
-            Operand::Lit(s) => quote(s),
+            Operand::Lit(s) => s.quoted(),
         };
         Ok(Sql::new(sql, Ty::Text))
     }
@@ -192,10 +192,10 @@ impl Deparse for Expr {
             }
             Expr::BoolConstant(b, _) => Ok(Sql::new(b.to_string(), Ty::Bool)),
             Expr::IntegerConstant(i, _) => Ok(Sql::new(i.to_string(), Ty::Int)),
-            Expr::StringConstant(s, _) => Ok(Sql::new(quote(s), Ty::Text)),
+            Expr::StringConstant(s, _) => Ok(Sql::new(s.quoted(), Ty::Text)),
             Expr::Variable(v, _, _) => match m.resolve(self) {
                 Some(o) => m.deparse(&o),
-                None => Err(Error::UnknownIdentifier(unescape(&v.1))),
+                None => Err(Error::UnknownIdentifier(v.1.unescaped())),
             },
             Expr::FnCall(f, _) => m.deparse(f.as_ref()),
             Expr::Dot(..) => Err(Error::AttributeAccess),
@@ -251,7 +251,7 @@ impl Deparse for FnCallExpr {
             let closure = m.closure_leaf_name(g);
             let d = dom.as_deref().unwrap_or("''");
             let dom = match m.wildcard(g) {
-                Some(w) => format!("c.dom in ({d}, {})", quote(w)),
+                Some(w) => format!("c.dom in ({d}, {})", w.quoted()),
                 None => format!("c.dom = {d}"),
             };
             let rule_bound =
@@ -298,7 +298,7 @@ impl Deparse for FnCallExpr {
             (f, 2) if BUILTINS.contains(&f) => Ok(Sql::new(
                 format!(
                     "casbin.casbin_match({}, {}, {})",
-                    quote(f),
+                    f.quoted(),
                     text(0)?,
                     text(1)?
                 ),
@@ -309,22 +309,28 @@ impl Deparse for FnCallExpr {
     }
 }
 
-/// Undoes casbin-rs's `r.x` -> `r_x` rewriting for error messages.
-pub fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_ident = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if !prev_ident && (c == 'r' || c == 'p') {
-            while let Some(d) = chars.next_if(char::is_ascii_digit) {
-                out.push(d);
+/// Undoes casbin-rs's `r.x` -> `r_x` rewriting, for error messages and config text.
+pub trait Unescape {
+    fn unescaped(&self) -> String;
+}
+
+impl Unescape for str {
+    fn unescaped(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        let mut prev_ident = false;
+        let mut chars = self.chars().peekable();
+        while let Some(c) = chars.next() {
+            out.push(c);
+            if !prev_ident && (c == 'r' || c == 'p') {
+                while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                    out.push(d);
+                }
+                if chars.next_if_eq(&'_').is_some() {
+                    out.push('.');
+                }
             }
-            if chars.next_if_eq(&'_').is_some() {
-                out.push('.');
-            }
+            prev_ident = c.is_ascii_alphanumeric() || c == '_';
         }
-        prev_ident = c.is_ascii_alphanumeric() || c == '_';
+        out
     }
-    out
 }

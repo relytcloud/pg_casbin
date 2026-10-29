@@ -2,7 +2,7 @@
 
 use crate::model::{rule_columns, Effect, Model};
 use crate::Error;
-use crate::pg::quote;
+use crate::pg::Quote;
 
 impl Model {
     /// The decision for request fields $1..$n as one boolean expression: what casbin.enforce()
@@ -20,7 +20,7 @@ impl Model {
         );
         let field = |name: &str| self.policy.iter().position(|f| f == name).map(|i| format!("p.v{i}"));
         let matching = |eft_value: &str| match field("eft") {
-            Some(e) => format!("exists (select 1 from {rows} where {e} = {} and {matched})", quote(eft_value)),
+            Some(e) => format!("exists (select 1 from {rows} where {e} = {} and {matched})", eft_value.quoted()),
             None => format!("exists (select 1 from {rows} where {matched})"),
         };
         Ok(match (self.effect, field("eft")) {
@@ -37,7 +37,7 @@ impl Model {
                     keys.push(format!(
                         "coalesce((select l.level from casbin.subject_level l \
                          where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
-                        quote(&self.name)
+                        self.name.quoted()
                     ));
                 }
                 keys.push("p.id".into());
