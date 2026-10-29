@@ -1,6 +1,6 @@
 //! Model catalog access: per-backend model cache and its invalidation.
 
-use crate::model::{bind, Model, COMPILER_VERSION};
+use crate::model::{Model, COMPILER_VERSION};
 use crate::pg::OrPgError;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
@@ -90,7 +90,7 @@ pub fn try_model(name: &str) -> Option<Rc<Loaded>> {
         return Some(m);
     }
     let c = Spi::connect(|client| load_compiled(client, name))?;
-    let m = Rc::new(Loaded { check_sql: bind(&c.check(), name), c, check: RefCell::new(None) });
+    let m = Rc::new(Loaded { c, check: RefCell::new(None) });
     MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
     Some(m)
 }
@@ -103,8 +103,6 @@ pub fn owner() -> pg_sys::Oid {
 
 pub struct Loaded {
     pub c: Model,
-    /// `c.check()` for this model.
-    pub check_sql: String,
     check: RefCell<Option<Rc<OwnedPreparedStatement>>>,
 }
 
@@ -116,7 +114,7 @@ impl Loaded {
                 Some(s) => s,
                 None => {
                     let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.c.request.len()];
-                    let s = Rc::new(client.prepare(self.check_sql.as_str(), &types)?.keep());
+                    let s = Rc::new(client.prepare(self.c.check().as_str(), &types)?.keep());
                     *self.check.borrow_mut() = Some(s.clone());
                     s
                 }

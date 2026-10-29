@@ -47,7 +47,7 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
     if elems.len() != m.c.request.len() || elems.iter().any(|e| pg_sys::contain_volatile_functions(*e)) {
         return None;
     }
-    let sql = CString::new(m.check_sql.as_str()).expect("no NUL in SQL");
+    let sql = CString::new(m.c.check()).expect("no NUL in SQL");
     let sql = pg_sys::pstrdup(sql.as_ptr());
     let types = vec![pg_sys::TEXTOID; elems.len()];
     let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql)).get_ptr(0)?;

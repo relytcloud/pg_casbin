@@ -1,17 +1,17 @@
 //! The decision for a request: the matcher over the p rules, combined by the policy effect.
 
-use crate::matcher;
-use crate::model::{rule_columns, rule_leaf, Effect, Model, MODEL_NAME};
+use crate::model::{rule_columns, Effect, Model};
 use crate::Error;
 use crate::pg::quote;
 
 impl Model {
-    /// The decision for request fields $1..$n as one boolean expression.
-    pub(crate) fn decision(&self) -> Result<String, Error> {
-        let matched = self.deparse(&matcher::parse(&self.matcher)?)?.into_bool()?;
+    /// The decision for request fields $1..$n as one boolean expression: what casbin.enforce()
+    /// evaluates, and what the planner hook inlines in its place.
+    pub(crate) fn enforce_expr(&self) -> Result<String, Error> {
+        let matched = self.rule_condition()?;
         // The p rules, or a single all-empty allow rule when there are none: with no p rules
         // casbin-rs evaluates the matcher once against an empty rule.
-        let p = rule_leaf(MODEL_NAME, "p");
+        let p = self.rule_leaf_name("p");
         let eft = self.policy.iter().position(|f| f == "eft");
         let rows = format!(
             "(select id, {} from {p} union all select null::bigint, {} where not exists (select 1 from {p})) p",
@@ -37,7 +37,7 @@ impl Model {
                     keys.push(format!(
                         "coalesce((select l.level from casbin.subject_level l \
                          where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
-                        quote(MODEL_NAME)
+                        quote(&self.name)
                     ));
                 }
                 keys.push("p.id".into());

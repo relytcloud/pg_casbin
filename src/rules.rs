@@ -7,7 +7,7 @@
 
 use crate::catalog::{self, load_compiled};
 use crate::pg::OrPgError;
-use crate::model::{bind, closure_leaf, rule_columns, Effect, Model, RULE_COLUMNS};
+use crate::model::{rule_columns, Effect, Model, RULE_COLUMNS};
 use pgrx::array::RawArray;
 use pgrx::callconv::{Arg, ArgAbi};
 use pgrx::datum::DatumWithOid;
@@ -60,13 +60,13 @@ fn rule_changed<'a>(
             let key = format!("pg_casbin:{model}");
             client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_pg_error();
             for (g, _) in c.role_types() {
-                for sql in c.closure_rebuild(&g) {
-                    client.update(bind(&sql, model).as_str(), None, &[]).or_pg_error();
+                for sql in c.closure_rebuild_sql_iter(&g) {
+                    client.update(sql.as_str(), None, &[]).or_pg_error();
                 }
             }
             if c.effect == Effect::SubjectPriority {
-                for sql in c.subject_levels() {
-                    client.update(bind(&sql, model).as_str(), None, &[]).or_pg_error();
+                for sql in c.subject_levels_sql_iter() {
+                    client.update(sql.as_str(), None, &[]).or_pg_error();
                 }
             }
             client.update("select pg_notify('casbin_policy', $1)", None, &[model.as_str().into()]).or_pg_error();
@@ -83,9 +83,9 @@ pub enum Kind {
 }
 
 impl Model {
-    /// The arity of rule type `ptype`, which must be of the given kind; `model` names this model
-    /// in errors.
-    fn checked_arity(&self, model: &str, ptype: &str, kind: Kind) -> usize {
+    /// The arity of rule type `ptype`, which must be of the given kind.
+    fn checked_arity(&self, ptype: &str, kind: Kind) -> usize {
+        let model = &self.name;
         let is_role = self.role(ptype).is_some();
         match self.arity(ptype) {
             Some(n) if is_role == (kind == Kind::Role) => n,
@@ -132,7 +132,7 @@ fn compiled(client: &SpiClient, model: &str) -> Model {
 /// Adds all rules, or none if any already exists (Casbin's AddPolicies).
 pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(model, ptype, kind);
+        let n = compiled(client, model).checked_arity(ptype, kind);
         let mut batch: Vec<Rule> = vec![];
         for r in rules.iter().map(|r| to_rule(r, ptype, n)) {
             if exists(client, model, ptype, &r) || batch.contains(&r) {
@@ -167,7 +167,7 @@ pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) 
 /// Removes all rules, or none if any does not exist (Casbin's RemovePolicies).
 pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(model, ptype, kind);
+        let n = compiled(client, model).checked_arity(ptype, kind);
         let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
         if !rules.iter().all(|r| exists(client, model, ptype, r)) {
             return false;
@@ -185,7 +185,7 @@ pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>
 /// (Casbin's RemoveFilteredPolicy).
 pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, values: &[Option<String>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(model, ptype, kind);
+        let n = compiled(client, model).checked_arity(ptype, kind);
         let start = usize::try_from(field_index).unwrap_or(usize::MAX);
         if values.is_empty() || start.saturating_add(values.len()) > n {
             error!("field_index {field_index} with {} values is out of range for {ptype} ({n} fields)", values.len());
@@ -207,7 +207,7 @@ pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, v
 /// Replaces `old` with `new`; false if `old` is missing or `new` already exists.
 pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new: &[Option<String>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(model, ptype, kind);
+        let n = compiled(client, model).checked_arity(ptype, kind);
         let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
         if !exists(client, model, ptype, &old) || exists(client, model, ptype, &new) {
             return false;
@@ -233,7 +233,7 @@ pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new:
 /// Whether the rule is stored; runs with the caller's privileges.
 pub fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> bool {
     Spi::connect(|client| {
-        let n = compiled(client, model).checked_arity(model, ptype, kind);
+        let n = compiled(client, model).checked_arity(ptype, kind);
         exists(client, model, ptype, &to_rule(rule, ptype, n))
     })
 }
@@ -411,11 +411,7 @@ fn has_link(
     Spi::connect(|client| {
         client
             .select(
-                format!(
-                    "select exists (select 1 from {} where member = $1 and role = $2 and dom in ($3, $4))",
-                    closure_leaf(model, gtype)
-                )
-                .as_str(),
+                m.c.has_link_sql(gtype).as_str(),
                 None,
                 &[member.into(), role.into(), dom.into(), wildcard.into()],
             )?

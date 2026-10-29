@@ -1,6 +1,6 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
-use crate::model::{closure_leaf, Model, MODEL_NAME};
+use crate::model::Model;
 use crate::Error;
 use crate::pg::quote;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
@@ -69,7 +69,7 @@ pub(crate) enum Ty {
 }
 
 /// A deparsed SQL expression and its type.
-pub(crate) struct Sql {
+struct Sql {
     sql: String,
     ty: Ty,
 }
@@ -79,7 +79,7 @@ impl Sql {
         Sql { sql, ty }
     }
 
-    pub(crate) fn into_bool(self) -> Result<String, Error> {
+    fn into_bool(self) -> Result<String, Error> {
         self.into_type(Ty::Bool)
     }
 
@@ -96,12 +96,17 @@ impl Sql {
 }
 
 /// Matcher syntax that deparses to SQL over one rule row `p`, with request fields bound to $1..$n.
-pub(crate) trait Deparse {
+trait Deparse {
     fn deparse(&self, m: &Model) -> Result<Sql, Error>;
 }
 
 impl Model {
-    pub(crate) fn deparse<E: Deparse>(&self, el: &E) -> Result<Sql, Error> {
+    /// The matcher as a condition on one rule row `p`, with request fields bound to $1..$n.
+    pub(crate) fn rule_condition(&self) -> Result<String, Error> {
+        self.deparse(&parse(&self.matcher)?)?.into_bool()
+    }
+
+    fn deparse<E: Deparse>(&self, el: &E) -> Result<Sql, Error> {
         el.deparse(self)
     }
 
@@ -243,7 +248,7 @@ impl Deparse for FnCallExpr {
             }
             let (member, role) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
-            let closure = closure_leaf(MODEL_NAME, g);
+            let closure = m.closure_leaf_name(g);
             let d = dom.as_deref().unwrap_or("''");
             let dom = match m.wildcard(g) {
                 Some(w) => format!("c.dom in ({d}, {})", quote(w)),
