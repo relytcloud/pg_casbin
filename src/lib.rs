@@ -20,6 +20,54 @@ mod rules;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;
 
+/// Why a model config cannot be compiled.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("{0}")]
+    Casbin(#[from] casbin::Error),
+    #[error("missing definition \"{0}\"")]
+    MissingDefinition(String),
+    #[error("only a single \"{0}\" definition is supported")]
+    MultipleDefinitions(String),
+    #[error("policy definition p has {0} fields, at most {max} are supported", max = model::RULE_COLUMNS)]
+    TooManyPolicyFields(usize),
+    #[error("role definition {name} \"{value}\" is not supported")]
+    UnsupportedRoleDefinition { name: String, value: String },
+    #[error("policy effect {0} is not supported")]
+    UnsupportedEffect(String),
+    #[error("subjectPriority requires role definition g")]
+    SubjectPriorityWithoutRoles,
+    #[error("max_hierarchy_level must be at least 1")]
+    MaxHierarchyLevel,
+    #[error("role_domain_wildcard requires a role definition with a domain")]
+    WildcardWithoutDomain,
+
+    #[error("matcher function eval() is not supported")]
+    Eval,
+    #[error("cannot parse matcher: {0}")]
+    ParseMatcher(#[from] rhai::ParseError),
+    #[error("matcher must be a single expression")]
+    NotSingleExpression,
+    #[error("unknown identifier {0} in matcher")]
+    UnknownIdentifier(String),
+    #[error("attribute access in matcher (ABAC) is not supported")]
+    AttributeAccess,
+    #[error("matcher expression {0} is not supported")]
+    UnsupportedExpression(String),
+    #[error("matcher operator {0} is not supported")]
+    UnsupportedOperator(String),
+    #[error("matcher function {0}() is not supported")]
+    UnsupportedFunction(String),
+    #[error("`in` is only supported with an array literal")]
+    InWithoutArray,
+    #[error("{role}() takes {arity} arguments, got {got}")]
+    RoleArity { role: String, arity: usize, got: usize },
+    #[error("expected a {want:?} expression in matcher, found {found:?}")]
+    TypeMismatch { want: matcher::Ty, found: matcher::Ty },
+    #[error("cannot compare {0:?} with {1:?} in matcher")]
+    IncomparableTypes(matcher::Ty, matcher::Ty),
+}
+
 /// Postgres helpers.
 pub(crate) mod pg {
     use pgrx::pg_sys::{self, NodeTag};

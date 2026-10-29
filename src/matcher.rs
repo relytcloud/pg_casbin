@@ -1,6 +1,7 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
 use crate::model::{closure_leaf, Model, MODEL_NAME};
+use crate::Error;
 use crate::pg::quote;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
@@ -27,18 +28,16 @@ pub enum Operand {
 
 /// Parses an escaped matcher (`r.sub` already rewritten to `r_sub`) the way casbin-rs does, into
 /// its single expression.
-pub fn parse(matcher: &str) -> Result<Expr, String> {
+pub fn parse(matcher: &str) -> Result<Expr, Error> {
     if matcher.contains("eval(") {
-        return Err("matcher function eval() is not supported".into());
+        return Err(Error::Eval);
     }
-    let ast = Engine::new_raw()
-        .compile_expression(matcher)
-        .map_err(|e| format!("cannot parse matcher: {e}"))?;
+    let ast = Engine::new_raw().compile_expression(matcher)?;
     match ast.statements() {
         // TODO: move the expression out instead of cloning once rhai's AST exposes its statements
         // by value (e.g. a public `take_statements`); `statements_mut` is crate-private in 1.27.
         [Stmt::Expr(e)] => Ok(e.as_ref().clone()),
-        _ => Err("matcher must be a single expression".into()),
+        _ => Err(Error::NotSingleExpression),
     }
 }
 
@@ -80,20 +79,17 @@ impl Sql {
         Sql { sql, ty }
     }
 
-    pub(crate) fn into_bool(self) -> Result<String, String> {
+    pub(crate) fn into_bool(self) -> Result<String, Error> {
         self.into_type(Ty::Bool)
     }
 
-    fn into_text(self) -> Result<String, String> {
+    fn into_text(self) -> Result<String, Error> {
         self.into_type(Ty::Text)
     }
 
-    fn into_type(self, want: Ty) -> Result<String, String> {
+    fn into_type(self, want: Ty) -> Result<String, Error> {
         if self.ty != want {
-            return Err(format!(
-                "expected a {want:?} expression in matcher, found {:?}",
-                self.ty
-            ));
+            return Err(Error::TypeMismatch { want, found: self.ty });
         }
         Ok(self.sql)
     }
@@ -101,11 +97,11 @@ impl Sql {
 
 /// Matcher syntax that deparses to SQL over one rule row `p`, with request fields bound to $1..$n.
 pub(crate) trait Deparse {
-    fn deparse(&self, m: &Model) -> Result<Sql, String>;
+    fn deparse(&self, m: &Model) -> Result<Sql, Error>;
 }
 
 impl Model {
-    pub(crate) fn deparse<E: Deparse>(&self, el: &E) -> Result<Sql, String> {
+    pub(crate) fn deparse<E: Deparse>(&self, el: &E) -> Result<Sql, Error> {
         el.deparse(self)
     }
 
@@ -153,7 +149,7 @@ impl Model {
 }
 
 impl Deparse for Operand {
-    fn deparse(&self, _: &Model) -> Result<Sql, String> {
+    fn deparse(&self, _: &Model) -> Result<Sql, Error> {
         let sql = match self {
             Operand::R(i) => format!("${}", i + 1),
             Operand::P(i) => format!("p.v{i}"),
@@ -164,7 +160,7 @@ impl Deparse for Operand {
 }
 
 impl Deparse for Expr {
-    fn deparse(&self, m: &Model) -> Result<Sql, String> {
+    fn deparse(&self, m: &Model) -> Result<Sql, Error> {
         match self {
             Expr::Or(xs, _) if let Some((col, values)) = m.any_of(xs) => {
                 let values = values
@@ -194,17 +190,17 @@ impl Deparse for Expr {
             Expr::StringConstant(s, _) => Ok(Sql::new(quote(s), Ty::Text)),
             Expr::Variable(v, _, _) => match m.resolve(self) {
                 Some(o) => m.deparse(&o),
-                None => Err(format!("unknown identifier {} in matcher", unescape(&v.1))),
+                None => Err(Error::UnknownIdentifier(unescape(&v.1))),
             },
             Expr::FnCall(f, _) => m.deparse(f.as_ref()),
-            Expr::Dot(..) => Err("attribute access in matcher (ABAC) is not supported".into()),
-            other => Err(format!("matcher expression {other:?} is not supported")),
+            Expr::Dot(..) => Err(Error::AttributeAccess),
+            other => Err(Error::UnsupportedExpression(format!("{other:?}"))),
         }
     }
 }
 
 impl Deparse for FnCallExpr {
-    fn deparse(&self, m: &Model) -> Result<Sql, String> {
+    fn deparse(&self, m: &Model) -> Result<Sql, Error> {
         let (name, args) = (self.name.as_str(), &self.args[..]);
         let text = |i: usize| m.deparse(&args[i]).and_then(Sql::into_text);
 
@@ -218,10 +214,7 @@ impl Deparse for FnCallExpr {
                 ("==" | "!=" | "<" | "<=" | ">" | ">=", 2) => {
                     let (l, r) = (m.deparse(&args[0])?, m.deparse(&args[1])?);
                     if l.ty != r.ty {
-                        return Err(format!(
-                            "cannot compare {:?} with {:?} in matcher",
-                            l.ty, r.ty
-                        ));
+                        return Err(Error::IncomparableTypes(l.ty, r.ty));
                     }
                     let op = match name {
                         "==" => "=",
@@ -238,7 +231,7 @@ impl Deparse for FnCallExpr {
                         Ty::Bool,
                     ))
                 }
-                _ => Err(format!("matcher operator {name} is not supported")),
+                _ => Err(Error::UnsupportedOperator(name.to_owned())),
             };
         }
 
@@ -246,7 +239,7 @@ impl Deparse for FnCallExpr {
         if let Some(arity) = m.role(name).map(|r| r.fields().len()) {
             let g = name;
             if args.len() != arity {
-                return Err(format!("{g}() takes {arity} arguments, got {}", args.len()));
+                return Err(Error::RoleArity { role: g.to_owned(), arity, got: args.len() });
             }
             let (member, role) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
@@ -287,7 +280,7 @@ impl Deparse for FnCallExpr {
                         Ty::Bool,
                     ))
                 }
-                _ => Err("`in` is only supported with an array literal".into()),
+                _ => Err(Error::InWithoutArray),
             },
             // `keyMatch(key, pattern)`: a `*` in pattern matches the rest of key
             ("keyMatch", 2) => {
@@ -306,7 +299,7 @@ impl Deparse for FnCallExpr {
                 ),
                 Ty::Bool,
             )),
-            _ => Err(format!("matcher function {name}() is not supported")),
+            _ => Err(Error::UnsupportedFunction(name.to_owned())),
         }
     }
 }

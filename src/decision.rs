@@ -1,22 +1,22 @@
 //! The decision for a request: the matcher over the p rules, combined by the policy effect.
 
 use crate::matcher;
-use crate::model::{rule_leaf, Effect, Model, MODEL_NAME};
+use crate::model::{rule_columns, rule_leaf, Effect, Model, MODEL_NAME};
+use crate::Error;
 use crate::pg::quote;
 
 impl Model {
     /// The decision for request fields $1..$n as one boolean expression.
-    pub(crate) fn decision(&self) -> Result<String, String> {
+    pub(crate) fn decision(&self) -> Result<String, Error> {
         let matched = self.deparse(&matcher::parse(&self.matcher)?)?.into_bool()?;
         // The p rules, or a single all-empty allow rule when there are none: with no p rules
         // casbin-rs evaluates the matcher once against an empty rule.
         let p = rule_leaf(MODEL_NAME, "p");
         let eft = self.policy.iter().position(|f| f == "eft");
-        let empty: Vec<&str> = (0..6).map(|i| if Some(i) == eft { "'allow'" } else { "''" }).collect();
         let rows = format!(
-            "(select id, v0, v1, v2, v3, v4, v5 from {p} \
-             union all select null::bigint, {} where not exists (select 1 from {p})) p",
-            empty.join(", ")
+            "(select id, {} from {p} union all select null::bigint, {} where not exists (select 1 from {p})) p",
+            rule_columns(", ", |i| format!("v{i}")),
+            rule_columns(", ", |i| if Some(i) == eft { "'allow'".into() } else { "''".into() }),
         );
         let field = |name: &str| self.policy.iter().position(|f| f == name).map(|i| format!("p.v{i}"));
         let matching = |eft_value: &str| match field("eft") {

@@ -6,6 +6,7 @@
 use crate::catalog;
 use crate::pg::OrPgError;
 use crate::matcher;
+use crate::Error;
 use casbin::Model as _;
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
@@ -15,8 +16,14 @@ use std::fmt;
 
 pub const COMPILER_VERSION: i32 = 10;
 
-/// Rule fields stored per rule (columns v0..v5), as in Casbin's SQL adapters.
-const MAX_FIELDS: usize = 6;
+/// Fields stored per rule, in columns v0..v5 of casbin.rule, as in Casbin's SQL adapters.
+pub const RULE_COLUMNS: usize = 6;
+
+/// The rule columns joined by `sep`, column i written by `f`: `rule_columns(", ", |i| format!("v{i}"))`
+/// is `v0, v1, v2, v3, v4, v5`.
+pub fn rule_columns(sep: &str, f: impl Fn(usize) -> String) -> String {
+    (0..RULE_COLUMNS).map(f).collect::<Vec<_>>().join(sep)
+}
 
 /// A Casbin model config, stored in casbin.model with pg_casbin's options and the SQL compiled
 /// for it:
@@ -111,15 +118,15 @@ impl RoleDefinition {
     }
 }
 
-/// Parses a role definition's value, e.g. `_, _`.
+/// Parses a role definition's value, e.g. `_, _`; the caller names the definition in errors.
 impl TryFrom<&str> for RoleDefinition {
-    type Error = String;
+    type Error = ();
 
-    fn try_from(value: &str) -> Result<RoleDefinition, String> {
+    fn try_from(value: &str) -> Result<RoleDefinition, ()> {
         match value.split(',').map(str::trim).collect::<Vec<_>>()[..] {
             ["_", "_"] => Ok(RoleDefinition::Grouping),
             ["_", "_", "_"] => Ok(RoleDefinition::GroupingWithDomain),
-            _ => Err(format!("\"{value}\" is not supported")),
+            _ => Err(()),
         }
     }
 }
@@ -146,21 +153,20 @@ impl Model {
         conf: &str,
         max_hierarchy_level: i32,
         role_domain_wildcard: Option<&str>,
-    ) -> Result<Model, String> {
+    ) -> Result<Model, Error> {
         if max_hierarchy_level < 1 {
-            return Err("max_hierarchy_level must be at least 1".into());
+            return Err(Error::MaxHierarchyLevel);
         }
-        let m =
-            pollster::block_on(casbin::DefaultModel::from_str(conf)).map_err(|e| e.to_string())?;
+        let m = pollster::block_on(casbin::DefaultModel::from_str(conf))?;
         let sections = m.get_model();
         // The value of definition `key`, the only one in its section: `sub, obj, act` for `r`.
-        let definition = |key: &str| -> Result<&str, String> {
+        let definition = |key: &str| -> Result<&str, Error> {
             let section = sections
                 .get(key)
                 .filter(|s| s.contains_key(key))
-                .ok_or_else(|| format!("missing definition \"{key}\""))?;
+                .ok_or_else(|| Error::MissingDefinition(key.to_owned()))?;
             if section.len() != 1 {
-                return Err(format!("only a single \"{key}\" definition is supported"));
+                return Err(Error::MultipleDefinitions(key.to_owned()));
             }
             Ok(&section[key].value)
         };
@@ -170,11 +176,8 @@ impl Model {
 
         let request = field_names(definition("r")?);
         let policy = field_names(definition("p")?);
-        if policy.len() > MAX_FIELDS {
-            return Err(format!(
-                "policy definition p has {} fields, at most {MAX_FIELDS} are supported",
-                policy.len()
-            ));
+        if policy.len() > RULE_COLUMNS {
+            return Err(Error::TooManyPolicyFields(policy.len()));
         }
 
         // casbin-rs loads g, g2, g3, ... until the first missing number.
@@ -184,23 +187,22 @@ impl Model {
             .flat_map(|d| {
                 (0..d.len()).map(move |i| {
                     let g = key("g", i);
-                    RoleDefinition::try_from(d[&g].value.as_str())
-                        .map_err(|e| format!("role definition {g} {e}"))
+                    let value = d[&g].value.as_str();
+                    RoleDefinition::try_from(value)
+                        .map_err(|()| Error::UnsupportedRoleDefinition { name: g, value: value.to_owned() })
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
 
         let e = matcher::unescape(definition("e")?.trim());
-        let effect: Effect = e
-            .parse()
-            .map_err(|_| format!("policy effect {e} is not supported"))?;
+        let effect: Effect = e.parse().map_err(|_| Error::UnsupportedEffect(e.clone()))?;
         if effect == Effect::SubjectPriority && roles.is_empty() {
-            return Err("subjectPriority requires role definition g".into());
+            return Err(Error::SubjectPriorityWithoutRoles);
         }
 
         let matcher = definition("m")?.to_owned();
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
-            return Err("role_domain_wildcard requires a role definition with a domain".into());
+            return Err(Error::WildcardWithoutDomain);
         }
         let mut m = Model {
             request,
@@ -443,8 +445,12 @@ fn alter_model(
         }
         client
             .update(
-                "create temp table pg_casbin_saved on commit drop as \
-                 select id, ptype, v0, v1, v2, v3, v4, v5 from casbin.rule where model = $1",
+                format!(
+                    "create temp table pg_casbin_saved on commit drop as \
+                     select id, ptype, {} from casbin.rule where model = $1",
+                    rule_columns(", ", |i| format!("v{i}"))
+                )
+                .as_str(),
                 None,
                 &[model.into()],
             )
@@ -463,9 +469,9 @@ fn alter_model(
         client
             .update(
                 format!(
-                    "insert into {} (id, ptype, v0, v1, v2, v3, v4, v5) \
-                     select id, ptype, v0, v1, v2, v3, v4, v5 from pg_temp.pg_casbin_saved",
-                    rule_table(model)
+                    "insert into {} (id, ptype, {cols}) select id, ptype, {cols} from pg_temp.pg_casbin_saved",
+                    rule_table(model),
+                    cols = rule_columns(", ", |i| format!("v{i}"))
                 )
                 .as_str(),
                 None,
@@ -533,7 +539,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
 ";
 
     fn compile(conf: &str, level: i32, wildcard: Option<&str>) -> Result<Model, String> {
-        Model::new(conf, level, wildcard)
+        Model::new(conf, level, wildcard).map_err(|e| e.to_string())
     }
 
     #[test]

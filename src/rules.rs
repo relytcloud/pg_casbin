@@ -7,7 +7,7 @@
 
 use crate::catalog::{self, load_compiled};
 use crate::pg::OrPgError;
-use crate::model::{bind, closure_leaf, Effect, Model};
+use crate::model::{bind, closure_leaf, rule_columns, Effect, Model, RULE_COLUMNS};
 use pgrx::array::RawArray;
 use pgrx::callconv::{Arg, ArgAbi};
 use pgrx::datum::DatumWithOid;
@@ -19,9 +19,7 @@ use pgrx::spi::SpiClient;
 use pgrx::FromDatum;
 use std::ptr::NonNull;
 
-const FIELDS: usize = 6;
-
-type Rule = [String; FIELDS];
+type Rule = [String; RULE_COLUMNS];
 
 #[pg_trigger]
 fn rule_changed<'a>(
@@ -109,7 +107,10 @@ fn to_rule(values: &[Option<String>], ptype: &str, arity: usize) -> Rule {
     r
 }
 
-const MATCH: &str = "model = $1 and ptype = $2 and v0 = $3 and v1 = $4 and v2 = $5 and v3 = $6 and v4 = $7 and v5 = $8";
+/// Condition matching one stored rule: $1 model, $2 ptype, $3.. its fields.
+fn match_rule() -> String {
+    format!("model = $1 and ptype = $2 and {}", rule_columns(" and ", |i| format!("v{i} = ${}", i + 3)))
+}
 
 fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>> {
     let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
@@ -119,7 +120,7 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
 
 fn exists(client: &SpiClient, model: &str, ptype: &str, r: &Rule) -> bool {
     !client
-        .select(format!("select 1 from casbin.rule where {MATCH}").as_str(), Some(1), &args(model, ptype, r))
+        .select(format!("select 1 from casbin.rule where {}", match_rule()).as_str(), Some(1), &args(model, ptype, r))
         .or_pg_error()
         .is_empty()
 }
@@ -139,7 +140,7 @@ pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) 
             }
             batch.push(r);
         }
-        let mut cols: Vec<Vec<String>> = vec![vec![]; FIELDS];
+        let mut cols: Vec<Vec<String>> = vec![vec![]; RULE_COLUMNS];
         for r in &batch {
             for (i, v) in r.iter().enumerate() {
                 cols[i].push(v.clone());
@@ -149,8 +150,12 @@ pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) 
         a.extend(cols.into_iter().map(DatumWithOid::from));
         client
             .update(
-                "insert into casbin.rule (model, ptype, v0, v1, v2, v3, v4, v5) \
-                 select $1, $2, * from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])",
+                format!(
+                    "insert into casbin.rule (model, ptype, {}) select $1, $2, * from unnest({})",
+                    rule_columns(", ", |i| format!("v{i}")),
+                    rule_columns(", ", |i| format!("${}::text[]", i + 3)),
+                )
+                .as_str(),
                 None,
                 &a,
             )
@@ -169,7 +174,7 @@ pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>
         }
         for r in &rules {
             client
-                .update(format!("delete from casbin.rule where {MATCH}").as_str(), None, &args(model, ptype, r))
+                .update(format!("delete from casbin.rule where {}", match_rule()).as_str(), None, &args(model, ptype, r))
                 .or_pg_error();
         }
         true
@@ -212,7 +217,9 @@ pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new:
         client
             .update(
                 format!(
-                    "update casbin.rule set v0 = $9, v1 = $10, v2 = $11, v3 = $12, v4 = $13, v5 = $14 where {MATCH}"
+                    "update casbin.rule set {} where {}",
+                    rule_columns(", ", |i| format!("v{i} = ${}", i + 3 + RULE_COLUMNS)),
+                    match_rule()
                 )
                 .as_str(),
                 None,
