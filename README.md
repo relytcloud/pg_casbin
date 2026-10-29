@@ -1,23 +1,23 @@
-# pg_rbac
+# pg_casbin
 
 Casbin-compatible authorization inside Postgres. A Casbin model is compiled into SQL over
-per-model rule tables; `rbac.enforce()` checks requests, and a planner hook inlines those checks
+per-model rule tables; `casbin.enforce()` checks requests, and a planner hook inlines those checks
 so Postgres can join them with the rest of a query (for example a vector search filtered by
 permissions).
 
 ## Requirements
 
 - Postgres 17 or 18.
-- `session_preload_libraries = 'pg_rbac'` (or `shared_preload_libraries`), so the planner hook
+- `session_preload_libraries = 'pg_casbin'` (or `shared_preload_libraries`), so the planner hook
   is active for every query. Without it, queries still return correct results, but `enforce()`
   and `get_policy()` are not rewritten into joins until the library has been loaded.
 
 ## Example
 
 ```sql
-create extension pg_rbac;
+create extension pg_casbin;
 
-select rbac.create_model($$
+select casbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -30,12 +30,12 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 $$, 'docs');
 
-select rbac.add_policy(array['reader', 'doc1', 'read'], model => 'docs');
-select rbac.add_role(array['alice', 'reader'], model => 'docs');
+select casbin.add_policy(array['reader', 'doc1', 'read'], model => 'docs');
+select casbin.add_role(array['alice', 'reader'], model => 'docs');
 
-select rbac.enforce(array['alice', 'doc1', 'read'], 'docs');              -- true
-select id from documents d where rbac.enforce(array['alice', d.id, 'read'], 'docs');
-select p from rbac.get_policy('p', 'docs') p where p->>'sub' = 'reader';
+select casbin.enforce(array['alice', 'doc1', 'read'], 'docs');              -- true
+select id from documents d where casbin.enforce(array['alice', d.id, 'read'], 'docs');
+select p from casbin.get_policy('p', 'docs') p where p->>'sub' = 'reader';
 ```
 
 More examples are in `tests/pg_regress/sql/`.
@@ -44,7 +44,7 @@ More examples are in `tests/pg_regress/sql/`.
 
 `create_model` rejects models that use anything below with an error naming it.
 
-- **One request, policy, effect and matcher per model.** pg_rbac implements Casbin's default
+- **One request, policy, effect and matcher per model.** pg_casbin implements Casbin's default
   enforce context (`r`, `p`, `e`, `m`). `r2`/`p2`/`e2`/`m2` and further policy types (`p2`,
   `p3`, ...) would need enforce contexts and are rejected, even when no matcher uses them.
 - **At most 6 fields per policy definition**, the `v0`..`v5` columns of Casbin's SQL adapters.
@@ -60,7 +60,7 @@ More examples are in `tests/pg_regress/sql/`.
   `keyMatch`, `keyMatch2`..`keyMatch5`, `regexMatch`, `globMatch` and `ipMatch`. Not supported:
   `eval()`, attribute access (ABAC, `r.sub.Owner`), application-defined functions, and
   govaluate-only syntax such as `r.obj in ("a", "b")` or `=~`.
-- **Request and rule values are text.** `rbac.enforce` takes a `text[]`; comparing a field with
+- **Request and rule values are text.** `casbin.enforce` takes a `text[]`; comparing a field with
   a number literal is rejected.
 - **Effects** are Casbin's five built-ins; custom effectors are not supported.
 - **Rules are unique.** Adding a rule that already exists returns false (`add_policy`) instead
@@ -69,14 +69,14 @@ More examples are in `tests/pg_regress/sql/`.
 ## Differences from casbin-go
 
 Answers are checked against casbin-go (`tests/casbin-go`) and casbin-rs. Where they differ, or
-where casbin-go leaves the result unspecified, pg_rbac behaves as follows.
+where casbin-go leaves the result unspecified, pg_casbin behaves as follows.
 
 - **Role depth:** at most `max_hierarchy_level` (default 10) role links are followed, as in
   casbin-go. casbin-rs stops one link earlier on simple chains. The limit is applied when the
-  role closure is built, so changing it requires `rbac.alter_model`.
+  role closure is built, so changing it requires `casbin.alter_model`.
 - **`priority(p.eft) || deny`:** the matching rule with the lowest integer `priority` decides,
   as casbin-go orders rules. Ties keep insertion order. An empty `priority` sorts last, and a
-  non-integer one makes `rbac.enforce` fail with an error; casbin-go's ordering is undefined in
+  non-integer one makes `casbin.enforce` fail with an error; casbin-go's ordering is undefined in
   both cases. casbin-rs ignores the priority field and uses load order.
 - **`subjectPriority(p.eft) || deny`:** subjects are ordered by their level in role definition
   `g`, as in casbin-go (the domain comes from a policy field named `dom`). When a subject is
@@ -87,8 +87,8 @@ where casbin-go leaves the result unspecified, pg_rbac behaves as follows.
   evaluated by casbin-rs's implementations; edge cases follow casbin-rs rather than casbin-go.
   Invalid patterns (a bad regular expression or network) raise an SQL error.
 - **`<`, `<=`, `>`, `>=` on text** compare bytes (`collate "C"`), like Go string comparison.
-- **NULL request fields:** `rbac.enforce` returns false when any request field is NULL.
+- **NULL request fields:** `casbin.enforce` returns false when any request field is NULL.
 - **Consistency:** rules are ordinary rows, so a check sees exactly the rules visible to its
   transaction, including that transaction's own changes. There is no in-memory policy that must
-  be reloaded or kept in sync with a watcher. Rule changes send `NOTIFY rbac_policy, '<model>'`
+  be reloaded or kept in sync with a watcher. Rule changes send `NOTIFY casbin_policy, '<model>'`
   for applications that also run Casbin enforcers.

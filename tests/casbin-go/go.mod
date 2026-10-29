@@ -1,4 +1,4 @@
-module pgrbac/casbin-go
+module pgcasbin/casbin-go
 
 go 1.26.5
 

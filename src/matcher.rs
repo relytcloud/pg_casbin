@@ -3,7 +3,7 @@
 use crate::model::{closure_leaf, quote, Model, MODEL_NAME};
 use rhai::{Engine, Expr, FnCallExpr, Stmt, AST};
 
-/// Casbin built-ins evaluated by rbac.casbin_match, i.e. by casbin-rs itself.
+/// Casbin built-ins evaluated by casbin.casbin_match, i.e. by casbin-rs itself.
 pub const BUILTINS: &[&str] =
     &["keyMatch2", "keyMatch3", "keyMatch4", "keyMatch5", "regexMatch", "globMatch", "ipMatch"];
 
@@ -232,7 +232,7 @@ impl Translator<'_> {
                 ))
             }
             (f, 2) if BUILTINS.contains(&f) => {
-                Ok((format!("rbac.casbin_match({}, {}, {})", quote(f), text(0)?, text(1)?), Ty::Bool))
+                Ok((format!("casbin.casbin_match({}, {}, {})", quote(f), text(0)?, text(1)?), Ty::Bool))
             }
             _ => Err(format!("matcher function {name}() is not supported")),
         }

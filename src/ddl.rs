@@ -12,9 +12,9 @@ impl Model {
         let closure = closure_table(MODEL_NAME);
         let m = quote(MODEL_NAME);
         let mut out = vec![
-            format!("create table {rule} partition of rbac.rule for values in ({m}) partition by list (ptype)"),
+            format!("create table {rule} partition of casbin.rule for values in ({m}) partition by list (ptype)"),
             format!("alter table {rule} alter column model set default {m}"),
-            format!("create table {closure} partition of rbac.role_closure for values in ({m}) partition by list (gtype)"),
+            format!("create table {closure} partition of casbin.role_closure for values in ({m}) partition by list (gtype)"),
         ];
         let mut triggered = vec![rule.clone()];
         for pt in self.ptypes() {
@@ -41,7 +41,7 @@ impl Model {
         if cols.len() > 1 {
             out.push(format!("create statistics on {} from {leaf}", cols.join(", ")));
         }
-        // Indexes inherited from rbac.role_closure lead with its constant model/gtype columns.
+        // Indexes inherited from casbin.role_closure lead with its constant model/gtype columns.
         for (g, _) in self.role_types() {
             let closure = closure_leaf(MODEL_NAME, &g);
             out.push(format!("create index on {closure} (member, dom, role)"));
@@ -51,11 +51,11 @@ impl Model {
         for t in triggered {
             out.push(format!(
                 "create trigger rule_changed after insert or update or delete on {t} \
-                 for each statement execute function rbac.rule_changed({m})"
+                 for each statement execute function casbin.rule_changed({m})"
             ));
             out.push(format!(
                 "create trigger rule_truncated after truncate on {t} \
-                 for each statement execute function rbac.rule_changed({m})"
+                 for each statement execute function casbin.rule_changed({m})"
             ));
         }
         out
@@ -143,16 +143,16 @@ impl Model {
         ]
     }
 
-    /// Statements that recompute rbac.subject_level the way casbin-go orders subjects: BFS levels
+    /// Statements that recompute casbin.subject_level the way casbin-go orders subjects: BFS levels
     /// from the roots of g per literal domain; with several paths the deepest wins; members never
     /// reached from a root (cycles) get level 1.
     pub fn subject_levels(&self) -> [String; 2] {
         let m = quote(MODEL_NAME);
         let dom = if self.role("g").is_some_and(RoleDefinition::has_domain) { "v2" } else { "''" };
         [
-            format!("delete from rbac.subject_level where model = {m}"),
+            format!("delete from casbin.subject_level where model = {m}"),
             format!(
-                "insert into rbac.subject_level (model, dom, name, level) \
+                "insert into casbin.subject_level (model, dom, name, level) \
                  with recursive e as ( \
                    select distinct v0 as child, v1 as parent, {dom} as dom from {rules} \
                  ), nodes as ( \

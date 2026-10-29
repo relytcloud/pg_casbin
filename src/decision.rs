@@ -26,7 +26,7 @@ impl Model {
                 if self.effect == Effect::SubjectPriority {
                     let dom = field("dom").unwrap_or_else(|| "''".into());
                     keys.push(format!(
-                        "coalesce((select l.level from rbac.subject_level l \
+                        "coalesce((select l.level from casbin.subject_level l \
                          where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
                         quote(MODEL_NAME)
                     ));

@@ -1,4 +1,4 @@
-//! Replaces `rbac.get_policy`/`rbac.get_role` in FROM by a subquery over the rule table, and
+//! Replaces `casbin.get_policy`/`casbin.get_role` in FROM by a subquery over the rule table, and
 //! their `->> 'field'` / `@> '{...}'` filters by conditions on its columns.
 
 use crate::hook::{function_is, is_node, text_const, Target};
@@ -10,7 +10,7 @@ use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
 use std::ffi::CString;
 use std::ptr::null_mut;
 
-/// The single function call of a function RTE, if it is rbac.get_policy or rbac.get_role.
+/// The single function call of a function RTE, if it is casbin.get_policy or casbin.get_role.
 pub(crate) unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::FuncExpr> {
     if (*rte).rtekind != pg_sys::RTEKind::RTE_FUNCTION || (*rte).funcordinality {
         return None;
@@ -38,7 +38,7 @@ pub(crate) unsafe fn replace_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<
     let keys: Vec<String> = fields.iter().map(|f| quote(f)).collect();
     let sql = format!(
         "select pg_catalog.jsonb_object(array[{keys}]::text[], array[{cols}]::text[]), {cols} \
-         from rbac.rule where model operator(pg_catalog.=) {m} and ptype operator(pg_catalog.=) {pt} \
+         from casbin.rule where model operator(pg_catalog.=) {m} and ptype operator(pg_catalog.=) {pt} \
          order by id",
         keys = keys.join(", "),
         cols = cols.join(", "),

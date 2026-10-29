@@ -1,7 +1,7 @@
 //! Planner hook, for calls whose model argument is a constant:
-//! * `rbac.enforce(request, model)` is replaced by the model's compiled decision expression with
+//! * `casbin.enforce(request, model)` is replaced by the model's compiled decision expression with
 //!   the request expressions substituted, so the planner can turn it into semi/anti-joins;
-//! * a `rbac.get_policy`/`rbac.get_role` call in FROM is replaced by a subquery over the model's
+//! * a `casbin.get_policy`/`casbin.get_role` call in FROM is replaced by a subquery over the model's
 //!   rules that also exposes `v0..vN`, and `p ->> 'field'` and `p @> '{"field": "value"}'` on its
 //!   output are rewritten into those columns, so filters reach the rule table's indexes.
 //!
@@ -58,7 +58,7 @@ pub(crate) unsafe fn function_is(funcid: Oid, names: &[&str]) -> bool {
     let nsp = pg_sys::get_namespace_name(pg_sys::get_func_namespace(funcid));
     !name.is_null()
         && !nsp.is_null()
-        && CStr::from_ptr(nsp).to_bytes() == b"rbac"
+        && CStr::from_ptr(nsp).to_bytes() == b"casbin"
         && names.iter().any(|n| CStr::from_ptr(name).to_bytes() == n.as_bytes())
 }
 

@@ -1,5 +1,5 @@
 [package]
-name = "pg_rbac"
+name = "pg_casbin"
 version = "1.0.0"
 edition = "2021"
 

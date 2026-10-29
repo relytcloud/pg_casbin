@@ -55,7 +55,7 @@ fn model_relid() -> pg_sys::Oid {
     if OWNER.get() == pg_sys::InvalidOid {
         let (relid, owner) = Spi::connect(|c| {
             c.select(
-                "select oid, relowner from pg_catalog.pg_class where oid = 'rbac.model'::pg_catalog.regclass",
+                "select oid, relowner from pg_catalog.pg_class where oid = 'casbin.model'::pg_catalog.regclass",
                 Some(1),
                 &[],
             )?
@@ -63,14 +63,14 @@ fn model_relid() -> pg_sys::Oid {
             .get_two::<pg_sys::Oid, pg_sys::Oid>()
         })
         .or_error();
-        MODEL_RELID.set(relid.expect("rbac.model exists"));
-        OWNER.set(owner.expect("rbac.model has an owner"));
+        MODEL_RELID.set(relid.expect("casbin.model exists"));
+        OWNER.set(owner.expect("casbin.model has an owner"));
     }
     MODEL_RELID.get()
 }
 
 /// Runs `f` as the extension owner with a fixed search_path, so callers need no
-/// privileges on rbac tables and cannot redirect name resolution.
+/// privileges on casbin tables and cannot redirect name resolution.
 pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
     model_relid();
     let owner = OWNER.get();
@@ -100,7 +100,7 @@ pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
 pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Model> {
     let t = client
         .select(
-            "select compiled, compiler_version from rbac.model where name = $1",
+            "select compiled, compiler_version from casbin.model where name = $1",
             Some(1),
             &[name.into()],
         )
@@ -110,7 +110,7 @@ pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Model> {
     }
     let (json, version) = t.first().get_two::<JsonB, i32>().or_error();
     if version != Some(COMPILER_VERSION) {
-        error!("model \"{name}\" was compiled by an older pg_rbac; run rbac.alter_model to recompile it");
+        error!("model \"{name}\" was compiled by an older pg_casbin; run casbin.alter_model to recompile it");
     }
     Some(serde_json::from_value(json.expect("compiled is not null").0).or_error())
 }

@@ -1,4 +1,4 @@
-//! rbac.enforce, and its inlining as the model's decision expression by the planner hook.
+//! casbin.enforce, and its inlining as the model's decision expression by the planner hook.
 //! Callers need no privileges on the rule tables.
 
 use crate::catalog::{self, privileged};
@@ -41,7 +41,7 @@ unsafe fn request_elements(node: *mut pg_sys::Node) -> Option<Vec<*mut pg_sys::N
     )
 }
 
-/// Replaces rbac.enforce(request, 'model') by the model's decision expression.
+/// Replaces casbin.enforce(request, 'model') by the model's decision expression.
 pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
     let args = PgList::<pg_sys::Node>::from_pg((*call).args);
     let model = text_const(args.get_ptr(1)?)?;
@@ -81,7 +81,7 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
 }
 
 /// Makes the rule tables read by inserted subqueries be checked as the extension owner, as
-/// rbac.enforce() itself reads them.
+/// casbin.enforce() itself reads them.
 unsafe fn check_as(node: *mut pg_sys::Node, owner: Oid) {
     unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
         if node.is_null() {
@@ -134,9 +134,9 @@ unsafe extern "C-unwind" fn substitute(node: *mut pg_sys::Node, cx: *mut c_void)
 
 /// Casbin's enforce(): `request` follows request_definition order; a NULL field yields false.
 /// With a constant model, the planner hook inlines the model's decision expression instead
-/// (expr in rbac.model), so the planner can join it with the rest of the query.
-///   where rbac.enforce(array[$sub, ds.id, 'read'])
-///   where rbac.enforce(array[$sub, $dom, ds.id, 'read'], 'docs')
+/// (expr in casbin.model), so the planner can join it with the rest of the query.
+///   where casbin.enforce(array[$sub, ds.id, 'read'])
+///   where casbin.enforce(array[$sub, $dom, ds.id, 'read'], 'docs')
 #[pg_extern(stable, parallel_safe, cost = 1000)]
 fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default'")) -> bool {
     let (Some(request), Some(model)) = (request, model) else { return false };

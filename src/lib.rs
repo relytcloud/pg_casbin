@@ -1,5 +1,5 @@
-//! pg_rbac: Casbin-compatible authorization in Postgres. Casbin models are compiled into SQL over
-//! per-model rule partitions; `rbac.enforce` checks requests, and a planner hook inlines those
+//! pg_casbin: Casbin-compatible authorization in Postgres. Casbin models are compiled into SQL over
+//! per-model rule partitions; `casbin.enforce` checks requests, and a planner hook inlines those
 //! checks so the planner can join them with the rest of a query.
 //!
 //! Every `model` argument of the SQL functions defaults to the model named 'default'; it is a
@@ -39,6 +39,6 @@ pub mod pg_test {
 
     #[must_use]
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec!["session_preload_libraries = 'pg_rbac'"]
+        vec!["session_preload_libraries = 'pg_casbin'"]
     }
 }

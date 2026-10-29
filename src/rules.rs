@@ -2,8 +2,8 @@
 //!
 //! Rule management after Casbin's management API. Rules are text[] in definition order (missing
 //! trailing fields are ''); role rules are [member, role] or [member, role, dom]. Writes run as
-//! the extension owner (execute revoked from public); reads need SELECT on rbac.rule
-//! (rbac.role_closure for has_link).
+//! the extension owner (execute revoked from public); reads need SELECT on casbin.rule
+//! (casbin.role_closure for has_link).
 
 use crate::catalog::{self, load_compiled, privileged, OrError};
 use crate::model::{bind, closure_leaf, Effect, Model};
@@ -23,7 +23,7 @@ const FIELDS: usize = 6;
 type Rule = [String; FIELDS];
 
 pub fn rebuild_closure(client: &mut SpiClient, model: &str, c: &Model) {
-    let key = format!("pg_rbac:{model}");
+    let key = format!("pg_casbin:{model}");
     client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_error();
     for (g, _) in c.role_types() {
         for sql in c.closure_rebuild(&g) {
@@ -35,10 +35,10 @@ pub fn rebuild_closure(client: &mut SpiClient, model: &str, c: &Model) {
             client.update(bind(&sql, model).as_str(), None, &[]).or_error();
         }
     }
-    client.update("select pg_notify('rbac_policy', $1)", None, &[model.into()]).or_error();
+    client.update("select pg_notify('casbin_policy', $1)", None, &[model.into()]).or_error();
 }
 
-/// Models touched by a statement on rbac.rule itself, read from its transition tables.
+/// Models touched by a statement on casbin.rule itself, read from its transition tables.
 fn changed_models(trigger: &PgTrigger) -> Vec<String> {
     Spi::connect(|client| {
         unsafe {
@@ -53,7 +53,7 @@ fn changed_models(trigger: &PgTrigger) -> Vec<String> {
             .map(|t| format!("select model from {t}"))
             .collect();
         let query = if sources.is_empty() {
-            "select name from rbac.model".to_owned()
+            "select name from casbin.model".to_owned()
         } else {
             format!("select distinct model from ({}) s", sources.join(" union all "))
         };
@@ -124,7 +124,7 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
 
 fn exists(client: &SpiClient, model: &str, ptype: &str, r: &Rule) -> bool {
     !client
-        .select(format!("select 1 from rbac.rule where {MATCH}").as_str(), Some(1), &args(model, ptype, r))
+        .select(format!("select 1 from casbin.rule where {MATCH}").as_str(), Some(1), &args(model, ptype, r))
         .or_error()
         .is_empty()
 }
@@ -155,7 +155,7 @@ pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) 
             a.extend(cols.into_iter().map(DatumWithOid::from));
             client
                 .update(
-                    "insert into rbac.rule (model, ptype, v0, v1, v2, v3, v4, v5) \
+                    "insert into casbin.rule (model, ptype, v0, v1, v2, v3, v4, v5) \
                      select $1, $2, * from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])",
                     None,
                     &a,
@@ -177,7 +177,7 @@ pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>
             }
             for r in &rules {
                 client
-                    .update(format!("delete from rbac.rule where {MATCH}").as_str(), None, &args(model, ptype, r))
+                    .update(format!("delete from casbin.rule where {MATCH}").as_str(), None, &args(model, ptype, r))
                     .or_error();
             }
             true
@@ -204,7 +204,7 @@ pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, v
                     conds.push(format!("v{} = ${}", start + i, a.len()));
                 }
             }
-            let sql = format!("delete from rbac.rule where {} returning 1", conds.join(" and "));
+            let sql = format!("delete from casbin.rule where {} returning 1", conds.join(" and "));
             !client.update(sql.as_str(), None, &a).or_error().is_empty()
         })
     })
@@ -224,7 +224,7 @@ pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new:
             client
                 .update(
                     format!(
-                        "update rbac.rule set v0 = $9, v1 = $10, v2 = $11, v3 = $12, v4 = $13, v5 = $14 where {MATCH}"
+                        "update casbin.rule set v0 = $9, v1 = $10, v2 = $11, v3 = $12, v4 = $13, v5 = $14 where {MATCH}"
                     )
                     .as_str(),
                     None,
@@ -389,7 +389,7 @@ fn has_role(rule: Array<&str>, gtype: default!(&str, "'g'"), model: default!(&st
 }
 
 /// HasLink: member reaches role directly or through other roles (in domain dom).
-///   select p from rbac.get_policy('p', 'docs') p where rbac.has_link('alice', p->>'sub', model => 'docs');
+///   select p from casbin.get_policy('p', 'docs') p where casbin.has_link('alice', p->>'sub', model => 'docs');
 #[pg_extern(stable)]
 fn has_link(
     member: &str,

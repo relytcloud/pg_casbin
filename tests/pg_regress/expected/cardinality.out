@@ -3,7 +3,7 @@
 -- estimates from per-table statistics, so the number of roles a member has shapes the plan; how
 -- many rules those roles grant lives in another table, which the estimates cannot see.
 set max_parallel_workers_per_gather = 0;
-select rbac.create_model($$
+select casbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -23,26 +23,26 @@ $$, 'card');
 create table docs (id text primary key, body text);
 insert into docs select 'doc' || g, repeat('x', 50) from generate_series(1, 20000) g;
 -- alice's role grants 5 documents, bob's 15000.
-select rbac.add_policies(array(select array['reader', 'doc' || g, 'read'] from generate_series(1, 5) g), model => 'card');
+select casbin.add_policies(array(select array['reader', 'doc' || g, 'read'] from generate_series(1, 5) g), model => 'card');
  add_policies 
 --------------
  t
 (1 row)
 
-select rbac.add_policies(array(select array['staff', 'doc' || g, 'read'] from generate_series(1, 15000) g), model => 'card');
+select casbin.add_policies(array(select array['staff', 'doc' || g, 'read'] from generate_series(1, 15000) g), model => 'card');
  add_policies 
 --------------
  t
 (1 row)
 
-select rbac.add_roles(array[array['alice', 'reader'], array['bob', 'staff']], model => 'card');
+select casbin.add_roles(array[array['alice', 'reader'], array['bob', 'staff']], model => 'card');
  add_roles 
 -----------
  t
 (1 row)
 
 -- carol has one small team, dave 200 teams of 50 documents each.
-select rbac.add_policies(array(
+select casbin.add_policies(array(
   select array['team' || t, 'doc' || (t * 50 + d), 'write'] from generate_series(1, 200) t, generate_series(1, 50) d),
   model => 'card');
  add_policies 
@@ -50,24 +50,24 @@ select rbac.add_policies(array(
  t
 (1 row)
 
-select rbac.add_role(array['carol', 'team1'], model => 'card');
+select casbin.add_role(array['carol', 'team1'], model => 'card');
  add_role 
 ----------
  t
 (1 row)
 
-select rbac.add_roles(array(select array['dave', 'team' || t] from generate_series(1, 200) t), model => 'card');
+select casbin.add_roles(array(select array['dave', 'team' || t] from generate_series(1, 200) t), model => 'card');
  add_roles 
 -----------
  t
 (1 row)
 
 analyze docs;
-analyze rbac.rule;
-analyze rbac.role_closure;
+analyze casbin.rule;
+analyze casbin.role_closure;
 -- alice's role grants 5 documents and bob's 15000, yet both get the same plan: roles, then an
 -- index-only lookup of their rules, hashed against docs.
-explain (costs off) select id from docs d where rbac.enforce(array['alice', d.id, 'read'], 'card');
+explain (costs off) select id from docs d where casbin.enforce(array['alice', d.id, 'read'], 'card');
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Hash Join
@@ -92,7 +92,7 @@ explain (costs off) select id from docs d where rbac.enforce(array['alice', d.id
                                        One-Time Filter: false
 (20 rows)
 
-explain (costs off) select id from docs d where rbac.enforce(array['bob', d.id, 'read'], 'card');
+explain (costs off) select id from docs d where casbin.enforce(array['bob', d.id, 'read'], 'card');
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Hash Join
@@ -119,7 +119,7 @@ explain (costs off) select id from docs d where rbac.enforce(array['bob', d.id, 
 
 -- The number of roles does show: carol's one role looks its rules up through the index, dave's
 -- 200 roles switch that step to a hash join over the rules.
-explain (costs off) select id from docs d where rbac.enforce(array['carol', d.id, 'write'], 'card');
+explain (costs off) select id from docs d where casbin.enforce(array['carol', d.id, 'write'], 'card');
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Hash Join
@@ -144,7 +144,7 @@ explain (costs off) select id from docs d where rbac.enforce(array['carol', d.id
                                        One-Time Filter: false
 (20 rows)
 
-explain (costs off) select id from docs d where rbac.enforce(array['dave', d.id, 'write'], 'card');
+explain (costs off) select id from docs d where casbin.enforce(array['dave', d.id, 'write'], 'card');
                                              QUERY PLAN                                             
 ----------------------------------------------------------------------------------------------------
  Hash Join
@@ -171,7 +171,7 @@ explain (costs off) select id from docs d where rbac.enforce(array['dave', d.id,
 (21 rows)
 
 -- A prepared statement plans per user the same way.
-prepare readable(text) as select id from docs d where rbac.enforce(array[$1, d.id, 'read'], 'card');
+prepare readable(text) as select id from docs d where casbin.enforce(array[$1, d.id, 'read'], 'card');
 explain (costs off) execute readable('alice');
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
@@ -224,8 +224,8 @@ explain (costs off) execute readable('bob');
 
 deallocate readable;
 -- The answers do not depend on the plan.
-select u, (select count(*) from docs d where rbac.enforce(array[u, d.id, a], 'card')) as inlined,
-       (select count(*) from docs d where rbac.enforce(array[u, d.id, a], 'card' || '')) as called
+select u, (select count(*) from docs d where casbin.enforce(array[u, d.id, a], 'card')) as inlined,
+       (select count(*) from docs d where casbin.enforce(array[u, d.id, a], 'card' || '')) as called
 from (values ('alice', 'read'), ('bob', 'read'), ('carol', 'write'), ('dave', 'write')) v(u, a);
    u   | inlined | called 
 -------+---------+--------
@@ -236,7 +236,7 @@ from (values ('alice', 'read'), ('bob', 'read'), ('carol', 'write'), ('dave', 'w
 (4 rows)
 
 drop table docs;
-select rbac.drop_model('card');
+select casbin.drop_model('card');
  drop_model 
 ------------
  
