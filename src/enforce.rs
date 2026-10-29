@@ -1,8 +1,9 @@
 //! casbin.enforce, and its inlining as the model's decision expression by the planner hook.
 //! Callers need no privileges on the rule tables.
 
-use crate::catalog::{self, privileged};
-use crate::hook::{function_is, is_node, text_const};
+use crate::catalog;
+use crate::hook::function_is;
+use crate::pg::{is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, PgList};
@@ -133,7 +134,7 @@ fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default
     let (Some(request), Some(model)) = (request, model) else { return false };
     let vals: Option<Vec<&str>> = request.iter().collect();
     let Some(vals) = vals else { return false };
-    privileged(|| {
+    crate::pg::privileged(|| {
         let m = catalog::model(model);
         if vals.len() != m.c.request.len() {
             error!("model \"{model}\" expects {} request fields, got {}", m.c.request.len(), vals.len());

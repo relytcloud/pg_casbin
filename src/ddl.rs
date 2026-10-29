@@ -2,7 +2,8 @@
 //! indexes and statistics, the change triggers, and the role closure and subject levels.
 
 use crate::matcher::{self, any_of, equality, operand, Operand};
-use crate::model::{closure_leaf, closure_table, quote, rule_leaf, rule_table, Model, RoleDefinition, MODEL_NAME};
+use crate::model::{closure_leaf, closure_table, rule_leaf, rule_table, Model, RoleDefinition, MODEL_NAME};
+use crate::pg::quote;
 use rhai::Expr;
 
 impl Model {

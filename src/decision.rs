@@ -1,7 +1,8 @@
 //! The decision for a request: the matcher over the p rules, combined by the policy effect.
 
 use crate::matcher::{self, Translator};
-use crate::model::{quote, rule_leaf, Effect, Model, MODEL_NAME};
+use crate::model::{rule_leaf, Effect, Model, MODEL_NAME};
+use crate::pg::quote;
 
 impl Model {
     /// The decision for request fields $1..$n as one boolean expression.

@@ -5,7 +5,8 @@
 //! the extension owner (execute revoked from public); reads need SELECT on casbin.rule
 //! (casbin.role_closure for has_link).
 
-use crate::catalog::{self, load_compiled, privileged, OrError};
+use crate::catalog::{self, load_compiled};
+use crate::pg::OrPgError;
 use crate::model::{bind, closure_leaf, Effect, Model};
 use pgrx::array::RawArray;
 use pgrx::callconv::{Arg, ArgAbi};
@@ -26,55 +27,52 @@ type Rule = [String; FIELDS];
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, PgTriggerError> {
-    let mut models = trigger.extra_args()?;
-    // Without a model argument, the statement was on casbin.rule itself: read the touched
-    // models from its transition tables.
-    if models.is_empty() {
-        models = privileged(|| {
-            Spi::connect(|client| {
-                unsafe {
-                    pg_sys::SPI_register_trigger_data(
-                        trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData,
-                    );
-                }
-                let tables = [trigger.new_transition_table_name(), trigger.old_transition_table_name()];
-                let sources: Vec<String> = tables
-                    .into_iter()
-                    .filter_map(|t| t.or_error())
-                    .map(|t| format!("select model from {t}"))
-                    .collect();
-                let query = if sources.is_empty() {
-                    "select name from casbin.model".to_owned()
-                } else {
-                    format!("select distinct model from ({}) s", sources.join(" union all "))
-                };
-                client
-                    .select(query.as_str(), None, &[])?
-                    .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .or_error()
-        });
-    }
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            for model in &models {
-                let Some(c) = load_compiled(client, model) else { continue };
-                let key = format!("pg_casbin:{model}");
-                client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_error();
-                for (g, _) in c.role_types() {
-                    for sql in c.closure_rebuild(&g) {
-                        client.update(bind(&sql, model).as_str(), None, &[]).or_error();
-                    }
-                }
-                if c.effect == Effect::SubjectPriority {
-                    for sql in c.subject_levels() {
-                        client.update(bind(&sql, model).as_str(), None, &[]).or_error();
-                    }
-                }
-                client.update("select pg_notify('casbin_policy', $1)", None, &[model.as_str().into()]).or_error();
+    let args = trigger.extra_args()?;
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        // Without a model argument, the statement was on casbin.rule itself: read the touched
+        // models from its transition tables.
+        let models = if !args.is_empty() {
+            args
+        } else {
+            unsafe {
+                pg_sys::SPI_register_trigger_data(
+                    trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData,
+                );
             }
-        })
+            let tables = [trigger.new_transition_table_name(), trigger.old_transition_table_name()];
+            let sources: Vec<String> = tables
+                .into_iter()
+                .filter_map(|t| t.or_pg_error())
+                .map(|t| format!("select model from {t}"))
+                .collect();
+            let query = if sources.is_empty() {
+                "select name from casbin.model".to_owned()
+            } else {
+                format!("select distinct model from ({}) s", sources.join(" union all "))
+            };
+            client
+                .select(query.as_str(), None, &[])
+                .or_pg_error()
+                .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
+                .collect::<Result<Vec<_>, _>>()
+                .or_pg_error()
+        };
+        for model in &models {
+            let Some(c) = load_compiled(client, model) else { continue };
+            let key = format!("pg_casbin:{model}");
+            client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_pg_error();
+            for (g, _) in c.role_types() {
+                for sql in c.closure_rebuild(&g) {
+                    client.update(bind(&sql, model).as_str(), None, &[]).or_pg_error();
+                }
+            }
+            if c.effect == Effect::SubjectPriority {
+                for sql in c.subject_levels() {
+                    client.update(bind(&sql, model).as_str(), None, &[]).or_pg_error();
+                }
+            }
+            client.update("select pg_notify('casbin_policy', $1)", None, &[model.as_str().into()]).or_pg_error();
+        }
     });
     Ok(None)
 }
@@ -119,7 +117,7 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
 fn exists(client: &SpiClient, model: &str, ptype: &str, r: &Rule) -> bool {
     !client
         .select(format!("select 1 from casbin.rule where {MATCH}").as_str(), Some(1), &args(model, ptype, r))
-        .or_error()
+        .or_pg_error()
         .is_empty()
 }
 
@@ -129,104 +127,96 @@ fn compiled(client: &SpiClient, model: &str) -> Model {
 
 /// Adds all rules, or none if any already exists (Casbin's AddPolicies).
 pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            let n = arity(&compiled(client, model), model, ptype, kind);
-            let mut batch: Vec<Rule> = vec![];
-            for r in rules.iter().map(|r| to_rule(r, ptype, n)) {
-                if exists(client, model, ptype, &r) || batch.contains(&r) {
-                    return false;
-                }
-                batch.push(r);
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        let n = arity(&compiled(client, model), model, ptype, kind);
+        let mut batch: Vec<Rule> = vec![];
+        for r in rules.iter().map(|r| to_rule(r, ptype, n)) {
+            if exists(client, model, ptype, &r) || batch.contains(&r) {
+                return false;
             }
-            let mut cols: Vec<Vec<String>> = vec![vec![]; FIELDS];
-            for r in &batch {
-                for (i, v) in r.iter().enumerate() {
-                    cols[i].push(v.clone());
-                }
+            batch.push(r);
+        }
+        let mut cols: Vec<Vec<String>> = vec![vec![]; FIELDS];
+        for r in &batch {
+            for (i, v) in r.iter().enumerate() {
+                cols[i].push(v.clone());
             }
-            let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
-            a.extend(cols.into_iter().map(DatumWithOid::from));
-            client
-                .update(
-                    "insert into casbin.rule (model, ptype, v0, v1, v2, v3, v4, v5) \
-                     select $1, $2, * from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])",
-                    None,
-                    &a,
-                )
-                .or_error();
-            true
-        })
+        }
+        let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
+        a.extend(cols.into_iter().map(DatumWithOid::from));
+        client
+            .update(
+                "insert into casbin.rule (model, ptype, v0, v1, v2, v3, v4, v5) \
+                 select $1, $2, * from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])",
+                None,
+                &a,
+            )
+            .or_pg_error();
+        true
     })
 }
 
 /// Removes all rules, or none if any does not exist (Casbin's RemovePolicies).
 pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            let n = arity(&compiled(client, model), model, ptype, kind);
-            let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
-            if !rules.iter().all(|r| exists(client, model, ptype, r)) {
-                return false;
-            }
-            for r in &rules {
-                client
-                    .update(format!("delete from casbin.rule where {MATCH}").as_str(), None, &args(model, ptype, r))
-                    .or_error();
-            }
-            true
-        })
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        let n = arity(&compiled(client, model), model, ptype, kind);
+        let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
+        if !rules.iter().all(|r| exists(client, model, ptype, r)) {
+            return false;
+        }
+        for r in &rules {
+            client
+                .update(format!("delete from casbin.rule where {MATCH}").as_str(), None, &args(model, ptype, r))
+                .or_pg_error();
+        }
+        true
     })
 }
 
 /// Removes rules whose fields from `field_index` on equal `values`; '' matches anything
 /// (Casbin's RemoveFilteredPolicy).
 pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, values: &[Option<String>]) -> bool {
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            let n = arity(&compiled(client, model), model, ptype, kind);
-            let start = usize::try_from(field_index).unwrap_or(usize::MAX);
-            if values.is_empty() || start.saturating_add(values.len()) > n {
-                error!("field_index {field_index} with {} values is out of range for {ptype} ({n} fields)", values.len());
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        let n = arity(&compiled(client, model), model, ptype, kind);
+        let start = usize::try_from(field_index).unwrap_or(usize::MAX);
+        if values.is_empty() || start.saturating_add(values.len()) > n {
+            error!("field_index {field_index} with {} values is out of range for {ptype} ({n} fields)", values.len());
+        }
+        let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
+        let mut conds = vec!["model = $1".to_owned(), "ptype = $2".to_owned()];
+        for (i, v) in values.iter().enumerate() {
+            let v = v.as_deref().unwrap_or_else(|| error!("field values must not be NULL"));
+            if !v.is_empty() {
+                a.push(v.into());
+                conds.push(format!("v{} = ${}", start + i, a.len()));
             }
-            let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
-            let mut conds = vec!["model = $1".to_owned(), "ptype = $2".to_owned()];
-            for (i, v) in values.iter().enumerate() {
-                let v = v.as_deref().unwrap_or_else(|| error!("field values must not be NULL"));
-                if !v.is_empty() {
-                    a.push(v.into());
-                    conds.push(format!("v{} = ${}", start + i, a.len()));
-                }
-            }
-            let sql = format!("delete from casbin.rule where {} returning 1", conds.join(" and "));
-            !client.update(sql.as_str(), None, &a).or_error().is_empty()
-        })
+        }
+        let sql = format!("delete from casbin.rule where {} returning 1", conds.join(" and "));
+        !client.update(sql.as_str(), None, &a).or_pg_error().is_empty()
     })
 }
 
 /// Replaces `old` with `new`; false if `old` is missing or `new` already exists.
 pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new: &[Option<String>]) -> bool {
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            let n = arity(&compiled(client, model), model, ptype, kind);
-            let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
-            if !exists(client, model, ptype, &old) || exists(client, model, ptype, &new) {
-                return false;
-            }
-            let mut a = args(model, ptype, &old);
-            a.extend(new.iter().map(|v| DatumWithOid::from(v.as_str())));
-            client
-                .update(
-                    format!(
-                        "update casbin.rule set v0 = $9, v1 = $10, v2 = $11, v3 = $12, v4 = $13, v5 = $14 where {MATCH}"
-                    )
-                    .as_str(),
-                    None,
-                    &a,
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        let n = arity(&compiled(client, model), model, ptype, kind);
+        let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
+        if !exists(client, model, ptype, &old) || exists(client, model, ptype, &new) {
+            return false;
+        }
+        let mut a = args(model, ptype, &old);
+        a.extend(new.iter().map(|v| DatumWithOid::from(v.as_str())));
+        client
+            .update(
+                format!(
+                    "update casbin.rule set v0 = $9, v1 = $10, v2 = $11, v3 = $12, v4 = $13, v5 = $14 where {MATCH}"
                 )
-                .or_error();
-            true
-        })
+                .as_str(),
+                None,
+                &a,
+            )
+            .or_pg_error();
+        true
     })
 }
 
@@ -422,6 +412,6 @@ fn has_link(
             .first()
             .get_one::<bool>()
     })
-    .or_error()
+    .or_pg_error()
     .unwrap_or(false)
 }

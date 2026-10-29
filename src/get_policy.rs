@@ -1,9 +1,9 @@
 //! Replaces `casbin.get_policy`/`casbin.get_role` in FROM by a subquery over the rule table, and
 //! their `->> 'field'` / `@> '{...}'` filters by conditions on its columns.
 
-use crate::hook::{function_is, is_node, text_const, Target};
+use crate::hook::{function_is, Target};
 use crate::catalog;
-use crate::model::quote;
+use crate::pg::{is_node, quote, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};

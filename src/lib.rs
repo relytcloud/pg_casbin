@@ -20,6 +20,82 @@ mod rules;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;
 
+/// Postgres helpers.
+pub(crate) mod pg {
+    use pgrx::pg_sys::{self, NodeTag};
+    use pgrx::prelude::*;
+    use pgrx::spi::SpiClient;
+    use pgrx::FromDatum;
+    use std::fmt::Display;
+
+    /// Raises a Postgres ERROR for an `Err`.
+    pub trait OrPgError<T> {
+        fn or_pg_error(self) -> T;
+    }
+
+    impl<T, E: Display> OrPgError<T> for Result<T, E> {
+        fn or_pg_error(self) -> T {
+            self.unwrap_or_else(|e| error!("{e}"))
+        }
+    }
+
+    /// A SQL string literal.
+    pub fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+
+    pub unsafe fn is_node(node: *mut pg_sys::Node, tag: NodeTag) -> bool {
+        !node.is_null() && (*node).type_ == tag
+    }
+
+    /// The value of a non-NULL text constant.
+    pub unsafe fn text_const(node: *mut pg_sys::Node) -> Option<String> {
+        if !is_node(node, NodeTag::T_Const) {
+            return None;
+        }
+        let c = node as *mut pg_sys::Const;
+        if (*c).constisnull || (*c).consttype != pg_sys::TEXTOID {
+            return None;
+        }
+        String::from_datum((*c).constvalue, false)
+    }
+
+    /// Runs `f` as the extension owner with a fixed search_path, so callers need no
+    /// privileges on casbin tables and cannot redirect name resolution.
+    pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
+        let owner = crate::catalog::owner();
+        unsafe {
+            let (mut uid, mut ctx) = (pg_sys::InvalidOid, 0);
+            pg_sys::GetUserIdAndSecContext(&mut uid, &mut ctx);
+            pg_sys::SetUserIdAndSecContext(owner, ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32);
+            let nest = pg_sys::NewGUCNestLevel();
+            pg_sys::set_config_option(
+                c"search_path".as_ptr(),
+                c"pg_catalog, pg_temp".as_ptr(),
+                pg_sys::GucContext::PGC_USERSET,
+                pg_sys::GucSource::PGC_S_SESSION,
+                pg_sys::GucAction::GUC_ACTION_SAVE,
+                true,
+                0,
+                false,
+            );
+            let r = f();
+            pg_sys::AtEOXact_GUC(true, nest);
+            pg_sys::SetUserIdAndSecContext(uid, ctx);
+            r
+        }
+    }
+
+    /// pgrx's `Spi` connections, run as the extension owner; see `privileged`.
+    pub struct Spi;
+
+    impl Spi {
+        pub fn privileged_connect_mut<R>(f: impl FnOnce(&mut SpiClient<'_>) -> R) -> R {
+            privileged(|| pgrx::spi::Spi::connect_mut(f))
+        }
+    }
+}
+
 ::pgrx::pg_module_magic!(name, version);
 
 extension_sql_file!("sql/bootstrap.sql", name = "bootstrap", bootstrap);

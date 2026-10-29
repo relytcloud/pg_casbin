@@ -1,6 +1,7 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
-use crate::model::{closure_leaf, quote, Model, MODEL_NAME};
+use crate::model::{closure_leaf, Model, MODEL_NAME};
+use crate::pg::quote;
 use rhai::{Engine, Expr, FnCallExpr, Stmt, AST};
 
 /// Casbin built-ins evaluated by casbin.casbin_match, i.e. by casbin-rs itself.

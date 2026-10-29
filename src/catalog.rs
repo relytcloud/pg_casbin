@@ -1,13 +1,13 @@
-//! Model catalog access: privilege switching, per-backend model cache and its invalidation.
+//! Model catalog access: per-backend model cache and its invalidation.
 
 use crate::model::{bind, Model, COMPILER_VERSION};
+use crate::pg::OrPgError;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use pgrx::datum::DatumWithOid;
 use pgrx::{JsonB, PgBuiltInOids, PgOid};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fmt::Display;
 use std::rc::Rc;
 
 thread_local! {
@@ -15,16 +15,6 @@ thread_local! {
     static MODEL_RELID: Cell<pg_sys::Oid> = const { Cell::new(pg_sys::InvalidOid) };
     static OWNER: Cell<pg_sys::Oid> = const { Cell::new(pg_sys::InvalidOid) };
     static MODELS: RefCell<HashMap<String, Rc<Loaded>>> = RefCell::new(HashMap::new());
-}
-
-pub trait OrError<T> {
-    fn or_error(self) -> T;
-}
-
-impl<T, E: Display> OrError<T> for Result<T, E> {
-    fn or_error(self) -> T {
-        self.unwrap_or_else(|e| error!("{e}"))
-    }
 }
 
 unsafe extern "C-unwind" fn on_relcache(_arg: pg_sys::Datum, relid: pg_sys::Oid) {
@@ -62,38 +52,11 @@ fn model_relid() -> pg_sys::Oid {
             .first()
             .get_two::<pg_sys::Oid, pg_sys::Oid>()
         })
-        .or_error();
+        .or_pg_error();
         MODEL_RELID.set(relid.expect("casbin.model exists"));
         OWNER.set(owner.expect("casbin.model has an owner"));
     }
     MODEL_RELID.get()
-}
-
-/// Runs `f` as the extension owner with a fixed search_path, so callers need no
-/// privileges on casbin tables and cannot redirect name resolution.
-pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
-    model_relid();
-    let owner = OWNER.get();
-    unsafe {
-        let (mut uid, mut ctx) = (pg_sys::InvalidOid, 0);
-        pg_sys::GetUserIdAndSecContext(&mut uid, &mut ctx);
-        pg_sys::SetUserIdAndSecContext(owner, ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32);
-        let nest = pg_sys::NewGUCNestLevel();
-        pg_sys::set_config_option(
-            c"search_path".as_ptr(),
-            c"pg_catalog, pg_temp".as_ptr(),
-            pg_sys::GucContext::PGC_USERSET,
-            pg_sys::GucSource::PGC_S_SESSION,
-            pg_sys::GucAction::GUC_ACTION_SAVE,
-            true,
-            0,
-            false,
-        );
-        let r = f();
-        pg_sys::AtEOXact_GUC(true, nest);
-        pg_sys::SetUserIdAndSecContext(uid, ctx);
-        r
-    }
 }
 
 /// Reads a model's compiled form, bypassing the cache.
@@ -104,18 +67,18 @@ pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Model> {
             Some(1),
             &[name.into()],
         )
-        .or_error();
+        .or_pg_error();
     if t.is_empty() {
         return None;
     }
-    let (json, version) = t.first().get_two::<JsonB, i32>().or_error();
+    let (json, version) = t.first().get_two::<JsonB, i32>().or_pg_error();
     if version != Some(COMPILER_VERSION) {
         error!("model \"{name}\" was compiled by an older pg_casbin; run casbin.alter_model to recompile it");
     }
-    Some(serde_json::from_value(json.expect("compiled is not null").0).or_error())
+    Some(serde_json::from_value(json.expect("compiled is not null").0).or_pg_error())
 }
 
-/// Cached model for `name`; call inside `privileged`.
+/// Cached model for `name`; call inside `crate::pg::privileged`.
 pub fn model(name: &str) -> Rc<Loaded> {
     try_model(name).unwrap_or_else(|| error!("model \"{name}\" does not exist"))
 }
@@ -161,7 +124,7 @@ impl Loaded {
             let args: Vec<DatumWithOid> = request.iter().map(|v| (*v).into()).collect();
             client.select(&*stmt, Some(1), &args)?.first().get_one::<bool>()
         })
-        .or_error()
+        .or_pg_error()
         .unwrap_or(false)
     }
 }

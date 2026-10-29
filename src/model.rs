@@ -3,7 +3,8 @@
 //! by casbin.create_model/alter_model/drop_model, which run as the extension owner (execute revoked
 //! from public). Generated SQL names the model as `MODEL_NAME`; `bind` fills it in.
 
-use crate::catalog::{self, privileged, OrError};
+use crate::catalog;
+use crate::pg::OrPgError;
 use crate::matcher;
 use casbin::Model as _;
 use pgrx::prelude::*;
@@ -324,10 +325,6 @@ pub fn closure_leaf(model: &str, gtype: &str) -> String {
     format!("casbin.role_closure_{model}__{gtype}")
 }
 
-pub fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 fn check_name(name: &str) {
     if !valid_model_name(name) {
         error!(
@@ -351,7 +348,7 @@ fn create_objects(client: &mut SpiClient, name: &str, c: &Model) {
     for sql in c.ddl() {
         client
             .update(bind(&sql, name).as_str(), None, &[])
-            .or_error();
+            .or_pg_error();
     }
 }
 
@@ -362,11 +359,11 @@ fn drop_objects(client: &mut SpiClient, name: &str) {
             None,
             &[name.into()],
         )
-        .or_error();
+        .or_pg_error();
     for t in [rule_table(name), closure_table(name)] {
         client
             .update(format!("drop table if exists {t}").as_str(), None, &[])
-            .or_error();
+            .or_pg_error();
     }
 }
 
@@ -389,21 +386,19 @@ fn create_model(
 ) {
     check_name(model);
     let c = compile(model, conf, max_hierarchy_level, role_domain_wildcard);
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            if catalog::load_compiled(client, model).is_some() {
-                error!("model \"{model}\" already exists");
-            }
-            let compiled = JsonB(serde_json::to_value(&c).or_error());
-            client
-                .update(
-                    "insert into casbin.model (name, conf, compiled, compiler_version) values ($1, $2, $3, $4)",
-                    None,
-                    &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
-                )
-                .or_error();
-            create_objects(client, model, &c);
-        })
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        if catalog::load_compiled(client, model).is_some() {
+            error!("model \"{model}\" already exists");
+        }
+        let compiled = JsonB(serde_json::to_value(&c).or_pg_error());
+        client
+            .update(
+                "insert into casbin.model (name, conf, compiled, compiler_version) values ($1, $2, $3, $4)",
+                None,
+                &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
+            )
+            .or_pg_error();
+        create_objects(client, model, &c);
     });
     catalog::invalidate();
 }
@@ -418,67 +413,65 @@ fn alter_model(
 ) {
     check_name(model);
     let c = compile(model, conf, max_hierarchy_level, role_domain_wildcard);
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            let exists = !client
-                .select(
-                    "select 1 from casbin.model where name = $1",
-                    Some(1),
-                    &[model.into()],
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        let exists = !client
+            .select(
+                "select 1 from casbin.model where name = $1",
+                Some(1),
+                &[model.into()],
+            )
+            .or_pg_error()
+            .is_empty();
+        if !exists {
+            error!("model \"{model}\" does not exist");
+        }
+        let undefined = client
+            .select(
+                "select string_agg(distinct ptype, ', ') from casbin.rule where model = $1 and ptype <> all($2)",
+                Some(1),
+                &[model.into(), c.ptypes().into()],
+            )
+            .or_pg_error()
+            .first()
+            .get_one::<String>()
+            .or_pg_error();
+        if let Some(pts) = undefined {
+            error!("model \"{model}\" has rules of types not defined by the new model: {pts}");
+        }
+        client
+            .update(
+                "create temp table pg_casbin_saved on commit drop as \
+                 select id, ptype, v0, v1, v2, v3, v4, v5 from casbin.rule where model = $1",
+                None,
+                &[model.into()],
+            )
+            .or_pg_error();
+        drop_objects(client, model);
+        let compiled = JsonB(serde_json::to_value(&c).or_pg_error());
+        client
+            .update(
+                "update casbin.model set conf = $2, compiled = $3, compiler_version = $4, updated_at = now() \
+                 where name = $1",
+                None,
+                &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
+            )
+            .or_pg_error();
+        create_objects(client, model, &c);
+        client
+            .update(
+                format!(
+                    "insert into {} (id, ptype, v0, v1, v2, v3, v4, v5) \
+                     select id, ptype, v0, v1, v2, v3, v4, v5 from pg_temp.pg_casbin_saved",
+                    rule_table(model)
                 )
-                .or_error()
-                .is_empty();
-            if !exists {
-                error!("model \"{model}\" does not exist");
-            }
-            let undefined = client
-                .select(
-                    "select string_agg(distinct ptype, ', ') from casbin.rule where model = $1 and ptype <> all($2)",
-                    Some(1),
-                    &[model.into(), c.ptypes().into()],
-                )
-                .or_error()
-                .first()
-                .get_one::<String>()
-                .or_error();
-            if let Some(pts) = undefined {
-                error!("model \"{model}\" has rules of types not defined by the new model: {pts}");
-            }
-            client
-                .update(
-                    "create temp table pg_casbin_saved on commit drop as \
-                     select id, ptype, v0, v1, v2, v3, v4, v5 from casbin.rule where model = $1",
-                    None,
-                    &[model.into()],
-                )
-                .or_error();
-            drop_objects(client, model);
-            let compiled = JsonB(serde_json::to_value(&c).or_error());
-            client
-                .update(
-                    "update casbin.model set conf = $2, compiled = $3, compiler_version = $4, updated_at = now() \
-                     where name = $1",
-                    None,
-                    &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
-                )
-                .or_error();
-            create_objects(client, model, &c);
-            client
-                .update(
-                    format!(
-                        "insert into {} (id, ptype, v0, v1, v2, v3, v4, v5) \
-                         select id, ptype, v0, v1, v2, v3, v4, v5 from pg_temp.pg_casbin_saved",
-                        rule_table(model)
-                    )
-                    .as_str(),
-                    None,
-                    &[],
-                )
-                .or_error();
-            client
-                .update("drop table pg_temp.pg_casbin_saved", None, &[])
-                .or_error();
-        })
+                .as_str(),
+                None,
+                &[],
+            )
+            .or_pg_error();
+        client
+            .update("drop table pg_temp.pg_casbin_saved", None, &[])
+            .or_pg_error();
     });
     catalog::invalidate();
 }
@@ -487,21 +480,19 @@ fn alter_model(
 #[pg_extern(volatile, security_definer)]
 fn drop_model(model: &str) {
     check_name(model);
-    privileged(|| {
-        Spi::connect_mut(|client| {
-            let deleted = client
-                .update(
-                    "delete from casbin.model where name = $1 returning 1",
-                    None,
-                    &[model.into()],
-                )
-                .or_error()
-                .len();
-            if deleted == 0 {
-                error!("model \"{model}\" does not exist");
-            }
-            drop_objects(client, model);
-        })
+    crate::pg::Spi::privileged_connect_mut(|client| {
+        let deleted = client
+            .update(
+                "delete from casbin.model where name = $1 returning 1",
+                None,
+                &[model.into()],
+            )
+            .or_pg_error()
+            .len();
+        if deleted == 0 {
+            error!("model \"{model}\" does not exist");
+        }
+        drop_objects(client, model);
     });
     catalog::invalidate();
 }

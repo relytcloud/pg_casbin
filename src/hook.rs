@@ -7,12 +7,12 @@
 //!
 //! Anything else keeps the plain functions.
 
-
 use crate::enforce::{enforce_call, rewrite_enforce};
 use crate::get_policy::{policy_call, replace_rte, rewrite_op};
+use crate::pg::is_node;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
-use pgrx::{FromDatum, PgList};
+use pgrx::PgList;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::null_mut;
 
@@ -49,10 +49,6 @@ pub(crate) struct Target {
     pub(crate) fields: Vec<String>,
 }
 
-pub(crate) unsafe fn is_node(node: *mut pg_sys::Node, tag: NodeTag) -> bool {
-    !node.is_null() && (*node).type_ == tag
-}
-
 pub(crate) unsafe fn function_is(funcid: Oid, names: &[&str]) -> bool {
     let name = pg_sys::get_func_name(funcid);
     let nsp = pg_sys::get_namespace_name(pg_sys::get_func_namespace(funcid));
@@ -77,17 +73,6 @@ unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bo
         return pg_sys::query_tree_walker_impl(node.cast(), Some(find), cx, pg_sys::QTW_EXAMINE_RTES_BEFORE as c_int);
     }
     pg_sys::expression_tree_walker_impl(node, Some(find), cx)
-}
-
-pub(crate) unsafe fn text_const(node: *mut pg_sys::Node) -> Option<String> {
-    if !is_node(node, NodeTag::T_Const) {
-        return None;
-    }
-    let c = node as *mut pg_sys::Const;
-    if (*c).constisnull || (*c).consttype != pg_sys::TEXTOID {
-        return None;
-    }
-    String::from_datum((*c).constvalue, false)
 }
 
 struct Ctx {
