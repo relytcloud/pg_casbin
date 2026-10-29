@@ -388,6 +388,14 @@ fn has_role(rule: Array<&str>, gtype: default!(&str, "'g'"), model: default!(&st
     has(model, gtype, Kind::Role, &values(rule))
 }
 
+/// Field names of a rule type in column order: `p`'s from the model's policy definition,
+/// [member, role] or [member, role, dom] for role definitions. NULL if the model or type does
+/// not exist. Used by get_policy/get_role to key rules by name.
+#[pg_extern(stable)]
+fn field_names(ptype: &str, model: default!(&str, "'default'")) -> Option<Vec<String>> {
+    catalog::fields(model, ptype)
+}
+
 /// HasLink: member reaches role directly or through other roles (in domain dom).
 ///   select p from casbin.get_policy('p', 'docs') p where casbin.has_link('alice', p->>'sub', model => 'docs');
 #[pg_extern(stable)]

@@ -9,7 +9,7 @@ impl Model {
         let ast = matcher::parse(&self.matcher)?;
         let matched = Translator { m: self }.condition(matcher::root(&ast))?;
         let rows = self.rows();
-        let field = |name: &str| self.policy.position(name).map(|i| format!("p.v{i}"));
+        let field = |name: &str| self.policy.iter().position(|f| f == name).map(|i| format!("p.v{i}"));
         let matching = |eft_value: &str| match field("eft") {
             Some(e) => format!("exists (select 1 from {rows} where {e} = {} and {matched})", quote(eft_value)),
             None => format!("exists (select 1 from {rows} where {matched})"),
@@ -46,7 +46,7 @@ impl Model {
     /// casbin-rs evaluates the matcher once against an empty rule.
     fn rows(&self) -> String {
         let p = rule_leaf(MODEL_NAME, "p");
-        let eft = self.policy.position("eft");
+        let eft = self.policy.iter().position(|f| f == "eft");
         let empty: Vec<&str> = (0..6).map(|i| if Some(i) == eft { "'allow'" } else { "''" }).collect();
         format!(
             "(select id, v0, v1, v2, v3, v4, v5 from {p} \

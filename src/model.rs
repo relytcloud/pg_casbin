@@ -10,7 +10,6 @@ use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::JsonB;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fmt;
 
 pub const COMPILER_VERSION: i32 = 10;
@@ -36,32 +35,41 @@ const MAX_FIELDS: usize = 6;
 /// ```
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Model {
-    /// `r`: request field names.
+    // Config sections, in order r, p, g, e, m.
+    /// `r`, request field names.
+    ///
+    /// `r = sub, obj, act` get `.request = ["sub", "obj", "act"]`
     pub request: Vec<String>,
     /// `p`. Like Casbin's default enforce context, a model has a single r, p, e and m; more
     /// policy types (p2, ...) would need enforce contexts and are rejected.
-    pub policy: PolicyDefinition,
+    ///
+    /// `p = sub, obj, act` get `.policy = ["sub", "obj", "act"]`
+    pub policy: Vec<String>,
     /// `g`, `g2`, ...: Casbin numbers definitions consecutively.
+    ///
+    /// `g = _, _` and `g2 = _, _, _` get `.roles = [Grouping, GroupingWithDomain]`
     pub roles: Vec<RoleDefinition>,
+    /// `e = some(where (p.eft == allow))` get `.effect = Allow`
     pub effect: Effect,
-    /// Matcher as escaped by casbin-rs (`r.sub` -> `r_sub`); see `matcher::parse`.
+    /// Matcher as escaped by casbin-rs; see `matcher::parse`.
+    ///
+    /// `m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act` get
+    /// `.matcher = "g(r_sub, p_sub) && r_obj == p_obj && r_act == p_act"`
     pub matcher: String,
-    /// Field names per policy type and role definition; field i is stored in column v{i}.
-    pub fields: BTreeMap<String, Vec<String>>,
-    pub max_hierarchy_level: i32,
-    /// Role links in this domain apply in every domain.
-    pub role_domain_wildcard: Option<String>,
-    /// Boolean expression deciding a request whose fields are $1..$n (never NULL).
+
+    // Derived from the above and the options.
+    /// Boolean expression deciding a request whose fields are $1..$n (never NULL). With `P` for
+    /// the p rules (or one empty rule if there are none):
     pub expr: String,
     /// `select <expr>`, run by casbin.enforce() and inlined by the planner hook.
     pub check: String,
-}
 
-/// A policy definition such as `p = sub, obj, act`: 1 to 6 named fields, stored in columns
-/// v0..v5 of casbin.rule.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(try_from = "Vec<String>", into = "Vec<String>")]
-pub struct PolicyDefinition(Vec<String>);
+    // Options passed to casbin.create_model/alter_model.
+    /// Role links followed at most.
+    pub max_hierarchy_level: i32,
+    /// Role links in this domain apply in every domain.
+    pub role_domain_wildcard: Option<String>,
+}
 
 /// A role definition: `g = _, _` links a member to a role; `g = _, _, _` scopes the link to a
 /// domain. Stored like a rule with fields member, role[, dom].
@@ -81,33 +89,6 @@ pub enum Effect {
     Priority,
     DenyOverride,
     SubjectPriority,
-}
-
-impl PolicyDefinition {
-    pub fn fields(&self) -> &[String] {
-        &self.0
-    }
-
-    pub fn position(&self, field: &str) -> Option<usize> {
-        self.0.iter().position(|f| f == field)
-    }
-}
-
-impl TryFrom<Vec<String>> for PolicyDefinition {
-    type Error = String;
-
-    fn try_from(fields: Vec<String>) -> Result<PolicyDefinition, String> {
-        if fields.is_empty() || fields.len() > MAX_FIELDS {
-            return Err(format!("has {} fields, at most {MAX_FIELDS} are supported", fields.len()));
-        }
-        Ok(PolicyDefinition(fields))
-    }
-}
-
-impl From<PolicyDefinition> for Vec<String> {
-    fn from(p: PolicyDefinition) -> Vec<String> {
-        p.0
-    }
 }
 
 impl RoleDefinition {
@@ -177,8 +158,10 @@ impl Model {
         let split = |v: &str| -> Vec<String> { v.split(',').map(|f| f.trim().to_owned()).collect() };
 
         let request = split(&only("r", "r")?);
-        let policy = PolicyDefinition::try_from(split(&only("p", "p")?))
-            .map_err(|e| format!("policy definition p {e}"))?;
+        let policy = split(&only("p", "p")?);
+        if policy.len() > MAX_FIELDS {
+            return Err(format!("policy definition p has {} fields, at most {MAX_FIELDS} are supported", policy.len()));
+        }
 
         // casbin-rs loads g, g2, g3, ... until the first missing number.
         let mut roles = vec![];
@@ -207,20 +190,16 @@ impl Model {
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
             return Err("role_domain_wildcard requires a role definition with a domain".into());
         }
-        let fields = std::iter::once(("p".to_owned(), policy.fields().to_vec()))
-            .chain(roles.iter().enumerate().map(|(i, r)| (key("g", i), r.fields().iter().map(|f| f.to_string()).collect())))
-            .collect();
         let mut m = Model {
             request,
             policy,
             roles,
             effect,
             matcher,
-            fields,
-            max_hierarchy_level,
-            role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             expr: String::new(),
             check: String::new(),
+            max_hierarchy_level,
+            role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
         };
         m.expr = m.decision()?;
         m.check = format!("select {}", m.expr);
@@ -241,12 +220,20 @@ impl Model {
         std::iter::once("p".to_owned()).chain(self.role_types().map(|(g, _)| g)).collect()
     }
 
+    /// Field names of rule type `ptype` in column order (v0, v1, ...), e.g. `["sub", "obj", "act"]`
+    /// for `p = sub, obj, act` and `["member", "role", "dom"]` for `g = _, _, _`.
     pub fn field_names(&self, ptype: &str) -> Option<Vec<String>> {
-        self.fields.get(ptype).cloned()
+        match ptype {
+            "p" => Some(self.policy.clone()),
+            g => Some(self.role(g)?.fields().iter().map(|f| f.to_string()).collect()),
+        }
     }
 
     pub fn arity(&self, ptype: &str) -> Option<usize> {
-        self.fields.get(ptype).map(Vec::len)
+        match ptype {
+            "p" => Some(self.policy.len()),
+            g => Some(self.role(g)?.fields().len()),
+        }
     }
 
     /// The wildcard domain, if role definition `g` is domain-scoped and one is configured.
@@ -259,7 +246,7 @@ impl Model {
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "[request_definition]\nr = {}\n", self.request.join(", "))?;
-        writeln!(f, "[policy_definition]\np = {}", self.policy.fields().join(", "))?;
+        writeln!(f, "[policy_definition]\np = {}", self.policy.join(", "))?;
         if !self.roles.is_empty() {
             writeln!(f, "\n[role_definition]")?;
             for (g, r) in self.role_types() {
@@ -653,21 +640,35 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         );
     }
 
+    /// The config in `Model`'s doc comment, field by field.
     #[test]
-    fn model_from_rbac() {
-        let m = compile(RBAC, 10, None).unwrap();
+    fn documented_model() {
+        let m = compile(
+            "[request_definition]\nr = sub, obj, act\n\
+             [policy_definition]\np = sub, obj, act\n\
+             [role_definition]\ng = _, _\ng2 = _, _, _\n\
+             [policy_effect]\ne = some(where (p.eft == allow))\n\
+             [matchers]\nm = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act",
+            10,
+            None,
+        )
+        .unwrap();
         assert_eq!(m.request, ["sub", "obj", "act"]);
-        assert_eq!(m.policy.fields(), ["sub", "obj", "act"]);
-        assert_eq!(m.roles, [RoleDefinition::Grouping]);
+        assert_eq!(m.policy, ["sub", "obj", "act"]);
+        assert_eq!(m.roles, [RoleDefinition::Grouping, RoleDefinition::GroupingWithDomain]);
         assert_eq!(m.effect, Effect::Allow);
         assert_eq!(m.matcher, "g(r_sub, p_sub) && r_obj == p_obj && r_act == p_act");
+        assert_eq!(m.field_names("p").unwrap(), ["sub", "obj", "act"]);
+        assert_eq!(m.field_names("g").unwrap(), ["member", "role"]);
+        assert_eq!(m.field_names("g2").unwrap(), ["member", "role", "dom"]);
+        assert_eq!(m.ptypes(), ["p", "g", "g2"]);
     }
 
     #[test]
     fn model_from_tenant_model() {
         let m = compile(TENANT_COMMENTED, 10, None).unwrap();
         assert_eq!(m.request, ["sub", "tenant", "obj", "act"]);
-        assert_eq!(m.policy.fields().len(), 6);
+        assert_eq!(m.policy.len(), 6);
         assert_eq!(m.roles, [RoleDefinition::GroupingWithDomain]);
         assert_eq!(m.effect, Effect::Priority);
     }

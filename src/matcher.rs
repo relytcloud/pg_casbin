@@ -66,7 +66,7 @@ pub fn operand(e: &Expr, c: &Model) -> Option<Operand> {
             let name = v.1.as_str();
             field("r_", name, &c.request)
                 .map(Operand::R)
-                .or_else(|| field("p_", name, c.policy.fields()).map(Operand::P))
+                .or_else(|| field("p_", name, &c.policy).map(Operand::P))
         }
         _ => None,
     }

@@ -465,6 +465,11 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             texts("select r::text from casbin.get_role(model => 'hl') r where r->>'member' = 'user_b'"),
             [r#"{"dom": "t1", "role": "ag::pkg_manage", "member": "user_b"}"#]
         );
+        // A non-constant model skips the planner hook and runs the SQL function.
+        assert_eq!(
+            texts("select r::text from casbin.get_role(model => 'hl' || '') r where r->>'member' = 'user_b'"),
+            [r#"{"dom": "t1", "role": "ag::pkg_manage", "member": "user_b"}"#]
+        );
     }
 
     #[pg_test]

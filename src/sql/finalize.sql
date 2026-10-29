@@ -9,9 +9,7 @@ create function casbin.get_policy(ptype text default 'p', model text default 'de
   returns setof jsonb language sql stable
   as $$
     select pg_catalog.jsonb_object(f.names, (array[r.v0, r.v1, r.v2, r.v3, r.v4, r.v5])[1:cardinality(f.names)])
-    from casbin.rule r,
-         (select array(select jsonb_array_elements_text(m.compiled -> 'fields' -> get_policy.ptype)) as names
-          from casbin.model m where m.name = get_policy.model) f
+    from casbin.rule r, (select casbin.field_names(get_policy.ptype, get_policy.model) as names) f
     where r.model = get_policy.model and r.ptype = get_policy.ptype
     order by r.id
   $$;
@@ -21,9 +19,7 @@ create function casbin.get_role(gtype text default 'g', model text default 'defa
   returns setof jsonb language sql stable
   as $$
     select pg_catalog.jsonb_object(f.names, (array[r.v0, r.v1, r.v2])[1:cardinality(f.names)])
-    from casbin.rule r,
-         (select array(select jsonb_array_elements_text(m.compiled -> 'fields' -> get_role.gtype)) as names
-          from casbin.model m where m.name = get_role.model) f
+    from casbin.rule r, (select casbin.field_names(get_role.gtype, get_role.model) as names) f
     where r.model = get_role.model and r.ptype = get_role.gtype
     order by r.id
   $$;
