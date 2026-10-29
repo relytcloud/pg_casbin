@@ -344,11 +344,14 @@ fn compile(
         .unwrap_or_else(|e| error!("cannot compile model \"{name}\": {e}"))
 }
 
-fn create_objects(client: &mut SpiClient, name: &str, c: &Model) {
-    for sql in c.ddl() {
-        client
-            .update(bind(&sql, name).as_str(), None, &[])
-            .or_pg_error();
+impl Model {
+    /// Creates the model's partitions, indexes, statistics and triggers under `name`.
+    fn create_objects(&self, client: &mut SpiClient, name: &str) {
+        for sql in self.ddl() {
+            client
+                .update(bind(&sql, name).as_str(), None, &[])
+                .or_pg_error();
+        }
     }
 }
 
@@ -398,7 +401,7 @@ fn create_model(
                 &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
             )
             .or_pg_error();
-        create_objects(client, model, &c);
+        c.create_objects(client, model);
     });
     catalog::invalidate();
 }
@@ -456,7 +459,7 @@ fn alter_model(
                 &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
             )
             .or_pg_error();
-        create_objects(client, model, &c);
+        c.create_objects(client, model);
         client
             .update(
                 format!(

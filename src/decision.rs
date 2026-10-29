@@ -1,14 +1,13 @@
 //! The decision for a request: the matcher over the p rules, combined by the policy effect.
 
-use crate::matcher::{self, Translator};
+use crate::matcher;
 use crate::model::{rule_leaf, Effect, Model, MODEL_NAME};
 use crate::pg::quote;
 
 impl Model {
     /// The decision for request fields $1..$n as one boolean expression.
     pub(crate) fn decision(&self) -> Result<String, String> {
-        let ast = matcher::parse(&self.matcher)?;
-        let matched = Translator { m: self }.condition(matcher::root(&ast))?;
+        let matched = self.deparse(&matcher::parse(&self.matcher)?)?.into_bool()?;
         // The p rules, or a single all-empty allow rule when there are none: with no p rules
         // casbin-rs evaluates the matcher once against an empty rule.
         let p = rule_leaf(MODEL_NAME, "p");

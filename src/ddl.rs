@@ -1,7 +1,7 @@
 //! Objects and maintenance statements for a model's partitions: rule and closure leaves, their
 //! indexes and statistics, the change triggers, and the role closure and subject levels.
 
-use crate::matcher::{self, any_of, equality, operand, Operand};
+use crate::matcher::{self, equality, Operand};
 use crate::model::{closure_leaf, closure_table, rule_leaf, rule_table, Model, RoleDefinition, MODEL_NAME};
 use crate::pg::quote;
 use rhai::Expr;
@@ -34,7 +34,7 @@ impl Model {
         // Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
         // the rule side of a role call whose other side is a request field or literal.
         let cols: Vec<String> = {
-            let ast = matcher::parse(&self.matcher).expect("compiled matcher parses");
+            let root = matcher::parse(&self.matcher).expect("compiled matcher parses");
             let mut cols: Vec<usize> = vec![];
             let mut add = |o: Option<Operand>| {
                 if let Some(Operand::P(i)) = o {
@@ -44,9 +44,9 @@ impl Model {
                 }
             };
             let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
-            matcher::walk(matcher::root(&ast), &mut |e| {
+            matcher::walk(&root, &mut |e| {
                 if let Some((l, r)) = equality(e) {
-                    let (l, r) = (operand(l, self), operand(r, self));
+                    let (l, r) = (self.resolve(l), self.resolve(r));
                     if request(&r) {
                         add(l.clone());
                     }
@@ -55,7 +55,7 @@ impl Model {
                     }
                 }
                 if let Expr::Or(xs, _) = e {
-                    if let Some((col, values)) = any_of(xs, self) {
+                    if let Some((col, values)) = self.any_of(xs) {
                         if values.iter().any(|v| matches!(v, Operand::R(_))) {
                             add(Some(col));
                         }
@@ -66,7 +66,7 @@ impl Model {
                     _ => None,
                 };
                 if let Some(args) = role_args {
-                    let ops: Vec<Option<Operand>> = args.iter().take(2).map(|a| operand(a, self)).collect();
+                    let ops: Vec<Option<Operand>> = args.iter().take(2).map(|a| self.resolve(a)).collect();
                     let fixed = |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
                     if fixed(&ops[0]) {
                         add(ops[1].clone());

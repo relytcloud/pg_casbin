@@ -2,13 +2,22 @@
 
 use crate::model::{closure_leaf, Model, MODEL_NAME};
 use crate::pg::quote;
-use rhai::{Engine, Expr, FnCallExpr, Stmt, AST};
+use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
 /// Casbin built-ins evaluated by casbin.casbin_match, i.e. by casbin-rs itself.
-pub const BUILTINS: &[&str] =
-    &["keyMatch2", "keyMatch3", "keyMatch4", "keyMatch5", "regexMatch", "globMatch", "ipMatch"];
+pub const BUILTINS: &[&str] = &[
+    "keyMatch2",
+    "keyMatch3",
+    "keyMatch4",
+    "keyMatch5",
+    "regexMatch",
+    "globMatch",
+    "ipMatch",
+];
 
-/// A rule field, request field or string literal.
+/// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
+/// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
+/// column `p.v1`), or a string literal.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Operand {
     R(usize),
@@ -16,8 +25,9 @@ pub enum Operand {
     Lit(String),
 }
 
-/// Parses an escaped matcher (`r.sub` already rewritten to `r_sub`) the way casbin-rs does.
-pub fn parse(matcher: &str) -> Result<AST, String> {
+/// Parses an escaped matcher (`r.sub` already rewritten to `r_sub`) the way casbin-rs does, into
+/// its single expression.
+pub fn parse(matcher: &str) -> Result<Expr, String> {
     if matcher.contains("eval(") {
         return Err("matcher function eval() is not supported".into());
     }
@@ -25,15 +35,10 @@ pub fn parse(matcher: &str) -> Result<AST, String> {
         .compile_expression(matcher)
         .map_err(|e| format!("cannot parse matcher: {e}"))?;
     match ast.statements() {
-        [Stmt::Expr(_)] => Ok(ast),
+        // TODO: move the expression out instead of cloning once rhai's AST exposes its statements
+        // by value (e.g. a public `take_statements`); `statements_mut` is crate-private in 1.27.
+        [Stmt::Expr(e)] => Ok(e.as_ref().clone()),
         _ => Err("matcher must be a single expression".into()),
-    }
-}
-
-pub fn root(ast: &AST) -> &Expr {
-    match ast.statements() {
-        [Stmt::Expr(e)] => e,
-        _ => unreachable!("checked by parse"),
     }
 }
 
@@ -57,172 +62,250 @@ pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
-pub fn operand(e: &Expr, c: &Model) -> Option<Operand> {
-    let field = |prefix: &str, name: &str, fields: &[String]| {
-        name.strip_prefix(prefix).and_then(|f| fields.iter().position(|x| x == f))
-    };
-    match e {
-        Expr::StringConstant(s, _) => Some(Operand::Lit(s.to_string())),
-        Expr::Variable(v, _, _) => {
-            let name = v.1.as_str();
-            field("r_", name, &c.request)
-                .map(Operand::R)
-                .or_else(|| field("p_", name, &c.policy).map(Operand::P))
-        }
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Ty {
+pub(crate) enum Ty {
     Bool,
     Text,
     Int,
 }
 
-/// Emits SQL for a matcher; request fields are bound to $1..$n.
-pub struct Translator<'a> {
-    pub m: &'a Model,
+/// A deparsed SQL expression and its type.
+pub(crate) struct Sql {
+    sql: String,
+    ty: Ty,
 }
 
-/// `p.x == a || p.x == b || ...` with request fields or literals on the other side: the rule
-/// column and its alternatives, which become one `= any(...)` index condition.
-pub fn any_of(alternatives: &[Expr], c: &Model) -> Option<(Operand, Vec<Operand>)> {
-    let mut col = None;
-    let mut values = vec![];
-    for alt in alternatives {
-        let (l, r) = equality(alt)?;
-        let (l, r) = (operand(l, c)?, operand(r, c)?);
-        let (p, v) = match (&l, &r) {
-            (Operand::P(_), Operand::R(_) | Operand::Lit(_)) => (l, r),
-            (Operand::R(_) | Operand::Lit(_), Operand::P(_)) => (r, l),
-            _ => return None,
-        };
-        if col.get_or_insert_with(|| p.clone()) != &p {
-            return None;
+impl Sql {
+    fn new(sql: String, ty: Ty) -> Sql {
+        Sql { sql, ty }
+    }
+
+    pub(crate) fn into_bool(self) -> Result<String, String> {
+        self.into_type(Ty::Bool)
+    }
+
+    fn into_text(self) -> Result<String, String> {
+        self.into_type(Ty::Text)
+    }
+
+    fn into_type(self, want: Ty) -> Result<String, String> {
+        if self.ty != want {
+            return Err(format!(
+                "expected a {want:?} expression in matcher, found {:?}",
+                self.ty
+            ));
         }
-        values.push(v);
+        Ok(self.sql)
     }
-    Some((col?, values))
 }
 
-impl Translator<'_> {
-    pub fn condition(&self, e: &Expr) -> Result<String, String> {
-        self.typed(e, Ty::Bool)
+/// Matcher syntax that deparses to SQL over one rule row `p`, with request fields bound to $1..$n.
+pub(crate) trait Deparse {
+    fn deparse(&self, m: &Model) -> Result<Sql, String>;
+}
+
+impl Model {
+    pub(crate) fn deparse<E: Deparse>(&self, el: &E) -> Result<Sql, String> {
+        el.deparse(self)
     }
 
-    pub fn operand(&self, o: &Operand) -> String {
-        match o {
+    /// Resolves `e` to the request field, rule field or literal it names, if any.
+    pub(crate) fn resolve(&self, e: &Expr) -> Option<Operand> {
+        let field = |prefix: &str, name: &str, fields: &[String]| {
+            name.strip_prefix(prefix)
+                .and_then(|f| fields.iter().position(|x| x == f))
+        };
+        match e {
+            Expr::StringConstant(s, _) => Some(Operand::Lit(s.to_string())),
+            Expr::Variable(v, _, _) => {
+                let name = v.1.as_str();
+                field("r_", name, &self.request)
+                    .map(Operand::R)
+                    .or_else(|| field("p_", name, &self.policy).map(Operand::P))
+            }
+            _ => None,
+        }
+    }
+
+    /// Recognizes a group of `||` conditions that can be transformed to `= any(...)`. For example,
+    /// `p.x == a || p.x == b || c == p.x` can be transformed to `p.x = any(array[a, b, c])` when
+    /// every alternative compares the same rule field with a request field or string literal.
+    /// Returns the rule field and the values.
+    pub(crate) fn any_of(&self, alternatives: &[Expr]) -> Option<(Operand, Vec<Operand>)> {
+        let (col, values) = alternatives.iter().try_fold(
+            (None, Vec::with_capacity(alternatives.len())),
+            |(col, mut values), alt| {
+                let (l, r) = equality(alt)?;
+                let (p, v) = match (self.resolve(l)?, self.resolve(r)?) {
+                    (p @ Operand::P(_), v @ (Operand::R(_) | Operand::Lit(_)))
+                    | (v @ (Operand::R(_) | Operand::Lit(_)), p @ Operand::P(_)) => (p, v),
+                    _ => return None,
+                };
+                if col.as_ref().is_some_and(|c| *c != p) {
+                    return None;
+                }
+                values.push(v);
+                Some((Some(p), values))
+            },
+        )?;
+        Some((col?, values))
+    }
+}
+
+impl Deparse for Operand {
+    fn deparse(&self, _: &Model) -> Result<Sql, String> {
+        let sql = match self {
             Operand::R(i) => format!("${}", i + 1),
             Operand::P(i) => format!("p.v{i}"),
             Operand::Lit(s) => quote(s),
-        }
+        };
+        Ok(Sql::new(sql, Ty::Text))
     }
+}
 
-    fn typed(&self, e: &Expr, want: Ty) -> Result<String, String> {
-        let (sql, ty) = self.expr(e)?;
-        if ty != want {
-            return Err(format!("expected a {want:?} expression in matcher, found {ty:?}"));
-        }
-        Ok(sql)
-    }
-
-    fn expr(&self, e: &Expr) -> Result<(String, Ty), String> {
-        match e {
-            Expr::Or(xs, _) if any_of(xs, self.m).is_some() => {
-                let (col, values) = any_of(xs, self.m).expect("checked");
-                let values: Vec<String> = values.iter().map(|v| self.operand(v)).collect();
-                Ok((format!("({} = any(array[{}]::text[]))", self.operand(&col), values.join(", ")), Ty::Bool))
+impl Deparse for Expr {
+    fn deparse(&self, m: &Model) -> Result<Sql, String> {
+        match self {
+            Expr::Or(xs, _) if let Some((col, values)) = m.any_of(xs) => {
+                let values = values
+                    .iter()
+                    .map(|v| m.deparse(v).and_then(Sql::into_text))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let col = m.deparse(&col)?.into_text()?;
+                Ok(Sql::new(
+                    format!("({col} = any(array[{}]::text[]))", values.join(", ")),
+                    Ty::Bool,
+                ))
             }
             Expr::And(xs, _) | Expr::Or(xs, _) => {
-                let op = if matches!(e, Expr::And(..)) { " and " } else { " or " };
-                let parts = xs.iter().map(|x| self.condition(x)).collect::<Result<Vec<_>, _>>()?;
-                Ok((format!("({})", parts.join(op)), Ty::Bool))
+                let op = if matches!(self, Expr::And(..)) {
+                    " and "
+                } else {
+                    " or "
+                };
+                let parts = xs
+                    .iter()
+                    .map(|x| m.deparse(x).and_then(Sql::into_bool))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Sql::new(format!("({})", parts.join(op)), Ty::Bool))
             }
-            Expr::BoolConstant(b, _) => Ok((b.to_string(), Ty::Bool)),
-            Expr::IntegerConstant(i, _) => Ok((i.to_string(), Ty::Int)),
-            Expr::StringConstant(s, _) => Ok((quote(s), Ty::Text)),
-            Expr::Variable(v, _, _) => match operand(e, self.m) {
-                Some(o) => Ok((self.operand(&o), Ty::Text)),
+            Expr::BoolConstant(b, _) => Ok(Sql::new(b.to_string(), Ty::Bool)),
+            Expr::IntegerConstant(i, _) => Ok(Sql::new(i.to_string(), Ty::Int)),
+            Expr::StringConstant(s, _) => Ok(Sql::new(quote(s), Ty::Text)),
+            Expr::Variable(v, _, _) => match m.resolve(self) {
+                Some(o) => m.deparse(&o),
                 None => Err(format!("unknown identifier {} in matcher", unescape(&v.1))),
             },
-            Expr::FnCall(f, _) => self.call(f),
+            Expr::FnCall(f, _) => m.deparse(f.as_ref()),
             Expr::Dot(..) => Err("attribute access in matcher (ABAC) is not supported".into()),
             other => Err(format!("matcher expression {other:?} is not supported")),
         }
     }
+}
 
-    fn call(&self, f: &FnCallExpr) -> Result<(String, Ty), String> {
-        let (name, args) = (f.name.as_str(), &f.args[..]);
-        let text = |i: usize| self.typed(&args[i], Ty::Text);
-        if f.op_token.is_some() {
+impl Deparse for FnCallExpr {
+    fn deparse(&self, m: &Model) -> Result<Sql, String> {
+        let (name, args) = (self.name.as_str(), &self.args[..]);
+        let text = |i: usize| m.deparse(&args[i]).and_then(Sql::into_text);
+
+        // unary, binary ops
+        if self.op_token.is_some() {
             return match (name, args.len()) {
-                ("!", 1) => Ok((format!("(not {})", self.condition(&args[0])?), Ty::Bool)),
+                ("!", 1) => Ok(Sql::new(
+                    format!("(not {})", m.deparse(&args[0])?.into_bool()?),
+                    Ty::Bool,
+                )),
                 ("==" | "!=" | "<" | "<=" | ">" | ">=", 2) => {
-                    let (l, lt) = self.expr(&args[0])?;
-                    let (r, rt) = self.expr(&args[1])?;
-                    if lt != rt {
-                        return Err(format!("cannot compare {lt:?} with {rt:?} in matcher"));
+                    let (l, r) = (m.deparse(&args[0])?, m.deparse(&args[1])?);
+                    if l.ty != r.ty {
+                        return Err(format!(
+                            "cannot compare {:?} with {:?} in matcher",
+                            l.ty, r.ty
+                        ));
                     }
                     let op = match name {
                         "==" => "=",
                         "!=" => "<>",
                         o => o,
                     };
-                    let collate = if lt == Ty::Text && op != "=" && op != "<>" { " collate \"C\"" } else { "" };
-                    Ok((format!("({l}{collate} {op} {r})"), Ty::Bool))
+                    let collate = if l.ty == Ty::Text && op != "=" && op != "<>" {
+                        " collate \"C\""
+                    } else {
+                        ""
+                    };
+                    Ok(Sql::new(
+                        format!("({}{collate} {op} {})", l.sql, r.sql),
+                        Ty::Bool,
+                    ))
                 }
                 _ => Err(format!("matcher operator {name} is not supported")),
             };
         }
-        if let Some(arity) = self.m.role(name).map(|r| r.fields().len()) {
+
+        // g(member, role) through the role closure
+        if let Some(arity) = m.role(name).map(|r| r.fields().len()) {
             let g = name;
             if args.len() != arity {
                 return Err(format!("{g}() takes {arity} arguments, got {}", args.len()));
             }
-            let (m, r) = (text(0)?, text(1)?);
+            let (member, role) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
             let closure = closure_leaf(MODEL_NAME, g);
             let d = dom.as_deref().unwrap_or("''");
-            let dom = match self.m.wildcard(g) {
+            let dom = match m.wildcard(g) {
                 Some(w) => format!("c.dom in ({d}, {})", quote(w)),
                 None => format!("c.dom = {d}"),
             };
-            // When one side does not depend on the rule, list what it reaches with an
-            // uncorrelated subquery the planner turns into a join.
-            let rule_bound = |a: &Expr| !matches!(operand(a, self.m), Some(Operand::R(_) | Operand::Lit(_)));
+            let rule_bound =
+                |a: &Expr| !matches!(m.resolve(a), Some(Operand::R(_) | Operand::Lit(_)));
             let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
                 (false, true) => format!(
-                    "({r} in (select {m} union all select c.role from {closure} c where c.member = {m} and {dom}))"
+                    "({role} in (select {member} union all select c.role from {closure} c where c.member = {member} and {dom}))"
                 ),
                 (true, false) => format!(
-                    "({m} in (select {r} union all select c.member from {closure} c where c.role = {r} and {dom}))"
+                    "({member} in (select {role} union all select c.member from {closure} c where c.role = {role} and {dom}))"
                 ),
                 _ => format!(
-                    "({m} = {r} or exists (select 1 from {closure} c where c.member = {m} and c.role = {r} and {dom}))"
+                    "({member} = {role} or exists (select 1 from {closure} c where c.member = {member} and c.role = {role} and {dom}))"
                 ),
             };
-            return Ok((sql, Ty::Bool));
+            return Ok(Sql::new(sql, Ty::Bool));
         }
+
+        // Other built-in functions
         match (name, args.len()) {
+            // rhai parses `x in [a, b, ...]` as `contains([a, b, ...], x)`
             ("contains", 2) => match &args[0] {
                 Expr::Array(items, _) => {
                     let x = text(1)?;
-                    let items = items.iter().map(|i| self.typed(i, Ty::Text)).collect::<Result<Vec<_>, _>>()?;
-                    Ok((format!("({x} = any(array[{}]::text[]))", items.join(", ")), Ty::Bool))
+                    let items = items
+                        .iter()
+                        .map(|i| m.deparse(i).and_then(Sql::into_text))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(Sql::new(
+                        format!("({x} = any(array[{}]::text[]))", items.join(", ")),
+                        Ty::Bool,
+                    ))
                 }
                 _ => Err("`in` is only supported with an array literal".into()),
             },
+            // `keyMatch(key, pattern)`: a `*` in pattern matches the rest of key
             ("keyMatch", 2) => {
                 let (k, p) = (text(0)?, text(1)?);
-                Ok((
+                Ok(Sql::new(
                     format!("({k} = {p} or (strpos({p}, '*') > 0 and starts_with({k}, left({p}, strpos({p}, '*') - 1))))"),
                     Ty::Bool,
                 ))
             }
-            (f, 2) if BUILTINS.contains(&f) => {
-                Ok((format!("casbin.casbin_match({}, {}, {})", quote(f), text(0)?, text(1)?), Ty::Bool))
-            }
+            (f, 2) if BUILTINS.contains(&f) => Ok(Sql::new(
+                format!(
+                    "casbin.casbin_match({}, {}, {})",
+                    quote(f),
+                    text(0)?,
+                    text(1)?
+                ),
+                Ty::Bool,
+            )),
             _ => Err(format!("matcher function {name}() is not supported")),
         }
     }

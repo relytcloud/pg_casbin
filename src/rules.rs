@@ -84,14 +84,17 @@ pub enum Kind {
     Role,
 }
 
-/// The model's rule type `ptype` of the given kind, with its arity.
-fn arity(c: &Model, model: &str, ptype: &str, kind: Kind) -> usize {
-    let is_role = c.role(ptype).is_some();
-    match c.arity(ptype) {
-        Some(n) if is_role == (kind == Kind::Role) => n,
-        Some(_) if is_role => error!("{ptype} is a role definition of model \"{model}\", not a policy type"),
-        Some(_) => error!("{ptype} is a policy type of model \"{model}\", not a role definition"),
-        None => error!("model \"{model}\" has no rule type \"{ptype}\""),
+impl Model {
+    /// The arity of rule type `ptype`, which must be of the given kind; `model` names this model
+    /// in errors.
+    fn checked_arity(&self, model: &str, ptype: &str, kind: Kind) -> usize {
+        let is_role = self.role(ptype).is_some();
+        match self.arity(ptype) {
+            Some(n) if is_role == (kind == Kind::Role) => n,
+            Some(_) if is_role => error!("{ptype} is a role definition of model \"{model}\", not a policy type"),
+            Some(_) => error!("{ptype} is a policy type of model \"{model}\", not a role definition"),
+            None => error!("model \"{model}\" has no rule type \"{ptype}\""),
+        }
     }
 }
 
@@ -128,7 +131,7 @@ fn compiled(client: &SpiClient, model: &str) -> Model {
 /// Adds all rules, or none if any already exists (Casbin's AddPolicies).
 pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = arity(&compiled(client, model), model, ptype, kind);
+        let n = compiled(client, model).checked_arity(model, ptype, kind);
         let mut batch: Vec<Rule> = vec![];
         for r in rules.iter().map(|r| to_rule(r, ptype, n)) {
             if exists(client, model, ptype, &r) || batch.contains(&r) {
@@ -159,7 +162,7 @@ pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) 
 /// Removes all rules, or none if any does not exist (Casbin's RemovePolicies).
 pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = arity(&compiled(client, model), model, ptype, kind);
+        let n = compiled(client, model).checked_arity(model, ptype, kind);
         let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
         if !rules.iter().all(|r| exists(client, model, ptype, r)) {
             return false;
@@ -177,7 +180,7 @@ pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>
 /// (Casbin's RemoveFilteredPolicy).
 pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, values: &[Option<String>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = arity(&compiled(client, model), model, ptype, kind);
+        let n = compiled(client, model).checked_arity(model, ptype, kind);
         let start = usize::try_from(field_index).unwrap_or(usize::MAX);
         if values.is_empty() || start.saturating_add(values.len()) > n {
             error!("field_index {field_index} with {} values is out of range for {ptype} ({n} fields)", values.len());
@@ -199,7 +202,7 @@ pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, v
 /// Replaces `old` with `new`; false if `old` is missing or `new` already exists.
 pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new: &[Option<String>]) -> bool {
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = arity(&compiled(client, model), model, ptype, kind);
+        let n = compiled(client, model).checked_arity(model, ptype, kind);
         let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
         if !exists(client, model, ptype, &old) || exists(client, model, ptype, &new) {
             return false;
@@ -223,7 +226,7 @@ pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new:
 /// Whether the rule is stored; runs with the caller's privileges.
 pub fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> bool {
     Spi::connect(|client| {
-        let n = arity(&compiled(client, model), model, ptype, kind);
+        let n = compiled(client, model).checked_arity(model, ptype, kind);
         exists(client, model, ptype, &to_rule(rule, ptype, n))
     })
 }
