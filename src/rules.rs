@@ -22,63 +22,57 @@ const FIELDS: usize = 6;
 
 type Rule = [String; FIELDS];
 
-pub fn rebuild_closure(client: &mut SpiClient, model: &str, c: &Model) {
-    let key = format!("pg_casbin:{model}");
-    client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_error();
-    for (g, _) in c.role_types() {
-        for sql in c.closure_rebuild(&g) {
-            client.update(bind(&sql, model).as_str(), None, &[]).or_error();
-        }
-    }
-    if c.effect == Effect::SubjectPriority {
-        for sql in c.subject_levels() {
-            client.update(bind(&sql, model).as_str(), None, &[]).or_error();
-        }
-    }
-    client.update("select pg_notify('casbin_policy', $1)", None, &[model.into()]).or_error();
-}
-
-/// Models touched by a statement on casbin.rule itself, read from its transition tables.
-fn changed_models(trigger: &PgTrigger) -> Vec<String> {
-    Spi::connect(|client| {
-        unsafe {
-            pg_sys::SPI_register_trigger_data(
-                trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData,
-            );
-        }
-        let tables = [trigger.new_transition_table_name(), trigger.old_transition_table_name()];
-        let sources: Vec<String> = tables
-            .into_iter()
-            .filter_map(|t| t.or_error())
-            .map(|t| format!("select model from {t}"))
-            .collect();
-        let query = if sources.is_empty() {
-            "select name from casbin.model".to_owned()
-        } else {
-            format!("select distinct model from ({}) s", sources.join(" union all "))
-        };
-        client
-            .select(query.as_str(), None, &[])?
-            .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-            .collect::<Result<Vec<_>, _>>()
-    })
-    .or_error()
-}
-
 #[pg_trigger]
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, PgTriggerError> {
     let mut models = trigger.extra_args()?;
+    // Without a model argument, the statement was on casbin.rule itself: read the touched
+    // models from its transition tables.
     if models.is_empty() {
-        models = privileged(|| changed_models(trigger));
+        models = privileged(|| {
+            Spi::connect(|client| {
+                unsafe {
+                    pg_sys::SPI_register_trigger_data(
+                        trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData,
+                    );
+                }
+                let tables = [trigger.new_transition_table_name(), trigger.old_transition_table_name()];
+                let sources: Vec<String> = tables
+                    .into_iter()
+                    .filter_map(|t| t.or_error())
+                    .map(|t| format!("select model from {t}"))
+                    .collect();
+                let query = if sources.is_empty() {
+                    "select name from casbin.model".to_owned()
+                } else {
+                    format!("select distinct model from ({}) s", sources.join(" union all "))
+                };
+                client
+                    .select(query.as_str(), None, &[])?
+                    .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .or_error()
+        });
     }
     privileged(|| {
         Spi::connect_mut(|client| {
-            for m in &models {
-                if let Some(c) = load_compiled(client, m) {
-                    rebuild_closure(client, m, &c);
+            for model in &models {
+                let Some(c) = load_compiled(client, model) else { continue };
+                let key = format!("pg_casbin:{model}");
+                client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_error();
+                for (g, _) in c.role_types() {
+                    for sql in c.closure_rebuild(&g) {
+                        client.update(bind(&sql, model).as_str(), None, &[]).or_error();
+                    }
                 }
+                if c.effect == Effect::SubjectPriority {
+                    for sql in c.subject_levels() {
+                        client.update(bind(&sql, model).as_str(), None, &[]).or_error();
+                    }
+                }
+                client.update("select pg_notify('casbin_policy', $1)", None, &[model.as_str().into()]).or_error();
             }
         })
     });

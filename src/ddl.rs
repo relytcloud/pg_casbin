@@ -1,7 +1,7 @@
 //! Objects and maintenance statements for a model's partitions: rule and closure leaves, their
 //! indexes and statistics, the change triggers, and the role closure and subject levels.
 
-use crate::matcher::{self, any_of, equality, operand, role_args, Operand};
+use crate::matcher::{self, any_of, equality, operand, Operand};
 use crate::model::{closure_leaf, closure_table, quote, rule_leaf, rule_table, Model, RoleDefinition, MODEL_NAME};
 use rhai::Expr;
 
@@ -30,7 +30,53 @@ impl Model {
             ));
         }
         let leaf = rule_leaf(MODEL_NAME, "p");
-        let cols: Vec<String> = self.bound_columns().iter().map(|i| format!("v{i}")).collect();
+        // Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
+        // the rule side of a role call whose other side is a request field or literal.
+        let cols: Vec<String> = {
+            let ast = matcher::parse(&self.matcher).expect("compiled matcher parses");
+            let mut cols: Vec<usize> = vec![];
+            let mut add = |o: Option<Operand>| {
+                if let Some(Operand::P(i)) = o {
+                    if !cols.contains(&i) {
+                        cols.push(i);
+                    }
+                }
+            };
+            let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
+            matcher::walk(matcher::root(&ast), &mut |e| {
+                if let Some((l, r)) = equality(e) {
+                    let (l, r) = (operand(l, self), operand(r, self));
+                    if request(&r) {
+                        add(l.clone());
+                    }
+                    if request(&l) {
+                        add(r);
+                    }
+                }
+                if let Expr::Or(xs, _) = e {
+                    if let Some((col, values)) = any_of(xs, self) {
+                        if values.iter().any(|v| matches!(v, Operand::R(_))) {
+                            add(Some(col));
+                        }
+                    }
+                }
+                let role_args = match e {
+                    Expr::FnCall(f, _) if f.op_token.is_none() && self.role(f.name.as_str()).is_some() => Some(&f.args),
+                    _ => None,
+                };
+                if let Some(args) = role_args {
+                    let ops: Vec<Option<Operand>> = args.iter().take(2).map(|a| operand(a, self)).collect();
+                    let fixed = |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
+                    if fixed(&ops[0]) {
+                        add(ops[1].clone());
+                    }
+                    if fixed(&ops[1]) {
+                        add(ops[0].clone());
+                    }
+                }
+            });
+            cols.iter().map(|i| format!("v{i}")).collect()
+        };
         // One index led by each bound column: whichever request field varies per row of the
         // enclosing query, the others narrow the rules, and either side of the join can drive.
         for (i, lead) in cols.iter().enumerate() {
@@ -59,50 +105,6 @@ impl Model {
             ));
         }
         out
-    }
-
-    /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
-    /// the rule side of a role call whose other side is a request field or literal.
-    fn bound_columns(&self) -> Vec<usize> {
-        let ast = matcher::parse(&self.matcher).expect("compiled matcher parses");
-        let mut cols: Vec<usize> = vec![];
-        let mut add = |o: Option<Operand>| {
-            if let Some(Operand::P(i)) = o {
-                if !cols.contains(&i) {
-                    cols.push(i);
-                }
-            }
-        };
-        let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
-        matcher::walk(matcher::root(&ast), &mut |e| {
-            if let Some((l, r)) = equality(e) {
-                let (l, r) = (operand(l, self), operand(r, self));
-                if request(&r) {
-                    add(l.clone());
-                }
-                if request(&l) {
-                    add(r);
-                }
-            }
-            if let Expr::Or(xs, _) = e {
-                if let Some((col, values)) = any_of(xs, self) {
-                    if values.iter().any(|v| matches!(v, Operand::R(_))) {
-                        add(Some(col));
-                    }
-                }
-            }
-            if let Some(args) = role_args(e, self) {
-                let ops: Vec<Option<Operand>> = args.iter().take(2).map(|a| operand(a, self)).collect();
-                let fixed = |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
-                if fixed(&ops[0]) {
-                    add(ops[1].clone());
-                }
-                if fixed(&ops[1]) {
-                    add(ops[0].clone());
-                }
-            }
-        });
-        cols
     }
 
     /// Statements that recompute the closure of role definition `g` up to the hierarchy limit.

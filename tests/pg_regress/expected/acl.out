@@ -63,10 +63,10 @@ select p->>'obj' as obj from casbin.get_policy('p', 'acl') p where p->>'sub' = '
 (1 row)
 
 -- The compiled form is readable for debugging.
-select compiled ->> 'check' from casbin.model where name = 'acl';
-                                                                                                                                    ?column?                                                                                                                                     
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- select exists (select 1 from (select id, v0, v1, v2, v3, v4, v5 from casbin.rule_{{model_name}}__p union all select null::bigint, '', '', '', '', '', '' where not exists (select 1 from casbin.rule_{{model_name}}__p)) p where (($1 = p.v0) and ($2 = p.v1) and ($3 = p.v2)))
+select compiled ->> 'expr' from casbin.model where name = 'acl';
+                                                                                                                                 ?column?                                                                                                                                 
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ exists (select 1 from (select id, v0, v1, v2, v3, v4, v5 from casbin.rule_{{model_name}}__p union all select null::bigint, '', '', '', '', '', '' where not exists (select 1 from casbin.rule_{{model_name}}__p)) p where (($1 = p.v0) and ($2 = p.v1) and ($3 = p.v2)))
 (1 row)
 
 select casbin.drop_model('acl');

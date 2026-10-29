@@ -61,8 +61,6 @@ pub struct Model {
     /// Boolean expression deciding a request whose fields are $1..$n (never NULL). With `P` for
     /// the p rules (or one empty rule if there are none):
     pub expr: String,
-    /// `select <expr>`, run by casbin.enforce() and inlined by the planner hook.
-    pub check: String,
 
     // Options passed to casbin.create_model/alter_model.
     /// Role links followed at most.
@@ -80,14 +78,22 @@ pub enum RoleDefinition {
     GroupingWithDomain,
 }
 
-/// The policy effects Casbin defines (casbin-go has all five, casbin-rs the first four).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+/// The policy effects Casbin defines (casbin-go has all five, casbin-rs the first four), parsed
+/// from and printed as written in a model config.
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, strum::EnumString, strum::Display,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
+    #[strum(to_string = "some(where (p.eft == allow))")]
     Allow,
+    #[strum(to_string = "some(where (p.eft == allow)) && !some(where (p.eft == deny))")]
     AllowAndNotDeny,
+    #[strum(to_string = "priority(p.eft) || deny")]
     Priority,
+    #[strum(to_string = "!some(where (p.eft == deny))")]
     DenyOverride,
+    #[strum(to_string = "subjectPriority(p.eft) || deny")]
     SubjectPriority,
 }
 
@@ -104,16 +110,23 @@ impl RoleDefinition {
     }
 }
 
-impl Effect {
-    /// The effect as written in a model config.
-    pub fn expression(self) -> &'static str {
-        match self {
-            Effect::Allow => "some(where (p.eft == allow))",
-            Effect::AllowAndNotDeny => "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
-            Effect::Priority => "priority(p.eft) || deny",
-            Effect::DenyOverride => "!some(where (p.eft == deny))",
-            Effect::SubjectPriority => "subjectPriority(p.eft) || deny",
+/// Parses a role definition's value, e.g. `_, _`.
+impl TryFrom<&str> for RoleDefinition {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<RoleDefinition, String> {
+        match value.split(',').map(str::trim).collect::<Vec<_>>()[..] {
+            ["_", "_"] => Ok(RoleDefinition::Grouping),
+            ["_", "_", "_"] => Ok(RoleDefinition::GroupingWithDomain),
+            _ => Err(format!("\"{value}\" is not supported")),
         }
+    }
+}
+
+/// Prints the role definition's value, e.g. `_, _`.
+impl fmt::Display for RoleDefinition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(vec!["_"; self.fields().len()].join(", ").as_str())
     }
 }
 
@@ -126,67 +139,65 @@ fn key(prefix: &str, i: usize) -> String {
     }
 }
 
-/// The index of `key` (`g` -> 0, `g2` -> 1) among definitions named with `prefix`.
-fn index(prefix: &str, key: &str) -> Option<usize> {
-    match key.strip_prefix(prefix)? {
-        "" => Some(0),
-        n => n.parse::<usize>().ok().filter(|&n| n >= 2).map(|n| n - 1),
-    }
-}
-
 impl Model {
     /// Parses a Casbin model config and compiles it.
-    pub fn new(conf: &str, max_hierarchy_level: i32, role_domain_wildcard: Option<&str>) -> Result<Model, String> {
+    pub fn new(
+        conf: &str,
+        max_hierarchy_level: i32,
+        role_domain_wildcard: Option<&str>,
+    ) -> Result<Model, String> {
         if max_hierarchy_level < 1 {
             return Err("max_hierarchy_level must be at least 1".into());
         }
-        let m = pollster::block_on(casbin::DefaultModel::from_str(conf)).map_err(|e| e.to_string())?;
+        let m =
+            pollster::block_on(casbin::DefaultModel::from_str(conf)).map_err(|e| e.to_string())?;
         let sections = m.get_model();
-        let section = |sec: &str, key: &str| {
-            sections
-                .get(sec)
+        // The value of definition `key`, the only one in its section: `sub, obj, act` for `r`.
+        let definition = |key: &str| -> Result<&str, String> {
+            let section = sections
+                .get(key)
                 .filter(|s| s.contains_key(key))
-                .ok_or_else(|| format!("missing definition \"{key}\""))
-        };
-        let only = |sec: &str, key: &str| -> Result<String, String> {
-            let s = section(sec, key)?;
-            if s.len() != 1 {
+                .ok_or_else(|| format!("missing definition \"{key}\""))?;
+            if section.len() != 1 {
                 return Err(format!("only a single \"{key}\" definition is supported"));
             }
-            Ok(s[key].value.clone())
+            Ok(&section[key].value)
         };
-        let split = |v: &str| -> Vec<String> { v.split(',').map(|f| f.trim().to_owned()).collect() };
+        let field_names = |value: &str| -> Vec<String> {
+            value.split(',').map(|f| f.trim().to_owned()).collect()
+        };
 
-        let request = split(&only("r", "r")?);
-        let policy = split(&only("p", "p")?);
+        let request = field_names(definition("r")?);
+        let policy = field_names(definition("p")?);
         if policy.len() > MAX_FIELDS {
-            return Err(format!("policy definition p has {} fields, at most {MAX_FIELDS} are supported", policy.len()));
+            return Err(format!(
+                "policy definition p has {} fields, at most {MAX_FIELDS} are supported",
+                policy.len()
+            ));
         }
 
         // casbin-rs loads g, g2, g3, ... until the first missing number.
-        let mut roles = vec![];
-        for (i, a) in sections.get("g").into_iter().flat_map(|d| (0..d.len()).map(move |i| (i, &d[&key("g", i)]))) {
-            let parts = split(&a.value);
-            roles.push(match parts.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-                ["_", "_"] => RoleDefinition::Grouping,
-                ["_", "_", "_"] => RoleDefinition::GroupingWithDomain,
-                _ => return Err(format!("role definition {} = {} is not supported", key("g", i), a.value)),
-            });
-        }
+        let roles = sections
+            .get("g")
+            .into_iter()
+            .flat_map(|d| {
+                (0..d.len()).map(move |i| {
+                    let g = key("g", i);
+                    RoleDefinition::try_from(d[&g].value.as_str())
+                        .map_err(|e| format!("role definition {g} {e}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let effect = match only("e", "e")?.trim() {
-            "some(where (p_eft == allow))" => Effect::Allow,
-            "some(where (p_eft == allow)) && !some(where (p_eft == deny))" => Effect::AllowAndNotDeny,
-            "priority(p_eft) || deny" => Effect::Priority,
-            "!some(where (p_eft == deny))" => Effect::DenyOverride,
-            "subjectPriority(p_eft) || deny" => Effect::SubjectPriority,
-            e => return Err(format!("policy effect {} is not supported", matcher::unescape(e))),
-        };
+        let e = matcher::unescape(definition("e")?.trim());
+        let effect: Effect = e
+            .parse()
+            .map_err(|_| format!("policy effect {e} is not supported"))?;
         if effect == Effect::SubjectPriority && roles.is_empty() {
             return Err("subjectPriority requires role definition g".into());
         }
 
-        let matcher = only("m", "m")?;
+        let matcher = definition("m")?.to_owned();
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
             return Err("role_domain_wildcard requires a role definition with a domain".into());
         }
@@ -197,27 +208,40 @@ impl Model {
             effect,
             matcher,
             expr: String::new(),
-            check: String::new(),
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
         };
         m.expr = m.decision()?;
-        m.check = format!("select {}", m.expr);
         Ok(m)
     }
 
+    /// `select <expr>`, run by casbin.enforce() and inlined by the planner hook.
+    pub fn check(&self) -> String {
+        format!("select {}", self.expr)
+    }
+
     pub fn role(&self, gtype: &str) -> Option<RoleDefinition> {
-        self.roles.get(index("g", gtype)?).copied()
+        // `g` -> 0, `g2` -> 1, ...
+        let i = match gtype.strip_prefix('g')? {
+            "" => 0,
+            n => n.parse::<usize>().ok().filter(|&n| n >= 2)? - 1,
+        };
+        self.roles.get(i).copied()
     }
 
     /// Role definitions with their names (`g`, `g2`, ...).
     pub fn role_types(&self) -> impl Iterator<Item = (String, RoleDefinition)> + '_ {
-        self.roles.iter().enumerate().map(|(i, r)| (key("g", i), *r))
+        self.roles
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (key("g", i), *r))
     }
 
     /// Rule types: `p` followed by the role definitions.
     pub fn ptypes(&self) -> Vec<String> {
-        std::iter::once("p".to_owned()).chain(self.role_types().map(|(g, _)| g)).collect()
+        std::iter::once("p".to_owned())
+            .chain(self.role_types().map(|(g, _)| g))
+            .collect()
     }
 
     /// Field names of rule type `ptype` in column order (v0, v1, ...), e.g. `["sub", "obj", "act"]`
@@ -225,7 +249,13 @@ impl Model {
     pub fn field_names(&self, ptype: &str) -> Option<Vec<String>> {
         match ptype {
             "p" => Some(self.policy.clone()),
-            g => Some(self.role(g)?.fields().iter().map(|f| f.to_string()).collect()),
+            g => Some(
+                self.role(g)?
+                    .fields()
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+            ),
         }
     }
 
@@ -238,7 +268,9 @@ impl Model {
 
     /// The wildcard domain, if role definition `g` is domain-scoped and one is configured.
     pub fn wildcard(&self, g: &str) -> Option<&str> {
-        self.role_domain_wildcard.as_deref().filter(|_| self.role(g).is_some_and(RoleDefinition::has_domain))
+        self.role_domain_wildcard
+            .as_deref()
+            .filter(|_| self.role(g).is_some_and(RoleDefinition::has_domain))
     }
 }
 
@@ -250,10 +282,10 @@ impl fmt::Display for Model {
         if !self.roles.is_empty() {
             writeln!(f, "\n[role_definition]")?;
             for (g, r) in self.role_types() {
-                writeln!(f, "{g} = {}", vec!["_"; r.fields().len()].join(", "))?;
+                writeln!(f, "{g} = {r}")?;
             }
         }
-        writeln!(f, "\n[policy_effect]\ne = {}\n", self.effect.expression())?;
+        writeln!(f, "\n[policy_effect]\ne = {}\n", self.effect)?;
         writeln!(f, "[matchers]\nm = {}", matcher::unescape(&self.matcher))
     }
 }
@@ -272,7 +304,8 @@ pub fn valid_model_name(name: &str) -> bool {
         && b.first().is_some_and(u8::is_ascii_lowercase)
         && !name.ends_with('_')
         && !name.contains("__")
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
 pub fn rule_table(model: &str) -> String {
@@ -304,21 +337,36 @@ fn check_name(name: &str) {
     }
 }
 
-fn compile(name: &str, conf: &str, max_hierarchy_level: i32, role_domain_wildcard: Option<&str>) -> Model {
+fn compile(
+    name: &str,
+    conf: &str,
+    max_hierarchy_level: i32,
+    role_domain_wildcard: Option<&str>,
+) -> Model {
     Model::new(conf, max_hierarchy_level, role_domain_wildcard)
         .unwrap_or_else(|e| error!("cannot compile model \"{name}\": {e}"))
 }
 
 fn create_objects(client: &mut SpiClient, name: &str, c: &Model) {
     for sql in c.ddl() {
-        client.update(bind(&sql, name).as_str(), None, &[]).or_error();
+        client
+            .update(bind(&sql, name).as_str(), None, &[])
+            .or_error();
     }
 }
 
 fn drop_objects(client: &mut SpiClient, name: &str) {
-    client.update("delete from casbin.subject_level where model = $1", None, &[name.into()]).or_error();
+    client
+        .update(
+            "delete from casbin.subject_level where model = $1",
+            None,
+            &[name.into()],
+        )
+        .or_error();
     for t in [rule_table(name), closure_table(name)] {
-        client.update(format!("drop table if exists {t}").as_str(), None, &[]).or_error();
+        client
+            .update(format!("drop table if exists {t}").as_str(), None, &[])
+            .or_error();
     }
 }
 
@@ -343,7 +391,7 @@ fn create_model(
     let c = compile(model, conf, max_hierarchy_level, role_domain_wildcard);
     privileged(|| {
         Spi::connect_mut(|client| {
-            if catalog::exists(client, model) {
+            if catalog::load_compiled(client, model).is_some() {
                 error!("model \"{model}\" already exists");
             }
             let compiled = JsonB(serde_json::to_value(&c).or_error());
@@ -373,7 +421,11 @@ fn alter_model(
     privileged(|| {
         Spi::connect_mut(|client| {
             let exists = !client
-                .select("select 1 from casbin.model where name = $1", Some(1), &[model.into()])
+                .select(
+                    "select 1 from casbin.model where name = $1",
+                    Some(1),
+                    &[model.into()],
+                )
                 .or_error()
                 .is_empty();
             if !exists {
@@ -423,7 +475,9 @@ fn alter_model(
                     &[],
                 )
                 .or_error();
-            client.update("drop table pg_temp.pg_casbin_saved", None, &[]).or_error();
+            client
+                .update("drop table pg_temp.pg_casbin_saved", None, &[])
+                .or_error();
         })
     });
     catalog::invalidate();
@@ -436,7 +490,11 @@ fn drop_model(model: &str) {
     privileged(|| {
         Spi::connect_mut(|client| {
             let deleted = client
-                .update("delete from casbin.model where name = $1 returning 1", None, &[model.into()])
+                .update(
+                    "delete from casbin.model where name = $1 returning 1",
+                    None,
+                    &[model.into()],
+                )
                 .or_error()
                 .len();
             if deleted == 0 {
@@ -494,7 +552,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.field_names("p2"), None);
         assert_eq!(c.role("g3"), None);
         assert_eq!(c.ptypes(), ["p", "g", "g2"]);
-        assert!(c.check.contains("not exists"));
+        assert!(c.expr.contains("not exists"));
     }
 
     #[test]
@@ -503,9 +561,17 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.effect, Effect::Priority);
         assert_eq!(c.ptypes(), ["p", "g"]);
         assert_eq!(c.arity("p"), Some(6));
-        assert!(c.check.contains("c.dom in ($2, '*')"));
-        assert!(c.check.contains("(p.v1 = any(array[$2, '*']::text[]))"), "{}", c.check);
-        assert!(c.check.contains("casbin.rule_{{model_name}}__p"), "{}", c.check);
+        assert!(c.expr.contains("c.dom in ($2, '*')"));
+        assert!(
+            c.expr.contains("(p.v1 = any(array[$2, '*']::text[]))"),
+            "{}",
+            c.expr
+        );
+        assert!(
+            c.expr.contains("casbin.rule_{{model_name}}__p"),
+            "{}",
+            c.expr
+        );
         let ddl: Vec<String> = c.ddl().iter().map(|s| bind(s, "ent")).collect();
         for stmt in [
             "create index on casbin.rule_ent__p (v1, v3, v0)",
@@ -526,16 +592,27 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert!(compile(&conf, 10, None).unwrap_err().contains("ABAC"));
         let conf = RBAC_DOM.replace("r.act == p.act", "eval(p.act)");
         assert!(compile(&conf, 10, None).unwrap_err().contains("eval"));
-        let conf = RBAC_DOM.replace("r.act == p.act", "r.act == p.act && r.sub != \"root\" && !(r.act in [\"purge\"])");
+        let conf = RBAC_DOM.replace(
+            "r.act == p.act",
+            "r.act == p.act && r.sub != \"root\" && !(r.act in [\"purge\"])",
+        );
         assert!(compile(&conf, 10, None).is_ok());
         let conf = RBAC_DOM.replace("g = _, _, _", "g = _, _");
-        assert!(compile(&conf, 10, Some("*")).unwrap_err().contains("role_domain_wildcard"));
+        assert!(compile(&conf, 10, Some("*"))
+            .unwrap_err()
+            .contains("role_domain_wildcard"));
     }
 
     #[test]
     fn unescapes_casbin_identifiers() {
-        assert_eq!(unescape("|| r_sub == \"root\" && p2_eft"), "|| r.sub == \"root\" && p2.eft");
-        assert_eq!(unescape("priority(p_eft) || deny_x"), "priority(p.eft) || deny_x");
+        assert_eq!(
+            unescape("|| r_sub == \"root\" && p2_eft"),
+            "|| r.sub == \"root\" && p2.eft"
+        );
+        assert_eq!(
+            unescape("priority(p_eft) || deny_x"),
+            "priority(p.eft) || deny_x"
+        );
     }
 
     const RBAC: &str = "
@@ -655,9 +732,15 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         .unwrap();
         assert_eq!(m.request, ["sub", "obj", "act"]);
         assert_eq!(m.policy, ["sub", "obj", "act"]);
-        assert_eq!(m.roles, [RoleDefinition::Grouping, RoleDefinition::GroupingWithDomain]);
+        assert_eq!(
+            m.roles,
+            [RoleDefinition::Grouping, RoleDefinition::GroupingWithDomain]
+        );
         assert_eq!(m.effect, Effect::Allow);
-        assert_eq!(m.matcher, "g(r_sub, p_sub) && r_obj == p_obj && r_act == p_act");
+        assert_eq!(
+            m.matcher,
+            "g(r_sub, p_sub) && r_obj == p_obj && r_act == p_act"
+        );
         assert_eq!(m.field_names("p").unwrap(), ["sub", "obj", "act"]);
         assert_eq!(m.field_names("g").unwrap(), ["member", "role"]);
         assert_eq!(m.field_names("g2").unwrap(), ["member", "role", "dom"]);
@@ -685,7 +768,12 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
              [policy_effect]\ne = priority(p.eft) || deny\n\n\
              [matchers]\nm = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant)\n"
         );
-        for dir in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/casbin-go/cases")).unwrap() {
+        for dir in std::fs::read_dir(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/casbin-go/cases"
+        ))
+        .unwrap()
+        {
             let conf = std::fs::read_to_string(dir.unwrap().path().join("model.conf")).unwrap();
             let m = compile(&conf, 10, None).unwrap();
             assert_eq!(compile(&m.to_string(), 10, None).unwrap(), m, "{conf}");
@@ -697,7 +785,10 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         let err = |conf: String| compile(&conf, 10, None).unwrap_err();
         assert!(err(RBAC.replace("g = _, _", "g = _, _, (_, _)")).contains("role definition g"));
         assert!(err(RBAC.replace("m = g(", "m2 = r.sub == p.sub\nm = g(")).contains("single \"m\""));
-        assert!(err(RBAC.replace("p = sub, obj, act", "p = sub, obj, act\np2 = sub, obj")).contains("single \"p\""));
+        assert!(
+            err(RBAC.replace("p = sub, obj, act", "p = sub, obj, act\np2 = sub, obj"))
+                .contains("single \"p\"")
+        );
         assert!(
             err(RBAC.replace("e = some(where (p.eft == allow))", "e = max(p.eft)"))
                 .contains("policy effect")

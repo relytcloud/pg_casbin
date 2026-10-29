@@ -27,6 +27,6 @@ select p from casbin.get_policy('p', 'acl') p;
 select p->>'obj' as obj from casbin.get_policy('p', 'acl') p where p->>'sub' = 'alice';
 
 -- The compiled form is readable for debugging.
-select compiled ->> 'check' from casbin.model where name = 'acl';
+select compiled ->> 'expr' from casbin.model where name = 'acl';
 
 select casbin.drop_model('acl');

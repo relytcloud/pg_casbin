@@ -115,10 +115,6 @@ pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Model> {
     Some(serde_json::from_value(json.expect("compiled is not null").0).or_error())
 }
 
-pub fn exists(client: &SpiClient, name: &str) -> bool {
-    load_compiled(client, name).is_some()
-}
-
 /// Cached model for `name`; call inside `privileged`.
 pub fn model(name: &str) -> Rc<Loaded> {
     try_model(name).unwrap_or_else(|| error!("model \"{name}\" does not exist"))
@@ -131,7 +127,7 @@ pub fn try_model(name: &str) -> Option<Rc<Loaded>> {
         return Some(m);
     }
     let c = Spi::connect(|client| load_compiled(client, name))?;
-    let m = Rc::new(Loaded { check_sql: bind(&c.check, name), c, check: RefCell::new(None) });
+    let m = Rc::new(Loaded { check_sql: bind(&c.check(), name), c, check: RefCell::new(None) });
     MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
     Some(m)
 }
@@ -144,7 +140,7 @@ pub fn owner() -> pg_sys::Oid {
 
 pub struct Loaded {
     pub c: Model,
-    /// `c.check` for this model.
+    /// `c.check()` for this model.
     pub check_sql: String,
     check: RefCell<Option<Rc<OwnedPreparedStatement>>>,
 }

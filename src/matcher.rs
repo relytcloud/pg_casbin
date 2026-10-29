@@ -105,14 +105,6 @@ pub fn any_of(alternatives: &[Expr], c: &Model) -> Option<(Operand, Vec<Operand>
     Some((col?, values))
 }
 
-/// The arguments of a call of a role definition.
-pub fn role_args<'a>(e: &'a Expr, c: &Model) -> Option<&'a [Expr]> {
-    match e {
-        Expr::FnCall(f, _) if f.op_token.is_none() && c.role(f.name.as_str()).is_some() => Some(&f.args),
-        _ => None,
-    }
-}
-
 impl Translator<'_> {
     pub fn condition(&self, e: &Expr) -> Result<String, String> {
         self.typed(e, Ty::Bool)
@@ -123,15 +115,6 @@ impl Translator<'_> {
             Operand::R(i) => format!("${}", i + 1),
             Operand::P(i) => format!("p.v{i}"),
             Operand::Lit(s) => quote(s),
-        }
-    }
-
-    /// Condition on closure row `c` for the domain argument of a role check.
-    pub fn role_domain(&self, g: &str, dom: Option<&str>) -> String {
-        let d = dom.unwrap_or("''");
-        match self.m.wildcard(g) {
-            Some(w) => format!("c.dom in ({d}, {})", quote(w)),
-            None => format!("c.dom = {d}"),
         }
     }
 
@@ -198,7 +181,12 @@ impl Translator<'_> {
             }
             let (m, r) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
-            let (closure, dom) = (closure_leaf(MODEL_NAME, g), self.role_domain(g, dom.as_deref()));
+            let closure = closure_leaf(MODEL_NAME, g);
+            let d = dom.as_deref().unwrap_or("''");
+            let dom = match self.m.wildcard(g) {
+                Some(w) => format!("c.dom in ({d}, {})", quote(w)),
+                None => format!("c.dom = {d}"),
+            };
             // When one side does not depend on the rule, list what it reaches with an
             // uncorrelated subquery the planner turns into a join.
             let rule_bound = |a: &Expr| !matches!(operand(a, self.m), Some(Operand::R(_) | Operand::Lit(_)));
