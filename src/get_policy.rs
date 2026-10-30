@@ -2,8 +2,8 @@
 //! their `->> 'field'` / `@> '{...}'` filters by conditions on its columns.
 
 use crate::Error;
-use crate::catalog;
 use crate::hook::{Target, function_is};
+use crate::model::Model;
 use crate::pg::{OrPgError, Quote, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
@@ -33,7 +33,7 @@ pub(crate) unsafe fn replace_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<
     let args = PgList::<pg_sys::Node>::from_pg((*call).args);
     let ptype = text_const(args.get_ptr(0)?)?;
     let model = text_const(args.get_ptr(1)?)?;
-    let fields = catalog::fields(&model, &ptype)?;
+    let fields = Model::cached(&model)?.field_names(&ptype)?;
     let cols: Vec<String> = (0..fields.len()).map(|i| format!("v{i}")).collect();
     let keys: Vec<String> = fields.iter().map(|f| f.quoted()).collect();
     let sql = format!(

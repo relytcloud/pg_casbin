@@ -3,17 +3,20 @@
 //! by casbin.create_model/drop_model, which run as the extension owner (execute revoked
 //! from public).
 
-use crate::catalog;
 use crate::matcher::{self, Unescape};
 use crate::pg::OrPgError;
 use casbin::Model as _;
-use pgrx::JsonB;
+use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
-use pgrx::spi::SpiClient;
+use pgrx::spi::{OwnedPreparedStatement, SpiClient};
+use pgrx::{JsonB, PgBuiltInOids, PgOid};
 use serde::{Deserialize, Serialize};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
-pub const COMPILER_VERSION: i32 = 11;
+pub const COMPILER_VERSION: i32 = 12;
 
 /// Fields stored per rule, in columns v0..v5 of casbin.rule, as in Casbin's SQL adapters.
 pub const RULE_COLUMNS: usize = 6;
@@ -65,7 +68,7 @@ pub(crate) enum Error {
 /// [matchers]
 /// m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 /// ```
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct Model {
     // Config sections, in order r, p, g, e, m.
     /// `r`, request field names.
@@ -101,6 +104,11 @@ pub struct Model {
     pub max_hierarchy_level: i32,
     /// Role links in this domain apply in every domain.
     pub role_domain_wildcard: Option<String>,
+
+    // Per-backend state, not stored in casbin.model.
+    /// `check_sql()`, prepared on first `enforce()`.
+    #[serde(skip)]
+    prepared_check: PreparedStatement,
 }
 
 /// A role definition: `g = _, _` links a member to a role; `g = _, _, _` scopes the link to a
@@ -245,14 +253,66 @@ impl Model {
             name: name.to_owned(),
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
+            prepared_check: PreparedStatement::default(),
         };
         m.expr = m.enforce_expr()?;
         Ok(m)
     }
 
-    /// `select <expr>`, run by casbin.enforce() and inlined by the planner hook.
-    pub fn check(&self) -> String {
+    /// `select <expr>`, run by `enforce()` and inlined by the planner hook.
+    pub fn check_sql(&self) -> String {
         format!("select {}", self.expr)
+    }
+
+    /// Decides a request (fields $1..$n, none NULL) with the prepared `check_sql()`.
+    pub fn enforce(&self, request: &[&str]) -> bool {
+        Spi::connect(|client| {
+            let statement = self.prepared_check.0.get_or_init(|| {
+                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.request.len()];
+                client
+                    .prepare(self.check_sql().as_str(), &types)
+                    .or_pg_error()
+                    .keep()
+            });
+            let args: Vec<DatumWithOid> = request.iter().map(|v| (*v).into()).collect();
+            client
+                .select(statement, Some(1), &args)?
+                .first()
+                .get_one::<bool>()
+        })
+        .or_pg_error()
+        .unwrap_or(false)
+    }
+
+    /// The model `name` from this backend's cache, read from casbin.model on first use; None if
+    /// there is no such model.
+    pub fn cached(name: &str) -> Option<Rc<Model>> {
+        // clear models cache if stale
+        // Drops the cached models if casbin.model changed.
+        let _ = model_relid_and_owner();
+        if let Some(m) = MODELS.with(|m| m.borrow().get(name).cloned()) {
+            return Some(m);
+        }
+        let m: Model = Spi::connect(|client| {
+            let t = client
+                .select(
+                    "select compiled, compiler_version from casbin.model where name = $1",
+                    Some(1),
+                    &[name.into()],
+                )
+                .or_pg_error();
+            if t.is_empty() {
+                return None;
+            }
+            let (json, version) = t.first().get_two::<JsonB, i32>().or_pg_error();
+            (version == Some(COMPILER_VERSION))
+                .ok_or_else(|| crate::Error::OutdatedModel(name.to_owned()))
+                .or_pg_error();
+            Some(serde_json::from_value(json.expect("compiled is not null").0).or_pg_error())
+        })?;
+        let m = Rc::new(m);
+        MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
+        Some(m)
     }
 
     pub fn role(&self, gtype: &str) -> Option<RoleDefinition> {
@@ -336,6 +396,73 @@ fn check_name(name: &str) -> Result<(), crate::Error> {
     valid.ok_or_else(|| crate::Error::InvalidModelName(name.to_owned()))
 }
 
+/// A statement prepared on first use in this backend; not part of a model's value.
+#[derive(Default)]
+struct PreparedStatement(OnceCell<OwnedPreparedStatement>);
+
+impl fmt::Debug for PreparedStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PreparedStatement")
+    }
+}
+
+impl PartialEq for PreparedStatement {
+    fn eq(&self, _: &PreparedStatement) -> bool {
+        true
+    }
+}
+
+thread_local! {
+    /// casbin.model's oid and owner; InvalidOid until read, and again once casbin.model changes,
+    /// when `MODELS` is dropped at the next access as well.
+    static CATALOG: Cell<(pg_sys::Oid, pg_sys::Oid)> =
+        const { Cell::new((pg_sys::InvalidOid, pg_sys::InvalidOid)) };
+    static MODELS: RefCell<HashMap<String, Rc<Model>>> = RefCell::new(HashMap::new());
+}
+
+unsafe extern "C-unwind" fn on_relcache(_arg: pg_sys::Datum, relid: pg_sys::Oid) {
+    if relid == pg_sys::InvalidOid || CATALOG.with(|cell| cell.get().0 == relid) {
+        CATALOG.take();
+    }
+}
+
+/// Clears this backend's cached models when casbin.model changes; see `invalidate_model_relcache`.
+pub fn register_invalidation() {
+    unsafe { pg_sys::CacheRegisterRelcacheCallback(Some(on_relcache), pg_sys::Datum::from(0)) }
+}
+
+/// Makes every backend drop its cached models at its next access.
+fn invalidate_model_relcache() {
+    unsafe { pg_sys::CacheInvalidateRelcacheByRelid(model_relid_and_owner().0) }
+}
+
+/// (relid, owner) of relation `casbin.model`, read on first call and again after it changes,
+/// which also drops the cached models.
+pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
+    let catalog = CATALOG.get();
+    if catalog.0 != pg_sys::InvalidOid {
+        catalog
+    } else {
+        MODELS.with(|m| m.borrow_mut().clear());
+        let (relid, owner) = Spi::connect(|c| {
+            c.select(
+                "select oid, relowner from pg_catalog.pg_class where oid = 'casbin.model'::pg_catalog.regclass",
+                Some(1),
+                &[],
+            )?
+            .first()
+            .get_two::<pg_sys::Oid, pg_sys::Oid>()
+        })
+        .or_pg_error();
+        let catalog = (
+            relid.expect("casbin.model exists"),
+            owner.expect("casbin.model has an owner"),
+        );
+        CATALOG.set(catalog);
+        catalog
+    }
+}
+
 /// Runs each statement.
 fn run(client: &mut SpiClient, sqls: impl IntoIterator<Item = String>) {
     for sql in sqls {
@@ -346,9 +473,9 @@ fn run(client: &mut SpiClient, sqls: impl IntoIterator<Item = String>) {
 /// Parses and compiles a Casbin model; creates its rule/closure partitions, indexes,
 /// statistics and triggers. Matchers are parsed by casbin-rs and translated to SQL: `&&`,
 /// `||`, `!`, comparisons and `in` on r/p fields and literals, role calls (g, g2, ...),
-/// keyMatch, and keyMatch2..5, regexMatch, globMatch, ipMatch (via casbin.casbin_match). All five
-/// Casbin effects are supported, ordered as in casbin-go. Only policy type p is enforced; p2,
-/// p3, ... are stored. eval(), attribute access, role-name matching functions and conditional
+/// keyMatch, and keyMatch2..5, regexMatch, globMatch, ipMatch (evaluated by casbin-rs through
+/// SQL functions such as casbin.key_match2). All five Casbin effects are supported, ordered as in
+/// casbin-go. Only policy type p is enforced; p2, p3, ... are stored. eval(), attribute access, role-name matching functions and conditional
 /// role links are rejected.
 /// max_hierarchy_level: role links followed at most, as in casbin-go.
 /// role_domain_wildcard: role links in this domain apply in every domain, like Casbin with a
@@ -385,7 +512,7 @@ fn create_model(
         run(client, c.create_sql_iter());
         run(client, c.create_index_sql_iter());
     });
-    catalog::invalidate();
+    invalidate_model_relcache();
 }
 
 /// Drops a model and all of its rules.
@@ -406,7 +533,7 @@ fn drop_model(model: &str) {
             .or_pg_error();
         run(client, Model::drop_sql_iter(model));
     });
-    catalog::invalidate();
+    invalidate_model_relcache();
 }
 
 #[cfg(test)]

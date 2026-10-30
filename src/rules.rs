@@ -6,8 +6,7 @@
 //! (casbin.role_closure for has_link).
 
 use crate::Error;
-use crate::catalog;
-use crate::model::{Effect, RULE_COLUMNS, rule_columns};
+use crate::model::{Effect, Model, RULE_COLUMNS, rule_columns};
 use crate::pg::OrPgError;
 use pgrx::FromDatum;
 use pgrx::array::RawArray;
@@ -94,10 +93,9 @@ fn rule_changed<'a>(
 /// `changed` holds the rule types a statement changed and its transition tables; only the closure
 /// rows those changes can affect are recomputed. None rebuilds everything.
 fn refresh(client: &mut SpiClient, model: &str, changed: Option<(&[String], &[&str])>) {
-    let Some(loaded) = catalog::try_model(model) else {
+    let Some(c) = Model::cached(model) else {
         return;
     };
-    let c = &loaded.c;
     let key = format!("pg_casbin:{model}");
     client
         .update(
@@ -175,10 +173,12 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
 
 /// The arity of `model`'s rule type `ptype`, which must be of the given kind.
 fn arity(model: &str, ptype: &str, kind: Kind) -> usize {
-    let loaded = crate::pg::privileged(|| catalog::model(model));
-    let is_role = loaded.c.role(ptype).is_some();
+    let m = crate::pg::privileged(|| Model::cached(model))
+        .ok_or_else(|| Error::ModelNotFound(model.to_owned()))
+        .or_pg_error();
+    let is_role = m.role(ptype).is_some();
     let names = || (model.to_owned(), ptype.to_owned());
-    match loaded.c.arity(ptype) {
+    match m.arity(ptype) {
         Some(n) if is_role == (kind == Kind::Role) => Ok(n),
         Some(_) if is_role => {
             let (model, ptype) = names();
@@ -591,7 +591,7 @@ fn has_role(
 /// not exist. Used by get_policy/get_role to key rules by name.
 #[pg_extern(stable)]
 fn field_names(ptype: &str, model: default!(&str, "'default'")) -> Option<Vec<String>> {
-    catalog::fields(model, ptype)
+    Model::cached(model)?.field_names(ptype)
 }
 
 /// HasLink: member reaches role directly or through other roles (in domain dom).
@@ -607,18 +607,20 @@ fn has_link(
     if member == role {
         return true;
     }
-    let m = catalog::model(model);
-    m.c.role(gtype)
+    let m = Model::cached(model)
+        .ok_or_else(|| Error::ModelNotFound(model.to_owned()))
+        .or_pg_error();
+    m.role(gtype)
         .ok_or_else(|| Error::UnknownRoleDefinition {
             model: model.to_owned(),
             gtype: gtype.to_owned(),
         })
         .or_pg_error();
-    let wildcard = m.c.wildcard(gtype).unwrap_or(dom);
+    let wildcard = m.wildcard(gtype).unwrap_or(dom);
     Spi::connect(|client| {
         client
             .select(
-                m.c.has_link_sql(gtype).as_str(),
+                m.has_link_sql(gtype).as_str(),
                 None,
                 &[member.into(), role.into(), dom.into(), wildcard.into()],
             )?

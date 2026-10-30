@@ -456,8 +456,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn assert_closure_matches_rebuild(model: &str, step: &str) {
         let maintained = closure_rows(model);
         Spi::connect_mut(|client| {
-            let loaded = crate::catalog::try_model(model).unwrap();
-            let m = &loaded.c;
+            let m = crate::model::Model::cached(model).unwrap();
             for (g, _) in m.role_types() {
                 for sql in m.closure_rebuild_sql_iter(&g) {
                     client.update(sql.as_str(), None, &[]).unwrap();
@@ -554,6 +553,53 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn unused_rule_fields_must_stay_empty() {
         setup("unused", RBAC, "g, alice, reader");
         Spi::run("insert into casbin.rule_unused__g (ptype, v0, v1, v2) values ('g', 'bob', 'reader', 'x')").unwrap();
+    }
+
+    /// A request from a column is inlined as its elements, from any lower bound; NULL and NULL
+    /// fields deny as the function call does.
+    #[pg_test]
+    fn enforce_inlines_requests_from_columns() {
+        setup("cols", RBAC, "p, reader, data, read\ng, alice, reader");
+        Spi::run("create table cols_requests (id int, r text[])").unwrap();
+        Spi::run(
+            "insert into cols_requests values \
+             (1, array['alice', 'data', 'read']), (2, array['bob', 'data', 'read']), \
+             (3, array['alice', null, 'read']), (4, null), \
+             (5, '[0:2]={alice,data,read}')",
+        )
+        .unwrap();
+        let decisions = |model: &str| {
+            texts(&format!(
+                "select id || ':' || casbin.enforce(r, {model}) from cols_requests order by id"
+            ))
+        };
+        let inlined = decisions("'cols'");
+        assert_eq!(inlined, decisions("'cols' || ''"));
+        assert_eq!(
+            inlined,
+            ["1:true", "2:false", "3:false", "4:false", "5:true"]
+        );
+        let plan = texts(
+            "explain (costs off) select id from cols_requests where casbin.enforce(r, 'cols')",
+        )
+        .join("\n");
+        assert!(plan.contains("rule_cols__p"), "{plan}");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "a request must be a one-dimensional array")]
+    fn enforce_rejects_multidimensional_requests() {
+        setup("cols2d", RBAC, "p, reader, data, read");
+        texts("select casbin.enforce(array[['alice', 'data', 'read']], 'cols2d' || '')::text");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "expects 3 request fields, got 2")]
+    fn enforce_inlined_from_column_rejects_wrong_length() {
+        setup("colsx", RBAC, "p, reader, data, read");
+        Spi::run("create table colsx_requests (r text[])").unwrap();
+        Spi::run("insert into colsx_requests values (array['alice', 'data'])").unwrap();
+        texts("select casbin.enforce(r, 'colsx')::text from colsx_requests");
     }
 
     #[pg_test]
@@ -822,6 +868,22 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             ACL.replace("r.obj == p.obj", "myFunc(r.obj, p.obj)")
         ))
         .unwrap();
+    }
+
+    /// Re-creating a model under the same name replaces this backend's cached copy.
+    #[pg_test]
+    fn recreated_model_replaces_cached_one() {
+        setup("swap", ACL, "p, alice, data, read");
+        assert!(pg_enforce("swap", &["alice", "data", "read"]));
+        Spi::run("select casbin.drop_model('swap')").unwrap();
+        setup(
+            "swap",
+            RBAC,
+            "p, reader, data, read\ng, alice, reader\ng, bob, writer",
+        );
+        // The ACL model would deny alice (no rule of her own); RBAC allows her role's rule.
+        assert!(pg_enforce("swap", &["alice", "data", "read"]));
+        assert!(!pg_enforce("swap", &["bob", "data", "read"]));
     }
 
     #[pg_test]

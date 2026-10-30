@@ -11,7 +11,6 @@
 
 use pgrx::prelude::*;
 
-mod catalog;
 mod ddl;
 mod decision;
 mod enforce;
@@ -43,6 +42,8 @@ pub(crate) enum Error {
     Config { name: String, source: model::Error },
 
     // Requests and rules.
+    #[error("a request must be a one-dimensional array")]
+    MultidimensionalRequest,
     #[error("model \"{model}\" expects {expected} request fields, got {got}")]
     RequestFields {
         model: String,
@@ -80,8 +81,6 @@ pub(crate) enum Error {
     RulesArrayDimensions,
     #[error("rule has no field \"{key}\"; its fields are: {}", fields.join(", "))]
     UnknownRuleField { key: String, fields: Vec<String> },
-    #[error("unknown Casbin function {0}")]
-    UnknownCasbinFunction(String),
 }
 
 /// Postgres helpers.
@@ -133,7 +132,7 @@ pub(crate) mod pg {
     /// Runs `f` as the extension owner with a fixed search_path, so callers need no
     /// privileges on casbin tables and cannot redirect name resolution.
     pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
-        let owner = crate::catalog::owner();
+        let (_, owner) = crate::model::model_relid_and_owner();
         unsafe {
             let (mut uid, mut ctx) = (pg_sys::InvalidOid, 0);
             pg_sys::GetUserIdAndSecContext(&mut uid, &mut ctx);
@@ -176,7 +175,7 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
-    catalog::register_invalidation();
+    model::register_invalidation();
     hook::register();
 }
 

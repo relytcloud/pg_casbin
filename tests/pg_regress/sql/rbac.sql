@@ -29,18 +29,26 @@ select casbin.remove_policy(array['nobody', 'data', 'read'], model => 'rbac');
 select p from casbin.get_policy('p', model => 'rbac') p where p->>'obj' = 'data' and p->>'act' <> 'delete';
 select r from casbin.get_role('g', model => 'rbac') r where r->>'member' = 'alice';
 
--- The requests from Casbin's documentation.
+-- Calls that cannot be inlined into the query run per row, with a NOTICE saying why.
+set client_min_messages = notice;
+
+-- The requests from Casbin's documentation; requests from a column are inlined, so no NOTICE.
 select r, casbin.enforce(r, 'rbac')
 from (values (array['alice', 'data', 'read']),
              (array['alice', 'data', 'write']),
              (array['alice', 'data', 'delete']),
              (array['bob', 'data', 'write'])) v(r);
 
+-- A model chosen at run time cannot be inlined.
+select casbin.enforce(array['alice', 'data', 'read'], 'rb' || 'ac');
+reset client_min_messages;
+
 -- Rules that apply to alice through her roles.
 select p from casbin.get_policy('p', 'rbac') p where casbin.has_link('alice', p->>'sub', model => 'rbac');
 
 -- "The most relevant rows alice may write", restricted to two datasets (v stands in for a
--- vector embedding).
+-- vector embedding). ARRAY[...] with a column is inlined as a join, so no NOTICE.
+set client_min_messages = notice;
 create table vec (datasource_id text, dataset_id text, v float8);
 insert into vec values ('data', 'ds1', 0.1), ('data', 'ds2', 0.2), ('logs', 'ds1', 0.3), ('data', 'ds3', 0.4);
 explain (costs off)
@@ -55,6 +63,7 @@ where casbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
 order by abs(vec.v - 0.15)
 limit 50;
 drop table vec;
+reset client_min_messages;
 
 -- Casbin adapters write to the model's partition directly; the role closure follows.
 insert into casbin.rule_rbac (ptype, v0, v1) values ('g', 'dave', 'cathy');

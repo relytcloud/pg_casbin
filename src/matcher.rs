@@ -2,18 +2,8 @@
 
 use crate::model::Model;
 use crate::pg::Quote;
+use pgrx::pg_extern;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
-
-/// Casbin built-ins evaluated by casbin.casbin_match, i.e. by casbin-rs itself.
-pub const BUILTINS: &[&str] = &[
-    "keyMatch2",
-    "keyMatch3",
-    "keyMatch4",
-    "keyMatch5",
-    "regexMatch",
-    "globMatch",
-    "ipMatch",
-];
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
 /// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
@@ -337,19 +327,52 @@ impl Deparse for FnCallExpr {
                     Ty::Bool,
                 ))
             }
-            (f, 2) if BUILTINS.contains(&f) => Ok(Sql::new(
-                format!(
-                    "casbin.casbin_match({}, {}, {})",
-                    f.quoted(),
-                    text(0)?,
-                    text(1)?
-                ),
-                Ty::Bool,
-            )),
+            // Built-ins without a native SQL form call casbin-rs through the SQL function named
+            // after them in snake case (see `builtins!`): keyMatch2 is casbin.key_match2.
+            (
+                f @ ("keyMatch2" | "keyMatch3" | "keyMatch4" | "keyMatch5" | "regexMatch"
+                | "globMatch" | "ipMatch"),
+                2,
+            ) => {
+                let function = f.chars().fold(String::from("casbin."), |mut function, c| {
+                    if c.is_ascii_uppercase() {
+                        function.push('_');
+                    }
+                    function.push(c.to_ascii_lowercase());
+                    function
+                });
+                Ok(Sql::new(
+                    format!("{function}({}, {})", text(0)?, text(1)?),
+                    Ty::Bool,
+                ))
+            }
             _ => Err(Error::UnsupportedFunction(name.to_owned())),
         }
     }
 }
+
+/// Defines a SQL function per Casbin built-in, evaluated by casbin-rs's function of the same
+/// name. Matchers translate keyMatch to SQL instead, so it can use indexes.
+macro_rules! builtins {
+    ($($function:ident),* $(,)?) => {$(
+        #[doc = concat!("casbin-rs's `", stringify!($function), "(key, pattern)`.")]
+        #[pg_extern(immutable, parallel_safe)]
+        fn $function(key: &str, pattern: &str) -> bool {
+            casbin::function_map::$function(key, pattern)
+        }
+    )*};
+}
+
+builtins!(
+    key_match,
+    key_match2,
+    key_match3,
+    key_match4,
+    key_match5,
+    regex_match,
+    glob_match,
+    ip_match,
+);
 
 /// Undoes casbin-rs's `r.x` -> `r_x` rewriting, for error messages and config text.
 pub trait Unescape {

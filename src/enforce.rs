@@ -2,14 +2,15 @@
 //! Callers need no privileges on the rule tables.
 
 use crate::Error;
-use crate::catalog;
 use crate::hook::function_is;
-use crate::pg::{OrPgError, is_node, text_const};
+use crate::model::Model;
+use crate::pg::{OrPgError, Quote, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, PgList};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 pub(crate) unsafe fn enforce_call(node: *mut pg_sys::Node) -> Option<*mut pg_sys::FuncExpr> {
     let call = node as *mut pg_sys::FuncExpr;
@@ -17,27 +18,73 @@ pub(crate) unsafe fn enforce_call(node: *mut pg_sys::Node) -> Option<*mut pg_sys
         .then_some(call)
 }
 
-/// Replaces casbin.enforce(request, 'model') by the model's decision expression.
-pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+/// Why a casbin.enforce() call is left to run as a function call.
+#[derive(Debug, thiserror::Error)]
+enum NotInlined {
+    #[error("the model argument is not a text constant")]
+    ModelNotConstant,
+    #[error("model \"{0}\" does not exist")]
+    ModelNotFound(String),
+    #[error("model \"{model}\" expects {expected} request fields, got {got}")]
+    RequestFields {
+        model: String,
+        expected: usize,
+        got: usize,
+    },
+    #[error("the request calls a volatile function")]
+    VolatileRequest,
+}
+
+/// An inlinable casbin.enforce() call: its model, an expression per request field, and for a
+/// request that is neither ARRAY[...] nor a constant array, a guard sending arrays of another
+/// shape (or NULL) to the function itself.
+struct Inlinable {
+    model: Rc<Model>,
+    fields: Vec<*mut pg_sys::Node>,
+    guard: Option<*mut pg_sys::Node>,
+}
+
+/// The target list expressions of `sql`, a SELECT with parameters of `types`.
+unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
+    let sql = CString::new(sql).expect("no NUL in SQL");
+    let sql = pg_sys::pstrdup(sql.as_ptr());
+    let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql))
+        .get_ptr(0)
+        .expect("one statement");
+    let q = pg_sys::parse_analyze_fixedparams(
+        raw,
+        sql,
+        types.as_ptr(),
+        types.len() as c_int,
+        null_mut(),
+    );
+    PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList)
+        .iter_ptr()
+        .map(|entry| (*entry).expr.cast())
+        .collect()
+}
+
+unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined> {
     let args = PgList::<pg_sys::Node>::from_pg((*call).args);
-    let model = text_const(args.get_ptr(1)?)?;
-    // The request expressions: an ARRAY[...] constructor or a constant array.
-    let node = args.get_ptr(0)?;
-    let elems: Vec<*mut pg_sys::Node> = if is_node(node, NodeTag::T_ArrayExpr) {
-        let arr = node as *mut pg_sys::ArrayExpr;
-        if (*arr).multidims {
-            return None;
-        }
-        PgList::<pg_sys::Node>::from_pg((*arr).elements)
-            .iter_ptr()
-            .collect()
-    } else {
-        if !is_node(node, NodeTag::T_Const) || (*(node as *mut pg_sys::Const)).constisnull {
-            return None;
-        }
+    let name = args
+        .get_ptr(1)
+        .and_then(|node| text_const(node))
+        .ok_or(NotInlined::ModelNotConstant)?;
+    let model = Model::cached(&name).ok_or_else(|| NotInlined::ModelNotFound(name.clone()))?;
+    let arity = model.request.len();
+    let request = args.get_ptr(0).expect("enforce takes a request");
+    let is_const = is_node(request, NodeTag::T_Const);
+    let (fields, guard): (Vec<*mut pg_sys::Node>, _) = if is_node(request, NodeTag::T_ArrayExpr)
+        && !(*(request as *mut pg_sys::ArrayExpr)).multidims
+    {
+        let elements =
+            PgList::<pg_sys::Node>::from_pg((*(request as *mut pg_sys::ArrayExpr)).elements);
+        (elements.iter_ptr().collect(), None)
+    } else if is_const && !(*(request as *mut pg_sys::Const)).constisnull {
         let values =
-            Vec::<Option<String>>::from_datum((*(node as *mut pg_sys::Const)).constvalue, false)?;
-        values
+            Vec::<Option<String>>::from_datum((*(request as *mut pg_sys::Const)).constvalue, false)
+                .expect("a text[] constant");
+        let fields = values
             .into_iter()
             .map(|v| {
                 let (datum, null) = match v.and_then(String::into_datum) {
@@ -55,27 +102,81 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
                 )
                 .cast()
             })
-            .collect()
+            .collect();
+        (fields, None)
+    } else {
+        // Any other text[] expression E: its n elements, from whatever lower bound. The guard
+        // passes other shapes and NULL to casbin.enforce(E) itself, which raises their error or
+        // returns false; cheaper conditions may already deny such a request first.
+        if pg_sys::contain_volatile_functions(request) {
+            return Err(NotInlined::VolatileRequest);
+        }
+        let fields = (0..arity)
+            .map(|k| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let model_name = model.name.quoted();
+        let sql = format!(
+            "SELECT {fields}, CASE
+                WHEN pg_catalog.array_ndims($1) OPERATOR(pg_catalog.=) 1
+                AND pg_catalog.cardinality($1) OPERATOR(pg_catalog.=) {arity}
+                THEN true
+                ELSE casbin.enforce($1, {model_name})
+            END"
+        );
+        let mut sub = Substitution {
+            elems: &[request],
+            depth: 0,
+        };
+        let sub = &mut sub as *mut Substitution as *mut c_void;
+        let mut exprs: Vec<*mut pg_sys::Node> = parse_select(&sql, &[pg_sys::TEXTARRAYOID])
+            .into_iter()
+            .map(|e| substitute(e, sub))
+            .collect();
+        let guard = exprs.pop();
+        (exprs, guard)
     };
-    let m = catalog::try_model(&model)?;
-    if elems.len() != m.c.request.len()
-        || elems.iter().any(|e| pg_sys::contain_volatile_functions(*e))
-    {
-        return None;
+    if fields.len() != arity {
+        return Err(NotInlined::RequestFields {
+            model: name,
+            expected: arity,
+            got: fields.len(),
+        });
     }
-    let sql = CString::new(m.c.check()).expect("no NUL in SQL");
-    let sql = pg_sys::pstrdup(sql.as_ptr());
-    let types = vec![pg_sys::TEXTOID; elems.len()];
-    let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql)).get_ptr(0)?;
-    let q = pg_sys::parse_analyze_fixedparams(
-        raw,
-        sql,
-        types.as_ptr(),
-        types.len() as c_int,
-        null_mut(),
-    );
-    let expr = (*PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList).get_ptr(0)?).expr
-        as *mut pg_sys::Node;
+    if fields
+        .iter()
+        .any(|e| pg_sys::contain_volatile_functions(*e))
+    {
+        return Err(NotInlined::VolatileRequest);
+    }
+    Ok(Inlinable {
+        model,
+        fields,
+        guard,
+    })
+}
+
+/// Replaces casbin.enforce(request, 'model') by the model's decision expression, so the planner
+/// can join it with the rest of the query. A call that cannot be inlined is left as is and runs as
+/// a function call per row, with a NOTICE saying why.
+pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+    let Inlinable {
+        model,
+        fields,
+        guard,
+    } = inlinable(call)
+        .inspect_err(|reason| {
+            // The fallback reports a missing model or wrong request as an error itself.
+            if !matches!(
+                reason,
+                NotInlined::ModelNotFound(_) | NotInlined::RequestFields { .. }
+            ) {
+                notice!("casbin.enforce() is not inlined, so it runs per row: {reason}");
+            }
+        })
+        .ok()?;
+    let types = vec![pg_sys::TEXTOID; fields.len()];
+    let expr = parse_select(&model.check_sql(), &types)[0];
     // Rule tables read by the inserted subqueries are checked as the extension owner, as
     // casbin.enforce() itself reads them.
     unsafe extern "C-unwind" fn check_as_owner(
@@ -94,16 +195,19 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
         }
         pg_sys::expression_tree_walker_impl(node, Some(check_as_owner), owner)
     }
-    let mut owner = catalog::owner();
+    let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, &mut owner as *mut Oid as *mut c_void);
     let mut sub = Substitution {
-        elems: &elems,
+        elems: &fields,
         depth: 0,
     };
     let expr = substitute(expr, &mut sub as *mut Substitution as *mut c_void);
     // enforce() is false, never NULL, when a request field is NULL.
     let mut conds = PgList::<pg_sys::Node>::new();
-    for e in &elems {
+    if let Some(guard) = guard {
+        conds.push(guard);
+    }
+    for e in &fields {
         if is_node(*e, NodeTag::T_Const) && !(*(*e as *mut pg_sys::Const)).constisnull {
             continue;
         }
@@ -159,8 +263,9 @@ unsafe extern "C-unwind" fn substitute(
 }
 
 /// Casbin's enforce(): `request` follows request_definition order; a NULL field yields false.
-/// With a constant model, the planner hook inlines the model's decision expression instead
-/// (expr in casbin.model), so the planner can join it with the rest of the query.
+/// Usually the planner hook inlines the model's decision expression in place of this call (see
+/// `rewrite_enforce`), so the planner can join it with the rest of the query. This function is
+/// the fallback for calls it cannot inline, e.g. with a non-constant model; it runs per row.
 ///   where casbin.enforce(array[$sub, ds.id, 'read'])
 ///   where casbin.enforce(array[$sub, $dom, ds.id, 'read'], 'docs')
 #[pg_extern(stable, parallel_safe, cost = 1000)]
@@ -168,35 +273,33 @@ fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default
     let (Some(request), Some(model)) = (request, model) else {
         return false;
     };
-    let vals: Option<Vec<&str>> = request.iter().collect();
-    let Some(vals) = vals else { return false };
+    let array = request.into_array_type();
+    // SAFETY: `array` is the detoasted argument, valid for this call.
+    let (ndim, values) = unsafe {
+        (
+            (*array).ndim,
+            Vec::<Option<String>>::from_datum(pg_sys::Datum::from(array), false),
+        )
+    };
+    (ndim <= 1)
+        .ok_or(Error::MultidimensionalRequest)
+        .or_pg_error();
+    let Some(Some(values)) = values.map(|values| values.into_iter().collect::<Option<Vec<_>>>())
+    else {
+        return false;
+    };
+    let vals: Vec<&str> = values.iter().map(String::as_str).collect();
     crate::pg::privileged(|| {
-        let m = catalog::model(model);
-        (vals.len() == m.c.request.len())
+        let m = Model::cached(model)
+            .ok_or_else(|| Error::ModelNotFound(model.to_owned()))
+            .or_pg_error();
+        (vals.len() == m.request.len())
             .ok_or_else(|| Error::RequestFields {
                 model: model.to_owned(),
-                expected: m.c.request.len(),
+                expected: m.request.len(),
                 got: vals.len(),
             })
             .or_pg_error();
-        m.check(&vals)
+        m.enforce(&vals)
     })
-}
-
-/// Casbin's built-in matching functions, evaluated by casbin-rs; compiled matchers call it for
-/// built-ins without a native SQL form.
-#[pg_extern(immutable, parallel_safe)]
-fn casbin_match(function: &str, key: &str, pattern: &str) -> bool {
-    use casbin::function_map::*;
-    match function {
-        "keyMatch" => key_match(key, pattern),
-        "keyMatch2" => key_match2(key, pattern),
-        "keyMatch3" => key_match3(key, pattern),
-        "keyMatch4" => key_match4(key, pattern),
-        "keyMatch5" => key_match5(key, pattern),
-        "regexMatch" => regex_match(key, pattern),
-        "globMatch" => glob_match(key, pattern),
-        "ipMatch" => ip_match(key, pattern),
-        _ => Err(Error::UnknownCasbinFunction(function.to_owned())).or_pg_error(),
-    }
 }
