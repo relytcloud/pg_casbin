@@ -39,7 +39,7 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
         values
             .into_iter()
             .map(|v| {
-                let (datum, null) = match v.and_then(|v| v.into_datum()) {
+                let (datum, null) = match v.and_then(String::into_datum) {
                     Some(d) => (d, false),
                     None => (pg_sys::Datum::from(0usize), true),
                 };

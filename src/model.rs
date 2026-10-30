@@ -121,10 +121,10 @@ impl RoleDefinition {
 }
 
 /// Parses a role definition's value, e.g. `_, _`; the caller names the definition in errors.
-impl TryFrom<&str> for RoleDefinition {
-    type Error = ();
+impl std::str::FromStr for RoleDefinition {
+    type Err = ();
 
-    fn try_from(value: &str) -> Result<RoleDefinition, ()> {
+    fn from_str(value: &str) -> Result<RoleDefinition, ()> {
         match value.split(',').map(str::trim).collect::<Vec<_>>()[..] {
             ["_", "_"] => Ok(RoleDefinition::Grouping),
             ["_", "_", "_"] => Ok(RoleDefinition::GroupingWithDomain),
@@ -191,10 +191,12 @@ impl Model {
                 (0..d.len()).map(move |i| {
                     let g = key("g", i);
                     let value = d[&g].value.as_str();
-                    RoleDefinition::try_from(value).map_err(|()| Error::UnsupportedRoleDefinition {
-                        name: g,
-                        value: value.to_owned(),
-                    })
+                    value
+                        .parse::<RoleDefinition>()
+                        .map_err(|()| Error::UnsupportedRoleDefinition {
+                            name: g,
+                            value: value.to_owned(),
+                        })
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -260,7 +262,7 @@ impl Model {
                 self.role(g)?
                     .fields()
                     .iter()
-                    .map(|f| f.to_string())
+                    .map(ToString::to_string)
                     .collect(),
             ),
         }
@@ -546,7 +548,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             sec.into(),
             key.into(),
             value.into(),
-            tokens.iter().map(|t| t.to_string()).collect(),
+            tokens.iter().map(ToString::to_string).collect(),
         )
     }
 

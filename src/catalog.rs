@@ -110,14 +110,13 @@ impl Loaded {
     pub fn check(&self, request: &[&str]) -> bool {
         Spi::connect(|client| {
             let stmt = self.check.borrow().clone();
-            let stmt = match stmt {
-                Some(s) => s,
-                None => {
-                    let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.c.request.len()];
-                    let s = Rc::new(client.prepare(self.c.check().as_str(), &types)?.keep());
-                    *self.check.borrow_mut() = Some(s.clone());
-                    s
-                }
+            let stmt = if let Some(s) = stmt {
+                s
+            } else {
+                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.c.request.len()];
+                let s = Rc::new(client.prepare(self.c.check().as_str(), &types)?.keep());
+                *self.check.borrow_mut() = Some(s.clone());
+                s
             };
             let args: Vec<DatumWithOid> = request.iter().map(|v| (*v).into()).collect();
             client

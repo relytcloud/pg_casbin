@@ -34,7 +34,7 @@ fn rule_changed<'a>(
         trigger.old_transition_table_name(),
     ]
     .into_iter()
-    .filter_map(|t| t.or_pg_error())
+    .filter_map(OrPgError::or_pg_error)
     .collect();
     crate::pg::Spi::privileged_connect_mut(|client| {
         if tables.is_empty() {

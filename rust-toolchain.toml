@@ -1,3 +1,4 @@
 [toolchain]
 # Nightly for gen blocks (#![feature(gen_blocks)]).
 channel = "nightly"
+components = ["clippy", "rustfmt"]

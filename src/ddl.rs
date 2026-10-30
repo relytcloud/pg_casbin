@@ -53,17 +53,17 @@ impl Model {
                 let rule_leaf = self.rule_leaf_name(&ptype);
                 // Fields the rule type does not define stay '', as Casbin's adapters store them.
                 let arity = self.arity(&ptype).expect("listed rule type");
-                let unused_fields = (arity < RULE_COLUMNS)
-                    .then(|| {
-                        let empty = (arity..RULE_COLUMNS)
-                            .map(|i| format!("v{i} = ''"))
-                            .collect::<Vec<_>>();
-                        format!(
-                            "(CONSTRAINT unused_fields_empty CHECK ({}))",
-                            empty.join(" AND ")
-                        )
-                    })
-                    .unwrap_or_default();
+                let unused_fields = if arity < RULE_COLUMNS {
+                    let empty = (arity..RULE_COLUMNS)
+                        .map(|i| format!("v{i} = ''"))
+                        .collect::<Vec<_>>();
+                    format!(
+                        "(CONSTRAINT unused_fields_empty CHECK ({}))",
+                        empty.join(" AND ")
+                    )
+                } else {
+                    String::new()
+                };
                 let ptype = ptype.quoted();
                 yield format!(
                     "CREATE TABLE {rule_leaf}
@@ -112,10 +112,10 @@ impl Model {
                 let root = matcher::parse(&self.matcher).expect("compiled matcher parses");
                 let mut cols: Vec<usize> = vec![];
                 let mut add = |o: Option<Operand>| {
-                    if let Some(Operand::P(i)) = o {
-                        if !cols.contains(&i) {
-                            cols.push(i);
-                        }
+                    if let Some(Operand::P(i)) = o
+                        && !cols.contains(&i)
+                    {
+                        cols.push(i);
                     }
                 };
                 let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
@@ -129,12 +129,11 @@ impl Model {
                             add(r);
                         }
                     }
-                    if let Expr::Or(xs, _) = e {
-                        if let Some((col, values)) = self.any_of(xs) {
-                            if values.iter().any(|v| matches!(v, Operand::R(_))) {
-                                add(Some(col));
-                            }
-                        }
+                    if let Expr::Or(xs, _) = e
+                        && let Some((col, values)) = self.any_of(xs)
+                        && values.iter().any(|v| matches!(v, Operand::R(_)))
+                    {
+                        add(Some(col));
                     }
                     let role_args = match e {
                         Expr::FnCall(f, _)

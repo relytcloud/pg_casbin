@@ -127,16 +127,16 @@ unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> 
         rewrite_query(node.cast(), &ctx.targets);
         return node;
     }
-    if let Some(call) = enforce_call(node) {
-        if let Some(new) = rewrite_enforce(call) {
-            ctx.sublinks = true;
-            return new;
-        }
+    if let Some(call) = enforce_call(node)
+        && let Some(new) = rewrite_enforce(call)
+    {
+        ctx.sublinks = true;
+        return new;
     }
-    if is_node(node, NodeTag::T_OpExpr) {
-        if let Some(new) = rewrite_op(node.cast(), &ctx.targets) {
-            return new;
-        }
+    if is_node(node, NodeTag::T_OpExpr)
+        && let Some(new) = rewrite_op(node.cast(), &ctx.targets)
+    {
+        return new;
     }
     pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx)
 }

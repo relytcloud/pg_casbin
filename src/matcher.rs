@@ -140,10 +140,11 @@ impl Model {
             (None, Vec::with_capacity(alternatives.len())),
             |(col, mut values), alt| {
                 let (l, r) = equality(alt)?;
-                let (p, v) = match (self.resolve(l)?, self.resolve(r)?) {
-                    (p @ Operand::P(_), v @ (Operand::R(_) | Operand::Lit(_)))
-                    | (v @ (Operand::R(_) | Operand::Lit(_)), p @ Operand::P(_)) => (p, v),
-                    _ => return None,
+                let ((p @ Operand::P(_), v @ (Operand::R(_) | Operand::Lit(_)))
+                | (v @ (Operand::R(_) | Operand::Lit(_)), p @ Operand::P(_))) =
+                    (self.resolve(l)?, self.resolve(r)?)
+                else {
+                    return None;
                 };
                 if col.as_ref().is_some_and(|c| *c != p) {
                     return None;

@@ -221,7 +221,7 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         setup_with(name, conf, policy, wildcard);
         let e = casbin(conf, policy, wildcard.is_some());
         let allowed = |req: Vec<String>| e.enforce(req).unwrap();
-        let owned = |req: &[&str]| -> Vec<String> { req.iter().map(|s| s.to_string()).collect() };
+        let owned = |req: &[&str]| -> Vec<String> { req.iter().map(ToString::to_string).collect() };
         for req in cartesian(domains) {
             assert_eq!(
                 pg_enforce(name, &req),
@@ -493,15 +493,16 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
                 let leaf = format!("casbin.rule_{model}__{gtype}");
                 let sql = match next(9) {
                     0..=2 => {
-                        let rows: Vec<String> = (0..1 + next(4))
-                            .map(|_| {
-                                format!(
-                                    "('{gtype}', '{}', '{}', '{dom}')",
-                                    node(next(7)),
-                                    node(next(7))
-                                )
-                            })
-                            .collect();
+                        let count = 1 + next(4);
+                        let rows: Vec<String> = std::iter::repeat_with(|| {
+                            format!(
+                                "('{gtype}', '{}', '{}', '{dom}')",
+                                node(next(7)),
+                                node(next(7))
+                            )
+                        })
+                        .take(count)
+                        .collect();
                         let rows = rows.join(", ");
                         match next(3) {
                             0 => format!(
@@ -995,7 +996,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             .collect();
         let e = casbin(conf, &policy.join("\n"), true);
         let allowed = |req: &[&str]| {
-            e.enforce(req.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            e.enforce(req.iter().map(ToString::to_string).collect::<Vec<_>>())
                 .unwrap()
         };
 
