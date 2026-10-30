@@ -7,12 +7,13 @@ use crate::pg::{is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, PgList};
-use std::ffi::{c_int, c_void, CString};
+use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
 
 pub(crate) unsafe fn enforce_call(node: *mut pg_sys::Node) -> Option<*mut pg_sys::FuncExpr> {
     let call = node as *mut pg_sys::FuncExpr;
-    (is_node(node, NodeTag::T_FuncExpr) && function_is((*call).funcid, &["enforce"])).then_some(call)
+    (is_node(node, NodeTag::T_FuncExpr) && function_is((*call).funcid, &["enforce"]))
+        .then_some(call)
 }
 
 /// Replaces casbin.enforce(request, 'model') by the model's decision expression.
@@ -26,12 +27,15 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
         if (*arr).multidims {
             return None;
         }
-        PgList::<pg_sys::Node>::from_pg((*arr).elements).iter_ptr().collect()
+        PgList::<pg_sys::Node>::from_pg((*arr).elements)
+            .iter_ptr()
+            .collect()
     } else {
         if !is_node(node, NodeTag::T_Const) || (*(node as *mut pg_sys::Const)).constisnull {
             return None;
         }
-        let values = Vec::<Option<String>>::from_datum((*(node as *mut pg_sys::Const)).constvalue, false)?;
+        let values =
+            Vec::<Option<String>>::from_datum((*(node as *mut pg_sys::Const)).constvalue, false)?;
         values
             .into_iter()
             .map(|v| {
@@ -39,23 +43,44 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
                     Some(d) => (d, false),
                     None => (pg_sys::Datum::from(0usize), true),
                 };
-                pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, datum, null, false).cast()
+                pg_sys::makeConst(
+                    pg_sys::TEXTOID,
+                    -1,
+                    pg_sys::DEFAULT_COLLATION_OID,
+                    -1,
+                    datum,
+                    null,
+                    false,
+                )
+                .cast()
             })
             .collect()
     };
     let m = catalog::try_model(&model)?;
-    if elems.len() != m.c.request.len() || elems.iter().any(|e| pg_sys::contain_volatile_functions(*e)) {
+    if elems.len() != m.c.request.len()
+        || elems.iter().any(|e| pg_sys::contain_volatile_functions(*e))
+    {
         return None;
     }
     let sql = CString::new(m.c.check()).expect("no NUL in SQL");
     let sql = pg_sys::pstrdup(sql.as_ptr());
     let types = vec![pg_sys::TEXTOID; elems.len()];
     let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql)).get_ptr(0)?;
-    let q = pg_sys::parse_analyze_fixedparams(raw, sql, types.as_ptr(), types.len() as c_int, null_mut());
-    let expr = (*PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList).get_ptr(0)?).expr as *mut pg_sys::Node;
+    let q = pg_sys::parse_analyze_fixedparams(
+        raw,
+        sql,
+        types.as_ptr(),
+        types.len() as c_int,
+        null_mut(),
+    );
+    let expr = (*PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList).get_ptr(0)?).expr
+        as *mut pg_sys::Node;
     // Rule tables read by the inserted subqueries are checked as the extension owner, as
     // casbin.enforce() itself reads them.
-    unsafe extern "C-unwind" fn check_as_owner(node: *mut pg_sys::Node, owner: *mut c_void) -> bool {
+    unsafe extern "C-unwind" fn check_as_owner(
+        node: *mut pg_sys::Node,
+        owner: *mut c_void,
+    ) -> bool {
         if node.is_null() {
             return false;
         }
@@ -70,7 +95,10 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
     }
     let mut owner = catalog::owner();
     check_as_owner(expr, &mut owner as *mut Oid as *mut c_void);
-    let mut sub = Substitution { elems: &elems, depth: 0 };
+    let mut sub = Substitution {
+        elems: &elems,
+        depth: 0,
+    };
     let expr = substitute(expr, &mut sub as *mut Substitution as *mut c_void);
     // enforce() is false, never NULL, when a request field is NULL.
     let mut conds = PgList::<pg_sys::Node>::new();
@@ -78,7 +106,8 @@ pub(crate) unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut
         if is_node(*e, NodeTag::T_Const) && !(*(*e as *mut pg_sys::Const)).constisnull {
             continue;
         }
-        let test = pg_sys::palloc0(std::mem::size_of::<pg_sys::NullTest>()) as *mut pg_sys::NullTest;
+        let test =
+            pg_sys::palloc0(std::mem::size_of::<pg_sys::NullTest>()) as *mut pg_sys::NullTest;
         (*test).xpr.type_ = NodeTag::T_NullTest;
         (*test).arg = pg_sys::copyObjectImpl((*e).cast()).cast();
         (*test).nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;
@@ -100,7 +129,10 @@ struct Substitution<'a> {
 /// Replaces parameters $1..$n by the request expressions, adjusting their outer references
 /// for the subquery level they land in.
 #[pg_guard]
-unsafe extern "C-unwind" fn substitute(node: *mut pg_sys::Node, cx: *mut c_void) -> *mut pg_sys::Node {
+unsafe extern "C-unwind" fn substitute(
+    node: *mut pg_sys::Node,
+    cx: *mut c_void,
+) -> *mut pg_sys::Node {
     if node.is_null() {
         return node;
     }
@@ -108,7 +140,8 @@ unsafe extern "C-unwind" fn substitute(node: *mut pg_sys::Node, cx: *mut c_void)
     if is_node(node, NodeTag::T_Param) {
         let param = node as *mut pg_sys::Param;
         if (*param).paramkind == pg_sys::ParamKind::PARAM_EXTERN {
-            let e = pg_sys::copyObjectImpl(sub.elems[(*param).paramid as usize - 1].cast()) as *mut pg_sys::Node;
+            let e = pg_sys::copyObjectImpl(sub.elems[(*param).paramid as usize - 1].cast())
+                as *mut pg_sys::Node;
             if sub.depth > 0 {
                 pg_sys::IncrementVarSublevelsUp(e, sub.depth as c_int, 0);
             }
@@ -131,13 +164,19 @@ unsafe extern "C-unwind" fn substitute(node: *mut pg_sys::Node, cx: *mut c_void)
 ///   where casbin.enforce(array[$sub, $dom, ds.id, 'read'], 'docs')
 #[pg_extern(stable, parallel_safe, cost = 1000)]
 fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default'")) -> bool {
-    let (Some(request), Some(model)) = (request, model) else { return false };
+    let (Some(request), Some(model)) = (request, model) else {
+        return false;
+    };
     let vals: Option<Vec<&str>> = request.iter().collect();
     let Some(vals) = vals else { return false };
     crate::pg::privileged(|| {
         let m = catalog::model(model);
         if vals.len() != m.c.request.len() {
-            error!("model \"{model}\" expects {} request fields, got {}", m.c.request.len(), vals.len());
+            error!(
+                "model \"{model}\" expects {} request fields, got {}",
+                m.c.request.len(),
+                vals.len()
+            );
         }
         m.check(&vals)
     })

@@ -1,7 +1,7 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
-use crate::model::Model;
 use crate::Error;
+use crate::model::Model;
 use crate::pg::Quote;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
@@ -89,7 +89,10 @@ impl Sql {
 
     fn into_type(self, want: Ty) -> Result<String, Error> {
         if self.ty != want {
-            return Err(Error::TypeMismatch { want, found: self.ty });
+            return Err(Error::TypeMismatch {
+                want,
+                found: self.ty,
+            });
         }
         Ok(self.sql)
     }
@@ -244,7 +247,11 @@ impl Deparse for FnCallExpr {
         if let Some(arity) = m.role(name).map(|r| r.fields().len()) {
             let g = name;
             if args.len() != arity {
-                return Err(Error::RoleArity { role: g.to_owned(), arity, got: args.len() });
+                return Err(Error::RoleArity {
+                    role: g.to_owned(),
+                    arity,
+                    got: args.len(),
+                });
             }
             let (member, role) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
@@ -291,7 +298,9 @@ impl Deparse for FnCallExpr {
             ("keyMatch", 2) => {
                 let (k, p) = (text(0)?, text(1)?);
                 Ok(Sql::new(
-                    format!("({k} = {p} or (strpos({p}, '*') > 0 and starts_with({k}, left({p}, strpos({p}, '*') - 1))))"),
+                    format!(
+                        "({k} = {p} or (strpos({p}, '*') > 0 and starts_with({k}, left({p}, strpos({p}, '*') - 1))))"
+                    ),
                     Ty::Bool,
                 ))
             }

@@ -65,19 +65,26 @@ pub(crate) enum Error {
     #[error("`in` is only supported with an array literal")]
     InWithoutArray,
     #[error("{role}() takes {arity} arguments, got {got}")]
-    RoleArity { role: String, arity: usize, got: usize },
+    RoleArity {
+        role: String,
+        arity: usize,
+        got: usize,
+    },
     #[error("expected a {want:?} expression in matcher, found {found:?}")]
-    TypeMismatch { want: matcher::Ty, found: matcher::Ty },
+    TypeMismatch {
+        want: matcher::Ty,
+        found: matcher::Ty,
+    },
     #[error("cannot compare {0:?} with {1:?} in matcher")]
     IncomparableTypes(matcher::Ty, matcher::Ty),
 }
 
 /// Postgres helpers.
 pub(crate) mod pg {
+    use pgrx::FromDatum;
     use pgrx::pg_sys::{self, NodeTag};
     use pgrx::prelude::*;
     use pgrx::spi::SpiClient;
-    use pgrx::FromDatum;
     use std::fmt::Display;
 
     /// Raises a Postgres ERROR for an `Err`.
@@ -125,7 +132,10 @@ pub(crate) mod pg {
         unsafe {
             let (mut uid, mut ctx) = (pg_sys::InvalidOid, 0);
             pg_sys::GetUserIdAndSecContext(&mut uid, &mut ctx);
-            pg_sys::SetUserIdAndSecContext(owner, ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32);
+            pg_sys::SetUserIdAndSecContext(
+                owner,
+                ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32,
+            );
             let nest = pg_sys::NewGUCNestLevel();
             pg_sys::set_config_option(
                 c"search_path".as_ptr(),

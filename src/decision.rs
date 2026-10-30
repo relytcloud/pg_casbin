@@ -1,7 +1,7 @@
 //! The decision for a request: the matcher over the p rules, combined by the policy effect.
 
-use crate::model::{rule_columns, Effect, Model};
 use crate::Error;
+use crate::model::{Effect, Model, rule_columns};
 use crate::pg::Quote;
 
 impl Model {
@@ -16,17 +16,31 @@ impl Model {
         let rows = format!(
             "(select id, {} from {p} union all select null::bigint, {} where not exists (select 1 from {p})) p",
             rule_columns(", ", |i| format!("v{i}")),
-            rule_columns(", ", |i| if Some(i) == eft { "'allow'".into() } else { "''".into() }),
+            rule_columns(", ", |i| if Some(i) == eft {
+                "'allow'".into()
+            } else {
+                "''".into()
+            }),
         );
-        let field = |name: &str| self.policy.iter().position(|f| f == name).map(|i| format!("p.v{i}"));
+        let field = |name: &str| {
+            self.policy
+                .iter()
+                .position(|f| f == name)
+                .map(|i| format!("p.v{i}"))
+        };
         let matching = |eft_value: &str| match field("eft") {
-            Some(e) => format!("exists (select 1 from {rows} where {e} = {} and {matched})", eft_value.quoted()),
+            Some(e) => format!(
+                "exists (select 1 from {rows} where {e} = {} and {matched})",
+                eft_value.quoted()
+            ),
             None => format!("exists (select 1 from {rows} where {matched})"),
         };
         Ok(match (self.effect, field("eft")) {
             (Effect::DenyOverride, Some(_)) => format!("not {}", matching("deny")),
             (Effect::DenyOverride, None) => "true".into(),
-            (Effect::AllowAndNotDeny, Some(_)) => format!("{} and not {}", matching("allow"), matching("deny")),
+            (Effect::AllowAndNotDeny, Some(_)) => {
+                format!("{} and not {}", matching("allow"), matching("deny"))
+            }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 let mut keys = vec![];
                 if let Some(pr) = field("priority") {
@@ -50,5 +64,4 @@ impl Model {
             _ => matching("allow"),
         })
     }
-
 }

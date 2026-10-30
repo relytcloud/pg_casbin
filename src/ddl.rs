@@ -3,7 +3,7 @@
 //! and subject levels current.
 
 use crate::matcher::{self, Operand, equality};
-use crate::model::{Model, RoleDefinition};
+use crate::model::{Model, RULE_COLUMNS, RoleDefinition};
 use crate::pg::Quote;
 use rhai::Expr;
 
@@ -51,10 +51,23 @@ impl Model {
             );
             for ptype in self.ptypes() {
                 let rule_leaf = self.rule_leaf_name(&ptype);
+                // Fields the rule type does not define stay '', as Casbin's adapters store them.
+                let arity = self.arity(&ptype).expect("listed rule type");
+                let unused_fields = (arity < RULE_COLUMNS)
+                    .then(|| {
+                        let empty = (arity..RULE_COLUMNS)
+                            .map(|i| format!("v{i} = ''"))
+                            .collect::<Vec<_>>();
+                        format!(
+                            "(CONSTRAINT unused_fields_empty CHECK ({}))",
+                            empty.join(" AND ")
+                        )
+                    })
+                    .unwrap_or_default();
                 let ptype = ptype.quoted();
                 yield format!(
                     "CREATE TABLE {rule_leaf}
-                    PARTITION OF {rule_table} FOR VALUES IN ({ptype})"
+                    PARTITION OF {rule_table} {unused_fields} FOR VALUES IN ({ptype})"
                 );
             }
             for (gtype, _) in self.role_types() {
@@ -65,21 +78,25 @@ impl Model {
                     PARTITION OF {closure_table} FOR VALUES IN ({gtype})"
                 );
             }
-            let rule_leaves = self
-                .ptypes()
-                .into_iter()
-                .map(|ptype| self.rule_leaf_name(&ptype));
+            let rule_leaves = self.ptypes().map(|ptype| self.rule_leaf_name(&ptype));
             for table in std::iter::once(rule_table).chain(rule_leaves) {
-                yield format!(
-                    "CREATE TRIGGER rule_changed
-                    AFTER INSERT OR UPDATE OR DELETE ON {table}
-                    FOR EACH STATEMENT EXECUTE FUNCTION casbin.rule_changed({model})"
-                );
-                yield format!(
-                    "CREATE TRIGGER rule_truncated
-                    AFTER TRUNCATE ON {table}
-                    FOR EACH STATEMENT EXECUTE FUNCTION casbin.rule_changed({model})"
-                );
+                // One trigger per event: Postgres allows transition tables only on such triggers.
+                for (event, transition_tables) in [
+                    ("INSERT", "REFERENCING NEW TABLE AS new_rows"),
+                    (
+                        "UPDATE",
+                        "REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows",
+                    ),
+                    ("DELETE", "REFERENCING OLD TABLE AS old_rows"),
+                    ("TRUNCATE", ""),
+                ] {
+                    let trigger = format!("rule_{}", event.to_lowercase());
+                    yield format!(
+                        "CREATE TRIGGER {trigger}
+                        AFTER {event} ON {table} {transition_tables}
+                        FOR EACH STATEMENT EXECUTE FUNCTION casbin.rule_changed({model})"
+                    );
+                }
             }
         }
     }
@@ -171,52 +188,105 @@ impl Model {
         }
     }
 
-    /// Statements that recompute the closure of role definition `gtype` up to the hierarchy limit.
-    /// With a wildcard domain W, a path may mix W-links with links of one concrete domain.
+    /// Statements that recompute the whole closure of role definition `gtype`.
     pub fn closure_rebuild_sql_iter(&self, gtype: &str) -> impl Iterator<Item = String> {
         gen move {
             let closure_leaf = self.closure_leaf_name(gtype);
-            let role_leaf = self.rule_leaf_name(gtype);
             let model = self.name.quoted();
             let quoted_gtype = gtype.quoted();
-            let max_depth = self.max_hierarchy_level;
-            let dom = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-                "v2"
-            } else {
-                "''"
-            };
-            let (link_matches, next_dom) = match self.wildcard(gtype) {
-                Some(wildcard) => {
-                    let wildcard = wildcard.quoted();
-                    (
-                        format!(
-                            "(links.dom = paths.dom OR links.dom = {wildcard} OR paths.dom = {wildcard})"
-                        ),
-                        format!("CASE WHEN paths.dom = {wildcard} THEN links.dom ELSE paths.dom END"),
-                    )
-                }
-                None => ("links.dom = paths.dom".to_owned(), "paths.dom".to_owned()),
-            };
+            let paths = self.closure_paths_sql(gtype, "TRUE");
             yield format!("DELETE FROM {closure_leaf}");
             yield format!(
                 "INSERT INTO {closure_leaf} (model, gtype, dom, member, role, depth)
-                WITH RECURSIVE links AS (
-                    SELECT DISTINCT v0 AS member, v1 AS role, {dom} AS dom
-                    FROM {role_leaf}
-                    WHERE v0 <> v1
-                ), paths(member, role, dom, depth) AS (
-                    SELECT member, role, dom, 1 FROM links
-                    UNION
-                    SELECT paths.member, links.role, {next_dom}, paths.depth + 1
-                    FROM paths JOIN links ON links.member = paths.role AND {link_matches}
-                    WHERE paths.depth < {max_depth}
-                )
+                WITH RECURSIVE {paths}
                 SELECT {model}, {quoted_gtype}, dom, member, role, min(depth)
                 FROM paths
                 WHERE member <> role
                 GROUP BY dom, member, role"
             );
         }
+    }
+
+    /// Updates the closure of role definition `gtype` after a statement changed its links, given
+    /// the statement's transition tables. Closure rows only follow paths from their member, so
+    /// only the rows of the changed links' members, and of every member that reaches one of them,
+    /// are recomputed; the others are left untouched, as are recomputed rows that did not change.
+    pub fn closure_update_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
+        let closure_leaf = self.closure_leaf_name(gtype);
+        let model = self.name.quoted();
+        let quoted_gtype = gtype.quoted();
+        let changed = transition_tables
+            .iter()
+            .map(|table| {
+                format!("SELECT v0 FROM {table} WHERE model = {model} AND ptype = {quoted_gtype}")
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ");
+        let paths = self.closure_paths_sql(gtype, "member IN (SELECT member FROM affected)");
+        // `stale` deletes and the INSERT upserts disjoint rows, so their order does not matter.
+        format!(
+            "WITH RECURSIVE changed(member) AS (
+                {changed}
+            ), affected(member) AS (
+                SELECT member FROM changed
+                UNION
+                SELECT member FROM {closure_leaf} WHERE role IN (SELECT member FROM changed)
+            ), {paths}, fresh AS (
+                SELECT dom, member, role, min(depth) AS depth
+                FROM paths
+                WHERE member <> role
+                GROUP BY dom, member, role
+            ), stale AS (
+                DELETE FROM {closure_leaf} closure
+                WHERE closure.member IN (SELECT member FROM affected)
+                AND NOT EXISTS (
+                    SELECT 1 FROM fresh
+                    WHERE (fresh.dom, fresh.member, fresh.role) = (closure.dom, closure.member, closure.role)
+                )
+            )
+            INSERT INTO {closure_leaf} AS closure (model, gtype, dom, member, role, depth)
+            SELECT {model}, {quoted_gtype}, dom, member, role, depth FROM fresh
+            ON CONFLICT (model, gtype, dom, member, role) DO UPDATE SET depth = EXCLUDED.depth
+            WHERE closure.depth <> EXCLUDED.depth"
+        )
+    }
+
+    /// The `links` and `paths` CTEs of role definition `gtype`: paths from members whose links
+    /// satisfy `role_where_clause`, up to the hierarchy limit. With a wildcard domain W, a path may mix
+    /// W-links with links of one concrete domain.
+    fn closure_paths_sql(&self, gtype: &str, role_where_clause: &str) -> String {
+        let role_leaf = self.rule_leaf_name(gtype);
+        let max_depth = self.max_hierarchy_level;
+        let dom = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            "v2"
+        } else {
+            "''"
+        };
+        let (link_matches, next_dom) = match self.wildcard(gtype) {
+            Some(wildcard) => {
+                let wildcard = wildcard.quoted();
+                (
+                    format!(
+                        "(links.dom = paths.dom OR links.dom = {wildcard} OR paths.dom = {wildcard})"
+                    ),
+                    format!("CASE WHEN paths.dom = {wildcard} THEN links.dom ELSE paths.dom END"),
+                )
+            }
+            None => ("links.dom = paths.dom".to_owned(), "paths.dom".to_owned()),
+        };
+        format!(
+            "links AS (
+                SELECT DISTINCT v0 AS member, v1 AS role, {dom} AS dom
+                FROM {role_leaf}
+                WHERE v0 <> v1
+            ), paths(member, role, dom, depth) AS (
+                SELECT member, role, dom, 1 FROM links WHERE {role_where_clause}
+                UNION
+                SELECT paths.member, links.role, {next_dom}, paths.depth + 1
+                FROM paths JOIN links ON links.member = paths.role AND {link_matches}
+                WHERE paths.depth < {max_depth}
+            )"
+        )
     }
 
     /// Statements that recompute casbin.subject_level the way casbin-go orders subjects: BFS levels

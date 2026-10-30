@@ -1,9 +1,9 @@
 //! Replaces `casbin.get_policy`/`casbin.get_role` in FROM by a subquery over the rule table, and
 //! their `->> 'field'` / `@> '{...}'` filters by conditions on its columns.
 
-use crate::hook::{function_is, Target};
 use crate::catalog;
-use crate::pg::{is_node, text_const, Quote};
+use crate::hook::{Target, function_is};
+use crate::pg::{Quote, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
@@ -55,7 +55,9 @@ pub(crate) unsafe fn replace_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<
     (*rte).security_barrier = false;
     let mut names = PgList::<pg_sys::Node>::from_pg((*(*rte).eref).colnames);
     for c in &cols {
-        names.push(pg_sys::makeString(pg_sys::pstrdup(CString::new(c.as_str()).unwrap().as_ptr())).cast());
+        names.push(
+            pg_sys::makeString(pg_sys::pstrdup(CString::new(c.as_str()).unwrap().as_ptr())).cast(),
+        );
     }
     (*(*rte).eref).colnames = names.into_pg();
     Some(fields)
@@ -72,7 +74,10 @@ unsafe fn field_var(var: *mut pg_sys::Var, i: usize) -> *mut pg_sys::Node {
     v.cast()
 }
 
-pub(crate) unsafe fn rewrite_op(op: *mut pg_sys::OpExpr, targets: &[Target]) -> Option<*mut pg_sys::Node> {
+pub(crate) unsafe fn rewrite_op(
+    op: *mut pg_sys::OpExpr,
+    targets: &[Target],
+) -> Option<*mut pg_sys::Node> {
     let args = PgList::<pg_sys::Node>::from_pg((*op).args);
     if args.len() != 2 || !is_node(args.get_ptr(0)?, NodeTag::T_Var) {
         return None;
@@ -85,7 +90,10 @@ pub(crate) unsafe fn rewrite_op(op: *mut pg_sys::OpExpr, targets: &[Target]) -> 
     if opcode == Oid::from(pg_sys::F_JSONB_OBJECT_FIELD_TEXT) {
         let key = text_const(args.get_ptr(1)?)?;
         let i = t.fields.iter().position(|f| *f == key).unwrap_or_else(|| {
-            error!("rule has no field \"{key}\"; its fields are: {}", t.fields.join(", "))
+            error!(
+                "rule has no field \"{key}\"; its fields are: {}",
+                t.fields.join(", ")
+            )
         });
         return Some(field_var(var, i));
     }

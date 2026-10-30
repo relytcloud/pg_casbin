@@ -75,7 +75,9 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
             let m = DefaultModel::from_str(conf).await.unwrap();
             let mut e = Enforcer::new(m, StringAdapter::new(policy)).await.unwrap();
             if wildcard {
-                e.get_role_manager().write().matching_fn(None, Some(key_match));
+                e.get_role_manager()
+                    .write()
+                    .matching_fn(None, Some(key_match));
                 e.build_role_links().unwrap();
             }
             e
@@ -100,7 +102,10 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
             a = array(&req)
         ))
         .unwrap();
-        assert_eq!(inlined, called, "inlined and called enforce disagree on {req:?}");
+        assert_eq!(
+            inlined, called,
+            "inlined and called enforce disagree on {req:?}"
+        );
         inlined.unwrap()
     }
 
@@ -177,13 +182,27 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
                 .into_iter()
                 .map(|mut r| {
                     r.resize(width, String::new());
-                    let vals: Vec<String> = r.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect();
+                    let vals: Vec<String> = r
+                        .iter()
+                        .map(|v| format!("'{}'", v.replace('\'', "''")))
+                        .collect();
                     format!("array[{}]", vals.join(", "))
                 })
                 .collect();
-            let f = if ptype.starts_with('g') { "add_roles" } else { "add_policies" };
-            let sql = format!("select casbin.{f}(array[{}]::text[], '{ptype}', '{name}')", rows.join(", "));
-            assert_eq!(Spi::get_one::<bool>(&sql).unwrap(), Some(true), "{ptype} rules of {name} were not added");
+            let f = if ptype.starts_with('g') {
+                "add_roles"
+            } else {
+                "add_policies"
+            };
+            let sql = format!(
+                "select casbin.{f}(array[{}]::text[], '{ptype}', '{name}')",
+                rows.join(", ")
+            );
+            assert_eq!(
+                Spi::get_one::<bool>(&sql).unwrap(),
+                Some(true),
+                "{ptype} rules of {name} were not added"
+            );
         }
     }
 
@@ -204,7 +223,11 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         let allowed = |req: Vec<String>| e.enforce(req).unwrap();
         let owned = |req: &[&str]| -> Vec<String> { req.iter().map(|s| s.to_string()).collect() };
         for req in cartesian(domains) {
-            assert_eq!(pg_enforce(name, &req), allowed(owned(&req)), "enforce {req:?}");
+            assert_eq!(
+                pg_enforce(name, &req),
+                allowed(owned(&req)),
+                "enforce {req:?}"
+            );
         }
     }
 
@@ -214,7 +237,11 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
             "acl",
             ACL,
             "p, alice, data1, read\np, bob, data2, write",
-            &[&["alice", "bob", "cathy"], &["data1", "data2"], &["read", "write"]],
+            &[
+                &["alice", "bob", "cathy"],
+                &["data1", "data2"],
+                &["read", "write"],
+            ],
         );
     }
 
@@ -241,7 +268,10 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
     #[pg_test]
     fn casbin_go_reference() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/casbin-go/cases");
-        let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+        let mut dirs: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
         dirs.sort();
         let mut failures = vec![];
         for dir in dirs {
@@ -258,7 +288,11 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
                 }
             }
         }
-        assert!(failures.is_empty(), "casbin-go disagrees on:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "casbin-go disagrees on:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[pg_test]
@@ -281,16 +315,29 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
              p, staff, data2, read, deny
              p, bob, data1, read, allow
              g, carol, staff",
-            &[&["alice", "bob", "carol", "staff"], &["data1", "data2"], &["read", "write"]],
+            &[
+                &["alice", "bob", "carol", "staff"],
+                &["data1", "data2"],
+                &["read", "write"],
+            ],
         );
     }
 
     /// With no p rules casbin-rs evaluates the matcher once against an all-empty rule.
     #[pg_test]
     fn matcher_without_policy_rules() {
-        let conf = ACL.replace("&& r.act == p.act", "&& r.act == p.act || r.sub == \"root\"");
-        differential("nopol", &conf, "", &[&["root", "alice", ""], &["data1", ""], &["read", ""]]);
-        Spi::run("select casbin.add_policy(array['alice', 'data1', 'read'], model => 'nopol')").unwrap();
+        let conf = ACL.replace(
+            "&& r.act == p.act",
+            "&& r.act == p.act || r.sub == \"root\"",
+        );
+        differential(
+            "nopol",
+            &conf,
+            "",
+            &[&["root", "alice", ""], &["data1", ""], &["read", ""]],
+        );
+        Spi::run("select casbin.add_policy(array['alice', 'data1', 'read'], model => 'nopol')")
+            .unwrap();
         assert!(pg_enforce("nopol", &["alice", "data1", "read"]));
         assert!(!pg_enforce("nopol", &["", "", ""]));
     }
@@ -391,10 +438,121 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn rules_written_by_adapters_update_the_closure() {
         setup("adapter", RBAC, "p, reader, data, read");
         assert!(!pg_enforce("adapter", &["erin", "data", "read"]));
-        Spi::run("insert into casbin.rule_adapter (ptype, v0, v1) values ('g', 'erin', 'reader')").unwrap();
+        Spi::run("insert into casbin.rule_adapter (ptype, v0, v1) values ('g', 'erin', 'reader')")
+            .unwrap();
         assert!(pg_enforce("adapter", &["erin", "data", "read"]));
         Spi::run("delete from casbin.rule_adapter where ptype = 'g'").unwrap();
         assert!(!pg_enforce("adapter", &["erin", "data", "read"]));
+    }
+
+    fn closure_rows(model: &str) -> Vec<String> {
+        texts(&format!(
+            "select concat_ws(' ', gtype, dom, member, role, depth) from casbin.role_closure \
+             where model = '{model}' order by 1"
+        ))
+    }
+
+    /// The closures the change triggers maintain must equal a full rebuild.
+    fn assert_closure_matches_rebuild(model: &str, step: &str) {
+        let maintained = closure_rows(model);
+        Spi::connect_mut(|client| {
+            let loaded = crate::catalog::try_model(model).unwrap();
+            let m = &loaded.c;
+            for (g, _) in m.role_types() {
+                for sql in m.closure_rebuild_sql_iter(&g) {
+                    client.update(sql.as_str(), None, &[]).unwrap();
+                }
+            }
+        });
+        assert_eq!(maintained, closure_rows(model), "{model} after {step}");
+    }
+
+    /// Random batches of role-link changes, through casbin.rule, the model's table and the
+    /// role-definition leaves, with cycles, self links, a wildcard domain and a depth limit.
+    #[pg_test]
+    fn closure_is_maintained_incrementally() {
+        for (model, level, wildcard) in [("ivm", 3, "'*'"), ("ivm_plain", 10, "null")] {
+            Spi::run(&format!(
+                "select casbin.create_model($c${RBAC_DOM}$c$, '{model}', {level}, {wildcard})"
+            ))
+            .unwrap();
+            let mut seed: u64 = 7;
+            let mut next = |n: usize| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            };
+            for step in 0..80 {
+                let (gtype, dom) = if next(3) == 0 {
+                    ("g2", String::new())
+                } else {
+                    ("g", ["d1", "d2", "*"][next(3)].to_owned())
+                };
+                let node = |i: usize| format!("a{i}");
+                let leaf = format!("casbin.rule_{model}__{gtype}");
+                let sql = match next(9) {
+                    0..=2 => {
+                        let rows: Vec<String> = (0..1 + next(4))
+                            .map(|_| {
+                                format!(
+                                    "('{gtype}', '{}', '{}', '{dom}')",
+                                    node(next(7)),
+                                    node(next(7))
+                                )
+                            })
+                            .collect();
+                        let rows = rows.join(", ");
+                        match next(3) {
+                            0 => format!(
+                                "insert into casbin.rule (model, ptype, v0, v1, v2) \
+                                 select '{model}', * from (values {rows}) v on conflict do nothing"
+                            ),
+                            1 => format!(
+                                "insert into casbin.rule_{model} (ptype, v0, v1, v2) values {rows} on conflict do nothing"
+                            ),
+                            _ => format!(
+                                "insert into {leaf} (ptype, v0, v1, v2) values {rows} on conflict do nothing"
+                            ),
+                        }
+                    }
+                    3..=5 => {
+                        let table = [
+                            String::from("casbin.rule"),
+                            format!("casbin.rule_{model}"),
+                            leaf.clone(),
+                        ][next(3)]
+                        .clone();
+                        format!(
+                            "delete from {table} where model = '{model}' and ptype = '{gtype}' and v0 = '{}'",
+                            node(next(7))
+                        )
+                    }
+                    6 | 7 => format!(
+                        "update {leaf} r set v1 = '{to}' \
+                         where ctid = (select ctid from {leaf} where v0 = '{from}' limit 1) \
+                         and not exists (select 1 from {leaf} o where o.v0 = r.v0 and o.v1 = '{to}' and o.v2 = r.v2)",
+                        from = node(next(7)),
+                        to = node(next(7)),
+                    ),
+                    _ => format!("truncate {leaf}"),
+                };
+                Spi::run(&sql).unwrap();
+                assert_closure_matches_rebuild(model, &format!("step {step}: {sql}"));
+            }
+            assert!(
+                !closure_rows(model).is_empty(),
+                "{model}: the random graph should not end empty"
+            );
+        }
+    }
+
+    /// Fields a rule type does not define must stay empty, also when written directly.
+    #[pg_test]
+    #[should_panic(expected = "unused_fields_empty")]
+    fn unused_rule_fields_must_stay_empty() {
+        setup("unused", RBAC, "g, alice, reader");
+        Spi::run("insert into casbin.rule_unused__g (ptype, v0, v1, v2) values ('g', 'bob', 'reader', 'x')").unwrap();
     }
 
     #[pg_test]
@@ -403,7 +561,10 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         Spi::run("create role casbin_tester").unwrap();
         Spi::run("set local role casbin_tester").unwrap();
         assert!(pg_enforce("priv", &["alice", "data", "read"]));
-        assert!(Spi::get_one::<bool>("select has_table_privilege('casbin.rule', 'select')").unwrap() == Some(false));
+        assert!(
+            Spi::get_one::<bool>("select has_table_privilege('casbin.rule', 'select')").unwrap()
+                == Some(false)
+        );
         Spi::run("reset role").unwrap();
     }
 
@@ -412,41 +573,119 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     fn texts(sql: &str) -> Vec<String> {
-        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
+        Spi::connect(|c| {
+            c.select(sql, None, &[])
+                .unwrap()
+                .map(|r| r.get::<String>(1).unwrap().unwrap())
+                .collect()
+        })
+    }
+
+    /// Batch operations change all rules or none, as Casbin's AddPolicies/RemovePolicies.
+    #[pg_test]
+    fn management_api_is_all_or_nothing() {
+        setup(
+            "batch",
+            RBAC,
+            "p, reader, data, read\np, writer, data, write",
+        );
+        let count = || {
+            Spi::get_one::<i64>("select count(*) from casbin.rule where model = 'batch'")
+                .unwrap()
+                .unwrap()
+        };
+        // A batch that repeats a rule adds nothing.
+        assert!(!bools(
+            "select casbin.add_policies(array[array['a', 'x', 'read'], array['a', 'x', 'read']], model => 'batch')"
+        ));
+        assert_eq!(count(), 2);
+        // Removing a batch with one missing rule removes nothing.
+        assert!(!bools(
+            "select casbin.remove_policies(array[array['reader', 'data', 'read'], array['nobody', 'x', 'y']], model => 'batch')"
+        ));
+        assert_eq!(count(), 2);
+        // A rule listed twice is removed once.
+        assert!(bools(
+            "select casbin.remove_policies(array[array['reader', 'data', 'read'], array['reader', 'data', 'read']], model => 'batch')"
+        ));
+        assert_eq!(count(), 1);
+        // Updating fails if the new rule exists, the old one does not, or they are equal.
+        assert!(bools(
+            "select casbin.add_policy(array['reader', 'data', 'read'], model => 'batch')"
+        ));
+        assert!(!bools(
+            "select casbin.update_policy(array['reader', 'data', 'read'], array['writer', 'data', 'write'], model => 'batch')"
+        ));
+        assert!(!bools(
+            "select casbin.update_policy(array['nobody', 'x', 'y'], array['a', 'b', 'c'], model => 'batch')"
+        ));
+        assert!(!bools(
+            "select casbin.update_policy(array['reader', 'data', 'read'], array['reader', 'data', 'read'], model => 'batch')"
+        ));
+        assert_eq!(count(), 2);
+        // Empty batches succeed and change nothing, as in Casbin.
+        assert!(bools(
+            "select casbin.add_policies(array[]::text[], model => 'batch')"
+        ));
+        assert!(bools(
+            "select casbin.remove_policies(array[]::text[], model => 'batch')"
+        ));
+        assert_eq!(count(), 2);
     }
 
     #[pg_test]
     fn management_api() {
         setup("mgmt", RBAC, "");
-        assert!(bools("select casbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"));
-        assert!(!bools("select casbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"));
+        assert!(bools(
+            "select casbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"
+        ));
+        assert!(!bools(
+            "select casbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"
+        ));
         // AddPolicies adds nothing if any rule already exists.
         assert!(!bools(
             "select casbin.add_policies(array[array['writer', 'data', 'write'], array['reader', 'data', 'read']], model => 'mgmt')"
         ));
-        assert!(!bools("select casbin.has_policy(array['writer', 'data', 'write'], model => 'mgmt')"));
+        assert!(!bools(
+            "select casbin.has_policy(array['writer', 'data', 'write'], model => 'mgmt')"
+        ));
         assert!(bools(
             "select casbin.add_policies(array[array['writer', 'data', 'write'], array['writer', 'logs', 'write']], model => 'mgmt')"
         ));
-        assert!(bools("select casbin.add_role(array['alice', 'writer'], model => 'mgmt')"));
+        assert!(bools(
+            "select casbin.add_role(array['alice', 'writer'], model => 'mgmt')"
+        ));
         assert!(pg_enforce("mgmt", &["alice", "data", "write"]));
         assert!(bools(
             "select casbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'mgmt')"
         ));
         assert!(!pg_enforce("mgmt", &["alice", "data", "write"]));
         assert!(pg_enforce("mgmt", &["alice", "data", "append"]));
-        assert!(bools("select casbin.remove_filtered_policy(0, array['writer'], model => 'mgmt')"));
-        assert!(!bools("select casbin.remove_policy(array['nobody', 'x', 'y'], model => 'mgmt')"));
-        assert!(bools("select casbin.remove_role(array['alice', 'writer'], model => 'mgmt')"));
-        assert!(!bools("select casbin.has_role(array['alice', 'writer'], model => 'mgmt')"));
+        assert!(bools(
+            "select casbin.remove_filtered_policy(0, array['writer'], model => 'mgmt')"
+        ));
+        assert!(!bools(
+            "select casbin.remove_policy(array['nobody', 'x', 'y'], model => 'mgmt')"
+        ));
+        assert!(bools(
+            "select casbin.remove_role(array['alice', 'writer'], model => 'mgmt')"
+        ));
+        assert!(!bools(
+            "select casbin.has_role(array['alice', 'writer'], model => 'mgmt')"
+        ));
         // '' in field_values matches any value.
         assert!(bools(
             "select casbin.add_policies(array[array['bob', 'a', 'read'], array['bob', 'b', 'read'], array['bob', 'b', 'write']], model => 'mgmt')"
         ));
-        assert!(bools("select casbin.remove_filtered_policy(0, array['bob', '', 'read'], model => 'mgmt')"));
+        assert!(bools(
+            "select casbin.remove_filtered_policy(0, array['bob', '', 'read'], model => 'mgmt')"
+        ));
         assert_eq!(
             texts("select p::text from casbin.get_policy('p', 'mgmt') p"),
-            [r#"{"act": "read", "obj": "data", "sub": "reader"}"#, r#"{"act": "write", "obj": "b", "sub": "bob"}"#]
+            [
+                r#"{"act": "read", "obj": "data", "sub": "reader"}"#,
+                r#"{"act": "write", "obj": "b", "sub": "bob"}"#
+            ]
         );
     }
 
@@ -458,16 +697,26 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             "g, user_b, ag::pkg_manage, t1\ng, ag::pkg_manage, ag::pkg_write, *\ng, ag::pkg_write, ag::pkg_read, *",
             Some("*"),
         );
-        assert!(bools("select casbin.has_link('user_b', 'ag::pkg_read', 't1', model => 'hl')"));
-        assert!(!bools("select casbin.has_link('user_b', 'ag::pkg_read', 't2', model => 'hl')"));
-        assert!(bools("select casbin.has_link('nobody', 'nobody', model => 'hl')"));
+        assert!(bools(
+            "select casbin.has_link('user_b', 'ag::pkg_read', 't1', model => 'hl')"
+        ));
+        assert!(!bools(
+            "select casbin.has_link('user_b', 'ag::pkg_read', 't2', model => 'hl')"
+        ));
+        assert!(bools(
+            "select casbin.has_link('nobody', 'nobody', model => 'hl')"
+        ));
         assert_eq!(
-            texts("select r::text from casbin.get_role(model => 'hl') r where r->>'member' = 'user_b'"),
+            texts(
+                "select r::text from casbin.get_role(model => 'hl') r where r->>'member' = 'user_b'"
+            ),
             [r#"{"dom": "t1", "role": "ag::pkg_manage", "member": "user_b"}"#]
         );
         // A non-constant model skips the planner hook and runs the SQL function.
         assert_eq!(
-            texts("select r::text from casbin.get_role(model => 'hl' || '') r where r->>'member' = 'user_b'"),
+            texts(
+                "select r::text from casbin.get_role(model => 'hl' || '') r where r->>'member' = 'user_b'"
+            ),
             [r#"{"dom": "t1", "role": "ag::pkg_manage", "member": "user_b"}"#]
         );
     }
@@ -482,15 +731,25 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         let q = "select p::text from casbin.get_policy('p', 'gp') p \
                  where p->>'sub' = 'admin' and p @> '{\"dom\": \"d1\", \"act\": \"read\"}'";
         let plan = texts(&format!("explain (costs off) {q}")).join("\n");
-        assert!(!plan.contains("Function Scan") && plan.contains("rule_gp__p"), "{plan}");
+        assert!(
+            !plan.contains("Function Scan") && plan.contains("rule_gp__p"),
+            "{plan}"
+        );
         for cond in ["v0 = 'admin'", "v1 = 'd1'", "v3 = 'read'"] {
             assert!(plan.contains(cond), "missing {cond}:\n{plan}");
         }
         // Same rows as the plain SQL function, which a non-constant argument keeps.
         let plain = q.replace("'gp')", "'gp' || '')");
-        assert!(texts(&format!("explain (costs off) {plain}")).join("\n").contains("jsonb_object"));
+        assert!(
+            texts(&format!("explain (costs off) {plain}"))
+                .join("\n")
+                .contains("jsonb_object")
+        );
         assert_eq!(texts(q), texts(&plain));
-        assert_eq!(texts(q), [r#"{"act": "read", "dom": "d1", "eft": "allow", "obj": "data", "sub": "admin"}"#]);
+        assert_eq!(
+            texts(q),
+            [r#"{"act": "read", "dom": "d1", "eft": "allow", "obj": "data", "sub": "admin"}"#]
+        );
     }
 
     #[pg_test]
@@ -501,14 +760,26 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             "p, reader, d1, folder, read, allow\np, alice, d1, secret, read, deny\n\
              g, alice, reader, d1\ng2, doc1, folder\ng2, secret, folder",
         );
-        Spi::run("create table inl_docs as select 'doc' || g as id from generate_series(1, 1000) g").unwrap();
+        Spi::run(
+            "create table inl_docs as select 'doc' || g as id from generate_series(1, 1000) g",
+        )
+        .unwrap();
         Spi::run("insert into inl_docs values ('secret'), ('folder')").unwrap();
         Spi::run("analyze inl_docs").unwrap();
         let q = "select id from inl_docs d where casbin.enforce(array['alice', 'd1', d.id, 'read'], 'inl') order by id";
         let plan = texts(&format!("explain (costs off) {q}")).join("\n");
-        assert!(!plan.contains("casbin.enforce") && plan.contains("Semi Join") && plan.contains("Anti Join"), "{plan}");
+        assert!(
+            !plan.contains("casbin.enforce")
+                && plan.contains("Semi Join")
+                && plan.contains("Anti Join"),
+            "{plan}"
+        );
         let called = q.replace("'inl')", "'inl' || '')");
-        assert!(texts(&format!("explain (costs off) {called}")).join("\n").contains("casbin.enforce"));
+        assert!(
+            texts(&format!("explain (costs off) {called}"))
+                .join("\n")
+                .contains("casbin.enforce")
+        );
         assert_eq!(texts(q), ["doc1", "folder"]);
         assert_eq!(texts(q), texts(&called));
     }
@@ -523,7 +794,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     #[pg_test]
     fn runs_in_parallel_workers() {
         setup("par", RBAC, "p, reader, data, read\ng, alice, reader");
-        Spi::run("create table par_docs as select g as id from generate_series(1, 1000) g").unwrap();
+        Spi::run("create table par_docs as select g as id from generate_series(1, 1000) g")
+            .unwrap();
         Spi::run("set local debug_parallel_query = on").unwrap();
         let n: i64 = Spi::get_one(
             "select count(*) from par_docs where casbin.enforce(array['alice', 'data', 'read'], 'par')",
@@ -536,24 +808,35 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     #[pg_test]
     fn null_request_field_is_denied() {
         setup("nul", ACL, "p, alice, data1, read");
-        let v: Option<bool> = Spi::get_one("select casbin.enforce(array['alice', null, 'read'], 'nul')").unwrap();
+        let v: Option<bool> =
+            Spi::get_one("select casbin.enforce(array['alice', null, 'read'], 'nul')").unwrap();
         assert_eq!(v, Some(false));
     }
 
     #[pg_test]
     #[should_panic(expected = "myFunc() is not supported")]
     fn unsupported_matcher_is_rejected() {
-        Spi::run(&format!("select casbin.create_model($c${}$c$, 'bad')", ACL.replace("r.obj == p.obj", "myFunc(r.obj, p.obj)")))
-            .unwrap();
+        Spi::run(&format!(
+            "select casbin.create_model($c${}$c$, 'bad')",
+            ACL.replace("r.obj == p.obj", "myFunc(r.obj, p.obj)")
+        ))
+        .unwrap();
     }
 
     #[pg_test]
     fn default_model() {
         Spi::run(&format!("select casbin.create_model($c${ACL}$c$)")).unwrap();
         Spi::run("select casbin.add_policy(array['alice', 'data1', 'read'])").unwrap();
-        assert_eq!(Spi::get_one::<bool>("select casbin.enforce(array['alice', 'data1', 'read'])").unwrap(), Some(true));
+        assert_eq!(
+            Spi::get_one::<bool>("select casbin.enforce(array['alice', 'data1', 'read'])").unwrap(),
+            Some(true)
+        );
         Spi::run("select casbin.drop_model('default')").unwrap();
-        assert_eq!(Spi::get_one::<i64>("select count(*) from pg_class where relname like 'rule_default%'").unwrap(), Some(0));
+        assert_eq!(
+            Spi::get_one::<i64>("select count(*) from pg_class where relname like 'rule_default%'")
+                .unwrap(),
+            Some(0)
+        );
     }
 
     const TENANT: &str = "
@@ -589,9 +872,23 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
              g, user_c, tenant_admin, t2
              g, user_d, tenant_member, *",
             &[
-                &["user_a", "user_b", "user_c", "user_d", "tenant_admin", "ag::pkg_read"],
+                &[
+                    "user_a",
+                    "user_b",
+                    "user_c",
+                    "user_d",
+                    "tenant_admin",
+                    "ag::pkg_read",
+                ],
                 &["t1", "t2"],
-                &["doc:public", "doc:private", "drive:x", "drive:", "drive", "other"],
+                &[
+                    "doc:public",
+                    "doc:private",
+                    "drive:x",
+                    "drive:",
+                    "drive",
+                    "other",
+                ],
                 &["read", "write"],
             ],
             Some("*"),
@@ -616,7 +913,13 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
-            .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix("-casbin_model.conf").map(str::to_owned))
+            .filter_map(|e| {
+                e.ok()?
+                    .file_name()
+                    .to_str()?
+                    .strip_suffix("-casbin_model.conf")
+                    .map(str::to_owned)
+            })
             .filter(|n| dir.join(format!("{n}-casbin_rule.csv")).exists())
             .collect();
         names.sort();
@@ -628,12 +931,18 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     }
 
     fn is_extra_ptype(name: &str) -> bool {
-        name.trim().strip_prefix('p').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        name.trim()
+            .strip_prefix('p')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
     }
 
     fn replay_sample(name: &str, conf: &str, dump: &str) {
         // pg_casbin enforces Casbin's default context only: drop p2, p3, ... definitions and rules.
-        let conf: String = conf.lines().filter(|l| !is_extra_ptype(l.split('=').next().unwrap_or(""))).collect::<Vec<_>>().join("\n");
+        let conf: String = conf
+            .lines()
+            .filter(|l| !is_extra_ptype(l.split('=').next().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n");
         let conf = conf.as_str();
         let rows: Vec<Vec<String>> = dump
             .lines()
@@ -641,7 +950,10 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             .filter_map(parse_csv_line)
             .filter(|r| !is_extra_ptype(&r[1]))
             .collect();
-        Spi::run(&format!("select casbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')")).unwrap();
+        Spi::run(&format!(
+            "select casbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')"
+        ))
+        .unwrap();
         let col = |i: usize| -> Vec<String> { rows.iter().map(|r| r[i].clone()).collect() };
         let ids: Vec<i64> = rows.iter().map(|r| r[0].parse().unwrap()).collect();
         Spi::run_with_args(
@@ -664,7 +976,13 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
 
         // casbin-rs evaluates the priority effect in load order, so load p rules sorted by priority.
         let mut ordered: Vec<&Vec<String>> = rows.iter().collect();
-        ordered.sort_by_key(|r| (r[1] != "p", r[7].parse::<i64>().unwrap_or(i64::MAX), r[0].parse::<i64>().unwrap()));
+        ordered.sort_by_key(|r| {
+            (
+                r[1] != "p",
+                r[7].parse::<i64>().unwrap_or(i64::MAX),
+                r[0].parse::<i64>().unwrap(),
+            )
+        });
         let policy: Vec<String> = ordered
             .iter()
             .map(|r| {
@@ -676,7 +994,10 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             })
             .collect();
         let e = casbin(conf, &policy.join("\n"), true);
-        let allowed = |req: &[&str]| e.enforce(req.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let allowed = |req: &[&str]| {
+            e.enforce(req.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap()
+        };
 
         let of = |pt: &'static str| rows.iter().filter(move |r| r[1] == pt);
         let user_tenants: Vec<(&str, &str)> = of("g")
@@ -685,19 +1006,35 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             .collect();
         let tenants: Vec<&str> = user_tenants.iter().map(|t| t.1).collect();
         let concrete: Vec<String> = of("p").map(|r| r[4].replace('*', "zz-test")).collect();
-        let acts: Vec<&str> = of("p").map(|r| r[5].as_str()).filter(|a| *a != "*").chain(["nope"]).collect();
+        let acts: Vec<&str> = of("p")
+            .map(|r| r[5].as_str())
+            .filter(|a| *a != "*")
+            .chain(["nope"])
+            .collect();
         let mut rng = Rng(0x9e3779b97f4a7c15);
         let (mut checked, mut granted) = (0, 0);
         for (user, tenant) in user_tenants.iter().step_by(2) {
             for j in 0..15 {
-                let tenant = if j % 10 == 9 { rng.pick(&tenants) } else { tenant };
-                let req = [*user, *tenant, rng.pick(&concrete).as_str(), *rng.pick(&acts)];
+                let tenant = if j % 10 == 9 {
+                    rng.pick(&tenants)
+                } else {
+                    tenant
+                };
+                let req = [
+                    *user,
+                    *tenant,
+                    rng.pick(&concrete).as_str(),
+                    *rng.pick(&acts),
+                ];
                 let want = allowed(&req);
                 assert_eq!(pg_enforce(name, &req), want, "{name}: enforce {req:?}");
                 checked += 1;
                 granted += want as usize;
             }
         }
-        assert!(granted > 0 && granted < checked, "{name}: {granted}/{checked} granted");
+        assert!(
+            granted > 0 && granted < checked,
+            "{name}: {granted}/{checked} granted"
+        );
     }
 }

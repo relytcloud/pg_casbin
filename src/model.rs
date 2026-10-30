@@ -3,14 +3,14 @@
 //! by casbin.create_model/drop_model, which run as the extension owner (execute revoked
 //! from public).
 
-use crate::catalog;
-use crate::pg::OrPgError;
-use crate::matcher::Unescape;
 use crate::Error;
+use crate::catalog;
+use crate::matcher::Unescape;
+use crate::pg::OrPgError;
 use casbin::Model as _;
+use pgrx::JsonB;
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
-use pgrx::JsonB;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -191,8 +191,10 @@ impl Model {
                 (0..d.len()).map(move |i| {
                     let g = key("g", i);
                     let value = d[&g].value.as_str();
-                    RoleDefinition::try_from(value)
-                        .map_err(|()| Error::UnsupportedRoleDefinition { name: g, value: value.to_owned() })
+                    RoleDefinition::try_from(value).map_err(|()| Error::UnsupportedRoleDefinition {
+                        name: g,
+                        value: value.to_owned(),
+                    })
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -245,10 +247,8 @@ impl Model {
     }
 
     /// Rule types: `p` followed by the role definitions.
-    pub fn ptypes(&self) -> Vec<String> {
-        std::iter::once("p".to_owned())
-            .chain(self.role_types().map(|(g, _)| g))
-            .collect()
+    pub fn ptypes(&self) -> impl Iterator<Item = String> {
+        std::iter::once("p".to_owned()).chain(self.role_types().map(|(g, _)| g))
     }
 
     /// Field names of rule type `ptype` in column order (v0, v1, ...), e.g. `["sub", "obj", "act"]`
@@ -318,16 +318,6 @@ fn check_name(name: &str) {
     }
 }
 
-fn compile(
-    name: &str,
-    conf: &str,
-    max_hierarchy_level: i32,
-    role_domain_wildcard: Option<&str>,
-) -> Model {
-    Model::new(name, conf, max_hierarchy_level, role_domain_wildcard)
-        .unwrap_or_else(|e| error!("cannot compile model \"{name}\": {e}"))
-}
-
 /// Runs each statement.
 fn run(client: &mut SpiClient, sqls: impl IntoIterator<Item = String>) {
     for sql in sqls {
@@ -353,19 +343,23 @@ fn create_model(
     role_domain_wildcard: default!(Option<&str>, "NULL"),
 ) {
     check_name(model);
-    let c = compile(model, conf, max_hierarchy_level, role_domain_wildcard);
+    let c = Model::new(model, conf, max_hierarchy_level, role_domain_wildcard)
+        .unwrap_or_else(|e| error!("cannot compile model \"{model}\": {e}"));
     crate::pg::Spi::privileged_connect_mut(|client| {
-        if catalog::load_compiled(client, model).is_some() {
-            error!("model \"{model}\" already exists");
-        }
         let compiled = JsonB(serde_json::to_value(&c).or_pg_error());
-        client
+        let inserted = client
             .update(
-                "insert into casbin.model (name, conf, compiled, compiler_version) values ($1, $2, $3, $4)",
+                "INSERT INTO casbin.model (name, conf, compiled, compiler_version) VALUES ($1, $2, $3, $4)
+                ON CONFLICT (name) DO NOTHING
+                RETURNING 1",
                 None,
                 &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
             )
-            .or_pg_error();
+            .or_pg_error()
+            .len();
+        if inserted == 0 {
+            error!("model \"{model}\" already exists");
+        }
         run(client, c.create_sql_iter());
         run(client, c.create_index_sql_iter());
     });
@@ -438,7 +432,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.field_names("g2").unwrap(), ["member", "role"]);
         assert_eq!(c.field_names("p2"), None);
         assert_eq!(c.role("g3"), None);
-        assert_eq!(c.ptypes(), ["p", "g", "g2"]);
+        assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g", "g2"]);
         assert!(c.expr.contains("not exists"));
     }
 
@@ -446,7 +440,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     fn compiles_tenant_model() {
         let c = compile(TENANT, 10, Some("*")).unwrap();
         assert_eq!(c.effect, Effect::Priority);
-        assert_eq!(c.ptypes(), ["p", "g"]);
+        assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g"]);
         assert_eq!(c.arity("p"), Some(6));
         assert!(c.expr.contains("c.dom in ($2, '*')"));
         assert!(
@@ -454,11 +448,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             "{}",
             c.expr
         );
-        assert!(
-            c.expr.contains("casbin.rule_test__p"),
-            "{}",
-            c.expr
-        );
+        assert!(c.expr.contains("casbin.rule_test__p"), "{}", c.expr);
         let ddl: Vec<String> = c.create_index_sql_iter().collect();
         for stmt in [
             "CREATE INDEX ON casbin.rule_test__p (v1, v3, v0)",
@@ -485,9 +475,11 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         );
         assert!(compile(&conf, 10, None).is_ok());
         let conf = RBAC_DOM.replace("g = _, _, _", "g = _, _");
-        assert!(compile(&conf, 10, Some("*"))
-            .unwrap_err()
-            .contains("role_domain_wildcard"));
+        assert!(
+            compile(&conf, 10, Some("*"))
+                .unwrap_err()
+                .contains("role_domain_wildcard")
+        );
     }
 
     #[test]
@@ -599,7 +591,12 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
                     "sub, tenant, obj, act, eft, priority",
                     &["p_sub", "p_tenant", "p_obj", "p_act", "p_eft", "p_priority"]
                 ),
-                row("r", "r", "sub, tenant, obj, act", &["r_sub", "r_tenant", "r_obj", "r_act"]),
+                row(
+                    "r",
+                    "r",
+                    "sub, tenant, obj, act",
+                    &["r_sub", "r_tenant", "r_obj", "r_act"]
+                ),
             ]
         );
     }
@@ -631,7 +628,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         assert_eq!(m.field_names("p").unwrap(), ["sub", "obj", "act"]);
         assert_eq!(m.field_names("g").unwrap(), ["member", "role"]);
         assert_eq!(m.field_names("g2").unwrap(), ["member", "role", "dom"]);
-        assert_eq!(m.ptypes(), ["p", "g", "g2"]);
+        assert_eq!(m.ptypes().collect::<Vec<_>>(), ["p", "g", "g2"]);
     }
 
     #[test]
@@ -671,7 +668,9 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
     fn rejects_unsupported_definitions() {
         let err = |conf: String| compile(&conf, 10, None).unwrap_err();
         assert!(err(RBAC.replace("g = _, _", "g = _, _, (_, _)")).contains("role definition g"));
-        assert!(err(RBAC.replace("m = g(", "m2 = r.sub == p.sub\nm = g(")).contains("single \"m\""));
+        assert!(
+            err(RBAC.replace("m = g(", "m2 = r.sub == p.sub\nm = g(")).contains("single \"m\"")
+        );
         assert!(
             err(RBAC.replace("p = sub, obj, act", "p = sub, obj, act\np2 = sub, obj"))
                 .contains("single \"p\"")

@@ -1,10 +1,10 @@
 //! Model catalog access: per-backend model cache and its invalidation.
 
-use crate::model::{Model, COMPILER_VERSION};
+use crate::model::{COMPILER_VERSION, Model};
 use crate::pg::OrPgError;
-use pgrx::prelude::*;
-use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use pgrx::datum::DatumWithOid;
+use pgrx::prelude::*;
+use pgrx::spi::OwnedPreparedStatement;
 use pgrx::{JsonB, PgBuiltInOids, PgOid};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -59,25 +59,6 @@ fn model_relid() -> pg_sys::Oid {
     MODEL_RELID.get()
 }
 
-/// Reads a model's compiled form, bypassing the cache.
-pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Model> {
-    let t = client
-        .select(
-            "select compiled, compiler_version from casbin.model where name = $1",
-            Some(1),
-            &[name.into()],
-        )
-        .or_pg_error();
-    if t.is_empty() {
-        return None;
-    }
-    let (json, version) = t.first().get_two::<JsonB, i32>().or_pg_error();
-    if version != Some(COMPILER_VERSION) {
-        error!("model \"{name}\" was compiled by an older pg_casbin; drop and re-create it");
-    }
-    Some(serde_json::from_value(json.expect("compiled is not null").0).or_pg_error())
-}
-
 /// Cached model for `name`; call inside `crate::pg::privileged`.
 pub fn model(name: &str) -> Rc<Loaded> {
     try_model(name).unwrap_or_else(|| error!("model \"{name}\" does not exist"))
@@ -89,8 +70,27 @@ pub fn try_model(name: &str) -> Option<Rc<Loaded>> {
     if let Some(m) = MODELS.with(|m| m.borrow().get(name).cloned()) {
         return Some(m);
     }
-    let c = Spi::connect(|client| load_compiled(client, name))?;
-    let m = Rc::new(Loaded { c, check: RefCell::new(None) });
+    let c = Spi::connect(|client| {
+        let t = client
+            .select(
+                "select compiled, compiler_version from casbin.model where name = $1",
+                Some(1),
+                &[name.into()],
+            )
+            .or_pg_error();
+        if t.is_empty() {
+            return None;
+        }
+        let (json, version) = t.first().get_two::<JsonB, i32>().or_pg_error();
+        if version != Some(COMPILER_VERSION) {
+            error!("model \"{name}\" was compiled by an older pg_casbin; drop and re-create it");
+        }
+        Some(serde_json::from_value(json.expect("compiled is not null").0).or_pg_error())
+    })?;
+    let m = Rc::new(Loaded {
+        c,
+        check: RefCell::new(None),
+    });
     MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
     Some(m)
 }
@@ -120,7 +120,10 @@ impl Loaded {
                 }
             };
             let args: Vec<DatumWithOid> = request.iter().map(|v| (*v).into()).collect();
-            client.select(&*stmt, Some(1), &args)?.first().get_one::<bool>()
+            client
+                .select(&*stmt, Some(1), &args)?
+                .first()
+                .get_one::<bool>()
         })
         .or_pg_error()
         .unwrap_or(false)
@@ -129,5 +132,5 @@ impl Loaded {
 
 /// Field names of rule type `ptype`, or None if the model or type does not exist.
 pub fn fields(model: &str, ptype: &str) -> Option<Vec<String>> {
-    Spi::connect(|client| load_compiled(client, model))?.field_names(ptype)
+    try_model(model)?.c.field_names(ptype)
 }

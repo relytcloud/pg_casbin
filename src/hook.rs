@@ -10,10 +10,10 @@
 use crate::enforce::{enforce_call, rewrite_enforce};
 use crate::get_policy::{policy_call, replace_rte, rewrite_op};
 use crate::pg::is_node;
+use pgrx::PgList;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
-use pgrx::PgList;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
 
 static mut PREV: pg_sys::planner_hook_type = None;
@@ -55,7 +55,9 @@ pub(crate) unsafe fn function_is(funcid: Oid, names: &[&str]) -> bool {
     !name.is_null()
         && !nsp.is_null()
         && CStr::from_ptr(nsp).to_bytes() == b"casbin"
-        && names.iter().any(|n| CStr::from_ptr(name).to_bytes() == n.as_bytes())
+        && names
+            .iter()
+            .any(|n| CStr::from_ptr(name).to_bytes() == n.as_bytes())
 }
 
 /// Whether the query tree contains a call that may be rewritten.
@@ -70,7 +72,12 @@ unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bo
         return true;
     }
     if is_node(node, NodeTag::T_Query) {
-        return pg_sys::query_tree_walker_impl(node.cast(), Some(find), cx, pg_sys::QTW_EXAMINE_RTES_BEFORE as c_int);
+        return pg_sys::query_tree_walker_impl(
+            node.cast(),
+            Some(find),
+            cx,
+            pg_sys::QTW_EXAMINE_RTES_BEFORE as c_int,
+        );
     }
     pg_sys::expression_tree_walker_impl(node, Some(find), cx)
 }
@@ -82,14 +89,27 @@ struct Ctx {
 }
 
 unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[Target]) {
-    let mut targets: Vec<Target> = outer.iter().map(|t| Target { depth: t.depth + 1, ..t.clone() }).collect();
+    let mut targets: Vec<Target> = outer
+        .iter()
+        .map(|t| Target {
+            depth: t.depth + 1,
+            ..t.clone()
+        })
+        .collect();
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable);
     for (i, rte) in rtable.iter_ptr().enumerate() {
         if let Some(fields) = replace_rte(rte) {
-            targets.push(Target { depth: 0, rti: i as u32 + 1, fields });
+            targets.push(Target {
+                depth: 0,
+                rti: i as u32 + 1,
+                fields,
+            });
         }
     }
-    let mut cx = Ctx { targets, sublinks: false };
+    let mut cx = Ctx {
+        targets,
+        sublinks: false,
+    };
     let cxp = &mut cx as *mut Ctx as *mut c_void;
     pg_sys::query_tree_mutator_impl(q, Some(mutate), cxp, pg_sys::QTW_DONT_COPY_QUERY as c_int);
     if cx.sublinks {
@@ -120,4 +140,3 @@ unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> 
     }
     pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx)
 }
-

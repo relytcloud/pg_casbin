@@ -5,9 +5,10 @@
 //! the extension owner (execute revoked from public); reads need SELECT on casbin.rule
 //! (casbin.role_closure for has_link).
 
-use crate::catalog::{self, load_compiled};
+use crate::catalog;
+use crate::model::{Effect, RULE_COLUMNS, rule_columns};
 use crate::pg::OrPgError;
-use crate::model::{rule_columns, Effect, Model, RULE_COLUMNS};
+use pgrx::FromDatum;
 use pgrx::array::RawArray;
 use pgrx::callconv::{Arg, ArgAbi};
 use pgrx::datum::DatumWithOid;
@@ -16,63 +17,123 @@ use pgrx::pgrx_sql_entity_graph::metadata::{
 };
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
-use pgrx::FromDatum;
 use std::ptr::NonNull;
 
 type Rule = [String; RULE_COLUMNS];
 
+/// Keeps role closures and subject levels current after a statement on rule tables. Changes are
+/// read from the transition tables; TRUNCATE has none and rebuilds the model (the trigger's
+/// argument) or, on casbin.rule itself, every model.
 #[pg_trigger]
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, PgTriggerError> {
     let args = trigger.extra_args()?;
+    let tables: Vec<&str> = [
+        trigger.new_transition_table_name(),
+        trigger.old_transition_table_name(),
+    ]
+    .into_iter()
+    .filter_map(|t| t.or_pg_error())
+    .collect();
     crate::pg::Spi::privileged_connect_mut(|client| {
-        // Without a model argument, the statement was on casbin.rule itself: read the touched
-        // models from its transition tables.
-        let models = if !args.is_empty() {
-            args
-        } else {
-            unsafe {
-                pg_sys::SPI_register_trigger_data(
-                    trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData,
-                );
-            }
-            let tables = [trigger.new_transition_table_name(), trigger.old_transition_table_name()];
-            let sources: Vec<String> = tables
-                .into_iter()
-                .filter_map(|t| t.or_pg_error())
-                .map(|t| format!("select model from {t}"))
-                .collect();
-            let query = if sources.is_empty() {
-                "select name from casbin.model".to_owned()
+        if tables.is_empty() {
+            let models = if args.is_empty() {
+                client
+                    .select("SELECT name FROM casbin.model", None, &[])
+                    .or_pg_error()
+                    .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
+                    .collect::<Result<Vec<_>, _>>()
+                    .or_pg_error()
             } else {
-                format!("select distinct model from ({}) s", sources.join(" union all "))
+                args
             };
-            client
-                .select(query.as_str(), None, &[])
-                .or_pg_error()
-                .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                .collect::<Result<Vec<_>, _>>()
-                .or_pg_error()
-        };
-        for model in &models {
-            let Some(c) = load_compiled(client, model) else { continue };
-            let key = format!("pg_casbin:{model}");
-            client.update("select pg_advisory_xact_lock(hashtext($1))", None, &[key.as_str().into()]).or_pg_error();
-            for (g, _) in c.role_types() {
-                for sql in c.closure_rebuild_sql_iter(&g) {
-                    client.update(sql.as_str(), None, &[]).or_pg_error();
-                }
+            for model in &models {
+                refresh(client, model, None);
             }
-            if c.effect == Effect::SubjectPriority {
-                for sql in c.subject_levels_sql_iter() {
-                    client.update(sql.as_str(), None, &[]).or_pg_error();
-                }
-            }
-            client.update("select pg_notify('casbin_policy', $1)", None, &[model.as_str().into()]).or_pg_error();
+            return;
+        }
+        unsafe {
+            pg_sys::SPI_register_trigger_data(
+                trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData
+            );
+        }
+        let changed_types = tables
+            .iter()
+            .map(|t| format!("SELECT model, ptype FROM {t}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ");
+        let changes = client
+            .select(
+                format!("{changed_types} ORDER BY model, ptype").as_str(),
+                None,
+                &[],
+            )
+            .or_pg_error()
+            .map(|row| {
+                Ok((
+                    row.get::<String>(1)?.unwrap_or_default(),
+                    row.get::<String>(2)?.unwrap_or_default(),
+                ))
+            })
+            .collect::<Result<Vec<_>, pgrx::spi::Error>>()
+            .or_pg_error();
+        for model_changes in changes.chunk_by(|a, b| a.0 == b.0) {
+            let ptypes: Vec<String> = model_changes
+                .iter()
+                .map(|(_, ptype)| ptype.clone())
+                .collect();
+            refresh(client, &model_changes[0].0, Some((&ptypes, &tables)));
         }
     });
     Ok(None)
+}
+
+/// Brings `model`'s role closures and subject levels up to date and notifies listeners.
+/// `changed` holds the rule types a statement changed and its transition tables; only the closure
+/// rows those changes can affect are recomputed. None rebuilds everything.
+fn refresh(client: &mut SpiClient, model: &str, changed: Option<(&[String], &[&str])>) {
+    let Some(loaded) = catalog::try_model(model) else {
+        return;
+    };
+    let c = &loaded.c;
+    let key = format!("pg_casbin:{model}");
+    client
+        .update(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            None,
+            &[key.as_str().into()],
+        )
+        .or_pg_error();
+    let mut roles_changed = false;
+    for (gtype, _) in c.role_types() {
+        match changed {
+            None => {
+                for sql in c.closure_rebuild_sql_iter(&gtype) {
+                    client.update(sql.as_str(), None, &[]).or_pg_error();
+                }
+            }
+            Some((ptypes, tables)) if ptypes.contains(&gtype) => {
+                client
+                    .update(c.closure_update_sql(&gtype, tables).as_str(), None, &[])
+                    .or_pg_error();
+            }
+            Some(_) => continue,
+        }
+        roles_changed = true;
+    }
+    if roles_changed && c.effect == Effect::SubjectPriority {
+        for sql in c.subject_levels_sql_iter() {
+            client.update(sql.as_str(), None, &[]).or_pg_error();
+        }
+    }
+    client
+        .update(
+            "SELECT pg_notify('casbin_policy', $1)",
+            None,
+            &[model.into()],
+        )
+        .or_pg_error();
 }
 
 /// Policy types (`p`, `p2`, ...) or role definitions (`g`, `g2`, ...).
@@ -82,34 +143,28 @@ pub enum Kind {
     Role,
 }
 
-impl Model {
-    /// The arity of rule type `ptype`, which must be of the given kind.
-    fn checked_arity(&self, ptype: &str, kind: Kind) -> usize {
-        let model = &self.name;
-        let is_role = self.role(ptype).is_some();
-        match self.arity(ptype) {
-            Some(n) if is_role == (kind == Kind::Role) => n,
-            Some(_) if is_role => error!("{ptype} is a role definition of model \"{model}\", not a policy type"),
-            Some(_) => error!("{ptype} is a policy type of model \"{model}\", not a role definition"),
-            None => error!("model \"{model}\" has no rule type \"{ptype}\""),
-        }
-    }
-}
-
 fn to_rule(values: &[Option<String>], ptype: &str, arity: usize) -> Rule {
     if values.is_empty() || values.len() > arity {
-        error!("{ptype} rules take 1 to {arity} fields, got {}", values.len());
+        error!(
+            "{ptype} rules take 1 to {arity} fields, got {}",
+            values.len()
+        );
     }
     let mut r: Rule = Default::default();
     for (i, v) in values.iter().enumerate() {
-        r[i] = v.clone().unwrap_or_else(|| error!("rule fields must not be NULL"));
+        r[i] = v
+            .clone()
+            .unwrap_or_else(|| error!("rule fields must not be NULL"));
     }
     r
 }
 
 /// Condition matching one stored rule: $1 model, $2 ptype, $3.. its fields.
 fn match_rule() -> String {
-    format!("model = $1 and ptype = $2 and {}", rule_columns(" and ", |i| format!("v{i} = ${}", i + 3)))
+    format!(
+        "model = $1 and ptype = $2 and {}",
+        rule_columns(" and ", |i| format!("v{i} = ${}", i + 3))
+    )
 }
 
 fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>> {
@@ -118,123 +173,196 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
     a
 }
 
-fn exists(client: &SpiClient, model: &str, ptype: &str, r: &Rule) -> bool {
-    !client
-        .select(format!("select 1 from casbin.rule where {}", match_rule()).as_str(), Some(1), &args(model, ptype, r))
-        .or_pg_error()
-        .is_empty()
+/// The arity of `model`'s rule type `ptype`, which must be of the given kind.
+fn arity(model: &str, ptype: &str, kind: Kind) -> usize {
+    let loaded = crate::pg::privileged(|| catalog::model(model));
+    let is_role = loaded.c.role(ptype).is_some();
+    match loaded.c.arity(ptype) {
+        Some(n) if is_role == (kind == Kind::Role) => n,
+        Some(_) if is_role => {
+            error!("{ptype} is a role definition of model \"{model}\", not a policy type")
+        }
+        Some(_) => error!("{ptype} is a policy type of model \"{model}\", not a role definition"),
+        None => error!("model \"{model}\" has no rule type \"{ptype}\""),
+    }
 }
 
-fn compiled(client: &SpiClient, model: &str) -> Model {
-    load_compiled(client, model).unwrap_or_else(|| error!("model \"{model}\" does not exist"))
+/// `unnest(...) AS {name}(v0, ..., v5)` over the rule columns bound by `rule_args`.
+fn unnest_rules(name: &str) -> String {
+    format!(
+        "unnest({}) AS {name}({})",
+        rule_columns(", ", |i| format!("${}::text[]", i + 3)),
+        rule_columns(", ", |i| format!("v{i}"))
+    )
 }
 
-/// Adds all rules, or none if any already exists (Casbin's AddPolicies).
+/// $1 model, $2 ptype, $3.. one text[] per rule column.
+fn rule_args<'a>(model: &'a str, ptype: &'a str, rules: &[Rule]) -> Vec<DatumWithOid<'a>> {
+    let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
+    a.extend(
+        (0..RULE_COLUMNS)
+            .map(|i| DatumWithOid::from(rules.iter().map(|r| r[i].clone()).collect::<Vec<_>>())),
+    );
+    a
+}
+
+/// Adds all rules, or none if any already exists or the batch repeats one (Casbin's
+/// AddPolicies).
 pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
-    crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(ptype, kind);
-        let mut batch: Vec<Rule> = vec![];
-        for r in rules.iter().map(|r| to_rule(r, ptype, n)) {
-            if exists(client, model, ptype, &r) || batch.contains(&r) {
-                return false;
-            }
-            batch.push(r);
-        }
-        let mut cols: Vec<Vec<String>> = vec![vec![]; RULE_COLUMNS];
-        for r in &batch {
-            for (i, v) in r.iter().enumerate() {
-                cols[i].push(v.clone());
-            }
-        }
-        let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
-        a.extend(cols.into_iter().map(DatumWithOid::from));
+    let n = arity(model, ptype, kind);
+    let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
+    let columns = rule_columns(", ", |i| format!("v{i}"));
+    let new_rules = unnest_rules("new_rules");
+    let inserted = crate::pg::Spi::privileged_connect_mut(|client| {
         client
             .update(
                 format!(
-                    "insert into casbin.rule (model, ptype, {}) select $1, $2, * from unnest({})",
-                    rule_columns(", ", |i| format!("v{i}")),
-                    rule_columns(", ", |i| format!("${}::text[]", i + 3)),
+                    "WITH new_rules AS (
+                        SELECT * FROM {new_rules}
+                    )
+                    INSERT INTO casbin.rule (model, ptype, {columns})
+                    SELECT $1, $2, {columns} FROM new_rules
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM new_rules GROUP BY {columns} HAVING count(*) > 1
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM new_rules JOIN casbin.rule existing USING ({columns})
+                        WHERE existing.model = $1 AND existing.ptype = $2
+                    )
+                    RETURNING 1"
                 )
                 .as_str(),
                 None,
-                &a,
+                &rule_args(model, ptype, &rules),
             )
-            .or_pg_error();
-        true
-    })
+            .or_pg_error()
+            .len()
+    });
+    inserted == rules.len()
 }
 
 /// Removes all rules, or none if any does not exist (Casbin's RemovePolicies).
 pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
-    crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(ptype, kind);
-        let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
-        if !rules.iter().all(|r| exists(client, model, ptype, r)) {
-            return false;
-        }
-        for r in &rules {
-            client
-                .update(format!("delete from casbin.rule where {}", match_rule()).as_str(), None, &args(model, ptype, r))
-                .or_pg_error();
-        }
-        true
-    })
+    let n = arity(model, ptype, kind);
+    let mut rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
+    rules.sort();
+    rules.dedup();
+    let columns = rule_columns(", ", |i| format!("v{i}"));
+    let targets = unnest_rules("targets");
+    let existing_columns = rule_columns(", ", |i| format!("existing.v{i}"));
+    let target_columns = rule_columns(", ", |i| format!("targets.v{i}"));
+    let deleted = crate::pg::Spi::privileged_connect_mut(|client| {
+        client
+            .update(
+                format!(
+                    "WITH targets AS (
+                        SELECT * FROM {targets}
+                    ), found AS (
+                        SELECT 1 FROM casbin.rule existing JOIN targets USING ({columns})
+                        WHERE existing.model = $1 AND existing.ptype = $2
+                    )
+                    DELETE FROM casbin.rule existing USING targets
+                    WHERE existing.model = $1 AND existing.ptype = $2
+                    AND ({existing_columns}) = ({target_columns})
+                    AND (SELECT count(*) FROM found) = (SELECT count(*) FROM targets)
+                    RETURNING 1"
+                )
+                .as_str(),
+                None,
+                &rule_args(model, ptype, &rules),
+            )
+            .or_pg_error()
+            .len()
+    });
+    deleted == rules.len()
 }
 
 /// Removes rules whose fields from `field_index` on equal `values`; '' matches anything
 /// (Casbin's RemoveFilteredPolicy).
-pub fn remove_filtered(model: &str, ptype: &str, kind: Kind, field_index: i32, values: &[Option<String>]) -> bool {
+pub fn remove_filtered(
+    model: &str,
+    ptype: &str,
+    kind: Kind,
+    field_index: i32,
+    values: &[Option<String>],
+) -> bool {
+    let n = arity(model, ptype, kind);
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(ptype, kind);
         let start = usize::try_from(field_index).unwrap_or(usize::MAX);
         if values.is_empty() || start.saturating_add(values.len()) > n {
-            error!("field_index {field_index} with {} values is out of range for {ptype} ({n} fields)", values.len());
+            error!(
+                "field_index {field_index} with {} values is out of range for {ptype} ({n} fields)",
+                values.len()
+            );
         }
         let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
         let mut conds = vec!["model = $1".to_owned(), "ptype = $2".to_owned()];
         for (i, v) in values.iter().enumerate() {
-            let v = v.as_deref().unwrap_or_else(|| error!("field values must not be NULL"));
+            let v = v
+                .as_deref()
+                .unwrap_or_else(|| error!("field values must not be NULL"));
             if !v.is_empty() {
                 a.push(v.into());
                 conds.push(format!("v{} = ${}", start + i, a.len()));
             }
         }
-        let sql = format!("delete from casbin.rule where {} returning 1", conds.join(" and "));
-        !client.update(sql.as_str(), None, &a).or_pg_error().is_empty()
+        let sql = format!(
+            "delete from casbin.rule where {} returning 1",
+            conds.join(" and ")
+        );
+        !client
+            .update(sql.as_str(), None, &a)
+            .or_pg_error()
+            .is_empty()
     })
 }
 
 /// Replaces `old` with `new`; false if `old` is missing or `new` already exists.
-pub fn update(model: &str, ptype: &str, kind: Kind, old: &[Option<String>], new: &[Option<String>]) -> bool {
-    crate::pg::Spi::privileged_connect_mut(|client| {
-        let n = compiled(client, model).checked_arity(ptype, kind);
-        let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
-        if !exists(client, model, ptype, &old) || exists(client, model, ptype, &new) {
-            return false;
-        }
-        let mut a = args(model, ptype, &old);
-        a.extend(new.iter().map(|v| DatumWithOid::from(v.as_str())));
+pub fn update(
+    model: &str,
+    ptype: &str,
+    kind: Kind,
+    old: &[Option<String>],
+    new: &[Option<String>],
+) -> bool {
+    let n = arity(model, ptype, kind);
+    let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
+    let mut a = args(model, ptype, &old);
+    a.extend(new.iter().map(|v| DatumWithOid::from(v.as_str())));
+    let set_new = rule_columns(", ", |i| format!("v{i} = ${}", i + 3 + RULE_COLUMNS));
+    let is_new = rule_columns(" AND ", |i| format!("v{i} = ${}", i + 3 + RULE_COLUMNS));
+    let matches_old = match_rule();
+    let updated = crate::pg::Spi::privileged_connect_mut(|client| {
         client
             .update(
                 format!(
-                    "update casbin.rule set {} where {}",
-                    rule_columns(", ", |i| format!("v{i} = ${}", i + 3 + RULE_COLUMNS)),
-                    match_rule()
+                    "UPDATE casbin.rule SET {set_new}
+                    WHERE {matches_old}
+                    AND NOT EXISTS (SELECT 1 FROM casbin.rule WHERE model = $1 AND ptype = $2 AND {is_new})
+                    RETURNING 1"
                 )
                 .as_str(),
                 None,
                 &a,
             )
-            .or_pg_error();
-        true
-    })
+            .or_pg_error()
+            .len()
+    });
+    updated > 0
 }
 
 /// Whether the rule is stored; runs with the caller's privileges.
 pub fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> bool {
+    let n = arity(model, ptype, kind);
+    let rule = to_rule(rule, ptype, n);
     Spi::connect(|client| {
-        let n = compiled(client, model).checked_arity(ptype, kind);
-        exists(client, model, ptype, &to_rule(rule, ptype, n))
+        !client
+            .select(
+                format!("SELECT 1 FROM casbin.rule WHERE {}", match_rule()).as_str(),
+                Some(1),
+                &args(model, ptype, &rule),
+            )
+            .or_pg_error()
+            .is_empty()
     })
 }
 
@@ -242,7 +370,11 @@ pub fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> boo
 struct Rules(Vec<Vec<Option<String>>>);
 
 impl FromDatum for Rules {
-    unsafe fn from_polymorphic_datum(datum: pg_sys::Datum, is_null: bool, _: pg_sys::Oid) -> Option<Rules> {
+    unsafe fn from_polymorphic_datum(
+        datum: pg_sys::Datum,
+        is_null: bool,
+        _: pg_sys::Oid,
+    ) -> Option<Rules> {
         if is_null {
             return None;
         }
@@ -262,15 +394,20 @@ impl FromDatum for Rules {
 
 unsafe impl<'fcx> ArgAbi<'fcx> for Rules {
     unsafe fn unbox_arg_unchecked(arg: Arg<'_, 'fcx>) -> Rules {
-        unsafe { arg.unbox_arg_using_from_datum::<Rules>().expect("rules are not null") }
+        unsafe {
+            arg.unbox_arg_using_from_datum::<Rules>()
+                .expect("rules are not null")
+        }
     }
 }
 
 unsafe impl SqlTranslatable for Rules {
     const TYPE_IDENT: &'static str = <Vec<String> as SqlTranslatable>::TYPE_IDENT;
     const TYPE_ORIGIN: TypeOrigin = <Vec<String> as SqlTranslatable>::TYPE_ORIGIN;
-    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = <Vec<String> as SqlTranslatable>::ARGUMENT_SQL;
-    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = <Vec<String> as SqlTranslatable>::RETURN_SQL;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> =
+        <Vec<String> as SqlTranslatable>::ARGUMENT_SQL;
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+        <Vec<String> as SqlTranslatable>::RETURN_SQL;
 }
 
 fn values(rule: Array<&str>) -> Vec<Option<String>> {
@@ -279,25 +416,41 @@ fn values(rule: Array<&str>) -> Vec<Option<String>> {
 
 /// AddPolicy: false if the rule already exists.
 #[pg_extern(volatile, security_definer)]
-fn add_policy(rule: Array<&str>, ptype: default!(&str, "'p'"), model: default!(&str, "'default'")) -> bool {
+fn add_policy(
+    rule: Array<&str>,
+    ptype: default!(&str, "'p'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     add(model, ptype, Kind::Policy, &[values(rule)])
 }
 
 /// AddPolicies: false, and nothing added, if any rule already exists.
 #[pg_extern(volatile, security_definer)]
-fn add_policies(rules: Rules, ptype: default!(&str, "'p'"), model: default!(&str, "'default'")) -> bool {
+fn add_policies(
+    rules: Rules,
+    ptype: default!(&str, "'p'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     add(model, ptype, Kind::Policy, &rules.0)
 }
 
 /// RemovePolicy: false if the rule does not exist.
 #[pg_extern(volatile, security_definer)]
-fn remove_policy(rule: Array<&str>, ptype: default!(&str, "'p'"), model: default!(&str, "'default'")) -> bool {
+fn remove_policy(
+    rule: Array<&str>,
+    ptype: default!(&str, "'p'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     remove(model, ptype, Kind::Policy, &[values(rule)])
 }
 
 /// RemovePolicies: false, and nothing removed, if any rule does not exist.
 #[pg_extern(volatile, security_definer)]
-fn remove_policies(rules: Rules, ptype: default!(&str, "'p'"), model: default!(&str, "'default'")) -> bool {
+fn remove_policies(
+    rules: Rules,
+    ptype: default!(&str, "'p'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     remove(model, ptype, Kind::Policy, &rules.0)
 }
 
@@ -310,7 +463,13 @@ fn remove_filtered_policy(
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
 ) -> bool {
-    remove_filtered(model, ptype, Kind::Policy, field_index, &values(field_values))
+    remove_filtered(
+        model,
+        ptype,
+        Kind::Policy,
+        field_index,
+        &values(field_values),
+    )
 }
 
 /// UpdatePolicy: false if old_rule does not exist or new_rule already does.
@@ -321,36 +480,62 @@ fn update_policy(
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
 ) -> bool {
-    update(model, ptype, Kind::Policy, &values(old_rule), &values(new_rule))
+    update(
+        model,
+        ptype,
+        Kind::Policy,
+        &values(old_rule),
+        &values(new_rule),
+    )
 }
 
 /// HasPolicy.
 #[pg_extern(stable)]
-fn has_policy(rule: Array<&str>, ptype: default!(&str, "'p'"), model: default!(&str, "'default'")) -> bool {
+fn has_policy(
+    rule: Array<&str>,
+    ptype: default!(&str, "'p'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     has(model, ptype, Kind::Policy, &values(rule))
 }
 
 /// AddGroupingPolicy.
 #[pg_extern(volatile, security_definer)]
-fn add_role(rule: Array<&str>, gtype: default!(&str, "'g'"), model: default!(&str, "'default'")) -> bool {
+fn add_role(
+    rule: Array<&str>,
+    gtype: default!(&str, "'g'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     add(model, gtype, Kind::Role, &[values(rule)])
 }
 
 /// AddGroupingPolicies.
 #[pg_extern(volatile, security_definer)]
-fn add_roles(rules: Rules, gtype: default!(&str, "'g'"), model: default!(&str, "'default'")) -> bool {
+fn add_roles(
+    rules: Rules,
+    gtype: default!(&str, "'g'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     add(model, gtype, Kind::Role, &rules.0)
 }
 
 /// RemoveGroupingPolicy.
 #[pg_extern(volatile, security_definer)]
-fn remove_role(rule: Array<&str>, gtype: default!(&str, "'g'"), model: default!(&str, "'default'")) -> bool {
+fn remove_role(
+    rule: Array<&str>,
+    gtype: default!(&str, "'g'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     remove(model, gtype, Kind::Role, &[values(rule)])
 }
 
 /// RemoveGroupingPolicies.
 #[pg_extern(volatile, security_definer)]
-fn remove_roles(rules: Rules, gtype: default!(&str, "'g'"), model: default!(&str, "'default'")) -> bool {
+fn remove_roles(
+    rules: Rules,
+    gtype: default!(&str, "'g'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     remove(model, gtype, Kind::Role, &rules.0)
 }
 
@@ -373,12 +558,22 @@ fn update_role(
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
 ) -> bool {
-    update(model, gtype, Kind::Role, &values(old_rule), &values(new_rule))
+    update(
+        model,
+        gtype,
+        Kind::Role,
+        &values(old_rule),
+        &values(new_rule),
+    )
 }
 
 /// HasGroupingPolicy.
 #[pg_extern(stable)]
-fn has_role(rule: Array<&str>, gtype: default!(&str, "'g'"), model: default!(&str, "'default'")) -> bool {
+fn has_role(
+    rule: Array<&str>,
+    gtype: default!(&str, "'g'"),
+    model: default!(&str, "'default'"),
+) -> bool {
     has(model, gtype, Kind::Role, &values(rule))
 }
 
