@@ -12,16 +12,25 @@
 use pgrx::prelude::*;
 
 mod ddl;
-mod decision;
-mod enforce;
-mod get_policy;
-mod hook;
-mod matcher;
-mod model;
-mod rules;
-
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;
+mod enforce;
+mod matcher;
+mod model;
+mod rewrite;
+mod rules;
+
+::pgrx::pg_module_magic!(name, version);
+
+extension_sql_file!("sql/bootstrap.sql", name = "bootstrap", bootstrap);
+extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
+
+#[pg_guard]
+pub extern "C-unwind" fn _PG_init() {
+    model::register_relcache_callback();
+    rewrite::register_syscache_callback();
+    rewrite::register_planner_hook();
+}
 
 /// Every error pg_casbin raises; `crate::pg::OrPgError` reports it as a Postgres ERROR.
 #[derive(Debug, thiserror::Error)]
@@ -166,17 +175,6 @@ pub(crate) mod pg {
             privileged(|| pgrx::spi::Spi::connect_mut(f))
         }
     }
-}
-
-::pgrx::pg_module_magic!(name, version);
-
-extension_sql_file!("sql/bootstrap.sql", name = "bootstrap", bootstrap);
-extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
-
-#[pg_guard]
-pub extern "C-unwind" fn _PG_init() {
-    model::register_invalidation();
-    hook::register();
 }
 
 /// This module is required by `cargo pgrx test` invocations.

@@ -427,7 +427,7 @@ unsafe extern "C-unwind" fn on_relcache(_arg: pg_sys::Datum, relid: pg_sys::Oid)
 }
 
 /// Clears this backend's cached models when casbin.model changes; see `invalidate_model_relcache`.
-pub fn register_invalidation() {
+pub fn register_relcache_callback() {
     unsafe { pg_sys::CacheRegisterRelcacheCallback(Some(on_relcache), pg_sys::Datum::from(0)) }
 }
 

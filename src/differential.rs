@@ -887,6 +887,27 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     #[pg_test]
+    fn recreated_enforce_is_still_inlined() {
+        setup("ext", ACL, "p, alice, data, read");
+        let plan = || {
+            texts(
+                "explain (costs off) select casbin.enforce(array['alice', 'data', 'read'], 'ext')",
+            )
+            .join("\n")
+        };
+        assert!(plan().contains("rule_ext__p"));
+        Spi::run(
+            "alter extension pg_casbin drop function casbin.enforce; \
+             drop function casbin.enforce; \
+             create function casbin.enforce(text[], text default 'default') returns bool \
+             stable language c as '$libdir/pg_casbin', 'enforce_wrapper'",
+        )
+        .unwrap();
+        let plan = plan();
+        assert!(plan.contains("rule_ext__p"), "{plan}");
+    }
+
+    #[pg_test]
     fn default_model() {
         Spi::run(&format!("select casbin.create_model($c${ACL}$c$)")).unwrap();
         Spi::run("select casbin.add_policy(array['alice', 'data1', 'read'])").unwrap();
