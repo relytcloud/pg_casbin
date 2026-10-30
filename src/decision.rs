@@ -1,13 +1,13 @@
 //! The decision for a request: the matcher over the p rules, combined by the policy effect.
 
-use crate::Error;
+use crate::matcher;
 use crate::model::{Effect, Model, rule_columns};
 use crate::pg::Quote;
 
 impl Model {
     /// The decision for request fields $1..$n as one boolean expression: what casbin.enforce()
     /// evaluates, and what the planner hook inlines in its place.
-    pub(crate) fn enforce_expr(&self) -> Result<String, Error> {
+    pub(crate) fn enforce_expr(&self) -> Result<String, matcher::Error> {
         let matched = self.rule_condition()?;
         // The p rules, or a single all-empty allow rule when there are none: with no p rules
         // casbin-rs evaluates the matcher once against an empty rule.

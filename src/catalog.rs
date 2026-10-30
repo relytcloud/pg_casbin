@@ -1,5 +1,6 @@
 //! Model catalog access: per-backend model cache and its invalidation.
 
+use crate::Error;
 use crate::model::{COMPILER_VERSION, Model};
 use crate::pg::OrPgError;
 use pgrx::datum::DatumWithOid;
@@ -61,7 +62,9 @@ fn model_relid() -> pg_sys::Oid {
 
 /// Cached model for `name`; call inside `crate::pg::privileged`.
 pub fn model(name: &str) -> Rc<Loaded> {
-    try_model(name).unwrap_or_else(|| error!("model \"{name}\" does not exist"))
+    try_model(name)
+        .ok_or_else(|| Error::ModelNotFound(name.to_owned()))
+        .or_pg_error()
 }
 
 /// Cached model for `name`, or None if it does not exist.
@@ -82,9 +85,9 @@ pub fn try_model(name: &str) -> Option<Rc<Loaded>> {
             return None;
         }
         let (json, version) = t.first().get_two::<JsonB, i32>().or_pg_error();
-        if version != Some(COMPILER_VERSION) {
-            error!("model \"{name}\" was compiled by an older pg_casbin; drop and re-create it");
-        }
+        (version == Some(COMPILER_VERSION))
+            .ok_or_else(|| Error::OutdatedModel(name.to_owned()))
+            .or_pg_error();
         Some(serde_json::from_value(json.expect("compiled is not null").0).or_pg_error())
     })?;
     let m = Rc::new(Loaded {

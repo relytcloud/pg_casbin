@@ -5,6 +5,7 @@
 //! the extension owner (execute revoked from public); reads need SELECT on casbin.rule
 //! (casbin.role_closure for has_link).
 
+use crate::Error;
 use crate::catalog;
 use crate::model::{Effect, RULE_COLUMNS, rule_columns};
 use crate::pg::OrPgError;
@@ -144,17 +145,16 @@ pub enum Kind {
 }
 
 fn to_rule(values: &[Option<String>], ptype: &str, arity: usize) -> Rule {
-    if values.is_empty() || values.len() > arity {
-        error!(
-            "{ptype} rules take 1 to {arity} fields, got {}",
-            values.len()
-        );
-    }
+    (!values.is_empty() && values.len() <= arity)
+        .ok_or_else(|| Error::RuleFields {
+            ptype: ptype.to_owned(),
+            arity,
+            got: values.len(),
+        })
+        .or_pg_error();
     let mut r: Rule = Default::default();
     for (i, v) in values.iter().enumerate() {
-        r[i] = v
-            .clone()
-            .unwrap_or_else(|| error!("rule fields must not be NULL"));
+        r[i] = v.clone().ok_or(Error::NullRuleField).or_pg_error();
     }
     r
 }
@@ -177,14 +177,23 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
 fn arity(model: &str, ptype: &str, kind: Kind) -> usize {
     let loaded = crate::pg::privileged(|| catalog::model(model));
     let is_role = loaded.c.role(ptype).is_some();
+    let names = || (model.to_owned(), ptype.to_owned());
     match loaded.c.arity(ptype) {
-        Some(n) if is_role == (kind == Kind::Role) => n,
+        Some(n) if is_role == (kind == Kind::Role) => Ok(n),
         Some(_) if is_role => {
-            error!("{ptype} is a role definition of model \"{model}\", not a policy type")
+            let (model, ptype) = names();
+            Err(Error::NotPolicyType { model, ptype })
         }
-        Some(_) => error!("{ptype} is a policy type of model \"{model}\", not a role definition"),
-        None => error!("model \"{model}\" has no rule type \"{ptype}\""),
+        Some(_) => {
+            let (model, ptype) = names();
+            Err(Error::NotRoleDefinition { model, ptype })
+        }
+        None => {
+            let (model, ptype) = names();
+            Err(Error::UnknownRuleType { model, ptype })
+        }
     }
+    .or_pg_error()
 }
 
 /// `unnest(...) AS {name}(v0, ..., v5)` over the rule columns bound by `rule_args`.
@@ -288,18 +297,18 @@ pub fn remove_filtered(
     let n = arity(model, ptype, kind);
     crate::pg::Spi::privileged_connect_mut(|client| {
         let start = usize::try_from(field_index).unwrap_or(usize::MAX);
-        if values.is_empty() || start.saturating_add(values.len()) > n {
-            error!(
-                "field_index {field_index} with {} values is out of range for {ptype} ({n} fields)",
-                values.len()
-            );
-        }
+        (!values.is_empty() && start.saturating_add(values.len()) <= n)
+            .ok_or_else(|| Error::FieldIndexOutOfRange {
+                field_index,
+                count: values.len(),
+                ptype: ptype.to_owned(),
+                arity: n,
+            })
+            .or_pg_error();
         let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
         let mut conds = vec!["model = $1".to_owned(), "ptype = $2".to_owned()];
         for (i, v) in values.iter().enumerate() {
-            let v = v
-                .as_deref()
-                .unwrap_or_else(|| error!("field values must not be NULL"));
+            let v = v.as_deref().ok_or(Error::NullFieldValue).or_pg_error();
             if !v.is_empty() {
                 a.push(v.into());
                 conds.push(format!("v{} = ${}", start + i, a.len()));
@@ -387,7 +396,7 @@ impl FromDatum for Rules {
             [] => vec![],
             [_] => vec![flat],
             [_, width] => flat.chunks(width as usize).map(<[_]>::to_vec).collect(),
-            _ => error!("rules must be a one- or two-dimensional array"),
+            _ => Err(Error::RulesArrayDimensions).or_pg_error(),
         }))
     }
 }
@@ -599,9 +608,12 @@ fn has_link(
         return true;
     }
     let m = catalog::model(model);
-    if m.c.role(gtype).is_none() {
-        error!("model \"{model}\" has no role definition \"{gtype}\"");
-    }
+    m.c.role(gtype)
+        .ok_or_else(|| Error::UnknownRoleDefinition {
+            model: model.to_owned(),
+            gtype: gtype.to_owned(),
+        })
+        .or_pg_error();
     let wildcard = m.c.wildcard(gtype).unwrap_or(dom);
     Spi::connect(|client| {
         client

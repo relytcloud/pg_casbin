@@ -1,6 +1,5 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
-use crate::Error;
 use crate::model::Model;
 use crate::pg::Quote;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
@@ -59,6 +58,39 @@ pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
         }
         _ => None,
     }
+}
+
+/// Why a matcher cannot be translated to SQL.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("matcher function eval() is not supported")]
+    Eval,
+    #[error("cannot parse matcher: {0}")]
+    Parse(#[from] rhai::ParseError),
+    #[error("matcher must be a single expression")]
+    NotSingleExpression,
+    #[error("unknown identifier {0} in matcher")]
+    UnknownIdentifier(String),
+    #[error("attribute access in matcher (ABAC) is not supported")]
+    AttributeAccess,
+    #[error("matcher expression {0} is not supported")]
+    UnsupportedExpression(String),
+    #[error("matcher operator {0} is not supported")]
+    UnsupportedOperator(String),
+    #[error("matcher function {0}() is not supported")]
+    UnsupportedFunction(String),
+    #[error("`in` is only supported with an array literal")]
+    InWithoutArray,
+    #[error("{role}() takes {arity} arguments, got {got}")]
+    RoleArity {
+        role: String,
+        arity: usize,
+        got: usize,
+    },
+    #[error("expected a {want:?} expression in matcher, found {found:?}")]
+    TypeMismatch { want: Ty, found: Ty },
+    #[error("cannot compare {0:?} with {1:?} in matcher")]
+    IncomparableTypes(Ty, Ty),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

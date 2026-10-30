@@ -1,9 +1,10 @@
 //! casbin.enforce, and its inlining as the model's decision expression by the planner hook.
 //! Callers need no privileges on the rule tables.
 
+use crate::Error;
 use crate::catalog;
 use crate::hook::function_is;
-use crate::pg::{is_node, text_const};
+use crate::pg::{OrPgError, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, PgList};
@@ -171,13 +172,13 @@ fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default
     let Some(vals) = vals else { return false };
     crate::pg::privileged(|| {
         let m = catalog::model(model);
-        if vals.len() != m.c.request.len() {
-            error!(
-                "model \"{model}\" expects {} request fields, got {}",
-                m.c.request.len(),
-                vals.len()
-            );
-        }
+        (vals.len() == m.c.request.len())
+            .ok_or_else(|| Error::RequestFields {
+                model: model.to_owned(),
+                expected: m.c.request.len(),
+                got: vals.len(),
+            })
+            .or_pg_error();
         m.check(&vals)
     })
 }
@@ -196,6 +197,6 @@ fn casbin_match(function: &str, key: &str, pattern: &str) -> bool {
         "regexMatch" => regex_match(key, pattern),
         "globMatch" => glob_match(key, pattern),
         "ipMatch" => ip_match(key, pattern),
-        _ => error!("unknown Casbin function {function}"),
+        _ => Err(Error::UnknownCasbinFunction(function.to_owned())).or_pg_error(),
     }
 }

@@ -24,59 +24,64 @@ mod rules;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;
 
-/// Why a model config cannot be compiled.
+/// Every error pg_casbin raises; `crate::pg::OrPgError` reports it as a Postgres ERROR.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    #[error("{0}")]
-    Casbin(#[from] casbin::Error),
-    #[error("missing definition \"{0}\"")]
-    MissingDefinition(String),
-    #[error("only a single \"{0}\" definition is supported")]
-    MultipleDefinitions(String),
-    #[error("policy definition p has {0} fields, at most {max} are supported", max = model::RULE_COLUMNS)]
-    TooManyPolicyFields(usize),
-    #[error("role definition {name} \"{value}\" is not supported")]
-    UnsupportedRoleDefinition { name: String, value: String },
-    #[error("policy effect {0} is not supported")]
-    UnsupportedEffect(String),
-    #[error("subjectPriority requires role definition g")]
-    SubjectPriorityWithoutRoles,
-    #[error("max_hierarchy_level must be at least 1")]
-    MaxHierarchyLevel,
-    #[error("role_domain_wildcard requires a role definition with a domain")]
-    WildcardWithoutDomain,
+    // Models.
+    #[error(
+        "invalid model name \"{0}\": use at most 32 lowercase letters, digits and single underscores, \
+         starting with a letter"
+    )]
+    InvalidModelName(String),
+    #[error("model \"{0}\" already exists")]
+    ModelExists(String),
+    #[error("model \"{0}\" does not exist")]
+    ModelNotFound(String),
+    #[error("model \"{0}\" was compiled by an older pg_casbin; drop and re-create it")]
+    OutdatedModel(String),
+    #[error("cannot compile model \"{name}\": {source}")]
+    Config { name: String, source: model::Error },
 
-    #[error("matcher function eval() is not supported")]
-    Eval,
-    #[error("cannot parse matcher: {0}")]
-    ParseMatcher(#[from] rhai::ParseError),
-    #[error("matcher must be a single expression")]
-    NotSingleExpression,
-    #[error("unknown identifier {0} in matcher")]
-    UnknownIdentifier(String),
-    #[error("attribute access in matcher (ABAC) is not supported")]
-    AttributeAccess,
-    #[error("matcher expression {0} is not supported")]
-    UnsupportedExpression(String),
-    #[error("matcher operator {0} is not supported")]
-    UnsupportedOperator(String),
-    #[error("matcher function {0}() is not supported")]
-    UnsupportedFunction(String),
-    #[error("`in` is only supported with an array literal")]
-    InWithoutArray,
-    #[error("{role}() takes {arity} arguments, got {got}")]
-    RoleArity {
-        role: String,
+    // Requests and rules.
+    #[error("model \"{model}\" expects {expected} request fields, got {got}")]
+    RequestFields {
+        model: String,
+        expected: usize,
+        got: usize,
+    },
+    #[error("model \"{model}\" has no rule type \"{ptype}\"")]
+    UnknownRuleType { model: String, ptype: String },
+    #[error("{ptype} is a role definition of model \"{model}\", not a policy type")]
+    NotPolicyType { model: String, ptype: String },
+    #[error("{ptype} is a policy type of model \"{model}\", not a role definition")]
+    NotRoleDefinition { model: String, ptype: String },
+    #[error("model \"{model}\" has no role definition \"{gtype}\"")]
+    UnknownRoleDefinition { model: String, gtype: String },
+    #[error("{ptype} rules take 1 to {arity} fields, got {got}")]
+    RuleFields {
+        ptype: String,
         arity: usize,
         got: usize,
     },
-    #[error("expected a {want:?} expression in matcher, found {found:?}")]
-    TypeMismatch {
-        want: matcher::Ty,
-        found: matcher::Ty,
+    #[error("rule fields must not be NULL")]
+    NullRuleField,
+    #[error(
+        "field_index {field_index} with {count} values is out of range for {ptype} ({arity} fields)"
+    )]
+    FieldIndexOutOfRange {
+        field_index: i32,
+        count: usize,
+        ptype: String,
+        arity: usize,
     },
-    #[error("cannot compare {0:?} with {1:?} in matcher")]
-    IncomparableTypes(matcher::Ty, matcher::Ty),
+    #[error("field values must not be NULL")]
+    NullFieldValue,
+    #[error("rules must be a one- or two-dimensional array")]
+    RulesArrayDimensions,
+    #[error("rule has no field \"{key}\"; its fields are: {}", fields.join(", "))]
+    UnknownRuleField { key: String, fields: Vec<String> },
+    #[error("unknown Casbin function {0}")]
+    UnknownCasbinFunction(String),
 }
 
 /// Postgres helpers.

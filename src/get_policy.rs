@@ -1,11 +1,11 @@
 //! Replaces `casbin.get_policy`/`casbin.get_role` in FROM by a subquery over the rule table, and
 //! their `->> 'field'` / `@> '{...}'` filters by conditions on its columns.
 
+use crate::Error;
 use crate::catalog;
 use crate::hook::{Target, function_is};
-use crate::pg::{Quote, is_node, text_const};
+use crate::pg::{OrPgError, Quote, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
-use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
 use std::ffi::CString;
 use std::ptr::null_mut;
@@ -89,12 +89,15 @@ pub(crate) unsafe fn rewrite_op(
     let opcode = pg_sys::get_opcode((*op).opno);
     if opcode == Oid::from(pg_sys::F_JSONB_OBJECT_FIELD_TEXT) {
         let key = text_const(args.get_ptr(1)?)?;
-        let i = t.fields.iter().position(|f| *f == key).unwrap_or_else(|| {
-            error!(
-                "rule has no field \"{key}\"; its fields are: {}",
-                t.fields.join(", ")
-            )
-        });
+        let i = t
+            .fields
+            .iter()
+            .position(|f| *f == key)
+            .ok_or_else(|| Error::UnknownRuleField {
+                key: key.clone(),
+                fields: t.fields.clone(),
+            })
+            .or_pg_error();
         return Some(field_var(var, i));
     }
     if opcode == Oid::from(pg_sys::F_JSONB_CONTAINS) {

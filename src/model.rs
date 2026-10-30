@@ -3,9 +3,8 @@
 //! by casbin.create_model/drop_model, which run as the extension owner (execute revoked
 //! from public).
 
-use crate::Error;
 use crate::catalog;
-use crate::matcher::Unescape;
+use crate::matcher::{self, Unescape};
 use crate::pg::OrPgError;
 use casbin::Model as _;
 use pgrx::JsonB;
@@ -23,6 +22,31 @@ pub const RULE_COLUMNS: usize = 6;
 /// is `v0, v1, v2, v3, v4, v5`.
 pub fn rule_columns(sep: &str, f: impl Fn(usize) -> String) -> String {
     (0..RULE_COLUMNS).map(f).collect::<Vec<_>>().join(sep)
+}
+
+/// Why a model config, with its options, cannot be compiled.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("{0}")]
+    Casbin(#[from] casbin::Error),
+    #[error("missing definition \"{0}\"")]
+    MissingDefinition(String),
+    #[error("only a single \"{0}\" definition is supported")]
+    MultipleDefinitions(String),
+    #[error("policy definition p has {0} fields, at most {max} are supported", max = RULE_COLUMNS)]
+    TooManyPolicyFields(usize),
+    #[error("role definition {name} \"{value}\" is not supported")]
+    UnsupportedRoleDefinition { name: String, value: String },
+    #[error("policy effect {0} is not supported")]
+    UnsupportedEffect(String),
+    #[error("subjectPriority requires role definition g")]
+    SubjectPriorityWithoutRoles,
+    #[error("max_hierarchy_level must be at least 1")]
+    MaxHierarchyLevel,
+    #[error("role_domain_wildcard requires a role definition with a domain")]
+    WildcardWithoutDomain,
+    #[error(transparent)]
+    Matcher(#[from] matcher::Error),
 }
 
 /// A Casbin model config, stored in casbin.model with pg_casbin's options and the SQL compiled
@@ -301,23 +325,15 @@ impl fmt::Display for Model {
 
 /// Model names: at most 32 lowercase letters, digits and single underscores, starting with a
 /// letter, so they can be part of table names.
-pub fn is_valid_name(name: &str) -> bool {
+fn check_name(name: &str) -> Result<(), crate::Error> {
     let b = name.as_bytes();
-    name.len() <= 32
+    let valid = name.len() <= 32
         && b.first().is_some_and(u8::is_ascii_lowercase)
         && !name.ends_with('_')
         && !name.contains("__")
         && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
-}
-
-fn check_name(name: &str) {
-    if !is_valid_name(name) {
-        error!(
-            "invalid model name \"{name}\": use at most 32 lowercase letters, digits and single underscores, \
-             starting with a letter"
-        );
-    }
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
+    valid.ok_or_else(|| crate::Error::InvalidModelName(name.to_owned()))
 }
 
 /// Runs each statement.
@@ -344,9 +360,13 @@ fn create_model(
     max_hierarchy_level: default!(i32, 10),
     role_domain_wildcard: default!(Option<&str>, "NULL"),
 ) {
-    check_name(model);
+    check_name(model).or_pg_error();
     let c = Model::new(model, conf, max_hierarchy_level, role_domain_wildcard)
-        .unwrap_or_else(|e| error!("cannot compile model \"{model}\": {e}"));
+        .map_err(|source| crate::Error::Config {
+            name: model.to_owned(),
+            source,
+        })
+        .or_pg_error();
     crate::pg::Spi::privileged_connect_mut(|client| {
         let compiled = JsonB(serde_json::to_value(&c).or_pg_error());
         let inserted = client
@@ -359,9 +379,9 @@ fn create_model(
             )
             .or_pg_error()
             .len();
-        if inserted == 0 {
-            error!("model \"{model}\" already exists");
-        }
+        (inserted > 0)
+            .ok_or_else(|| crate::Error::ModelExists(model.to_owned()))
+            .or_pg_error();
         run(client, c.create_sql_iter());
         run(client, c.create_index_sql_iter());
     });
@@ -371,7 +391,7 @@ fn create_model(
 /// Drops a model and all of its rules.
 #[pg_extern(volatile, security_definer)]
 fn drop_model(model: &str) {
-    check_name(model);
+    check_name(model).or_pg_error();
     crate::pg::Spi::privileged_connect_mut(|client| {
         let deleted = client
             .update(
@@ -381,9 +401,9 @@ fn drop_model(model: &str) {
             )
             .or_pg_error()
             .len();
-        if deleted == 0 {
-            error!("model \"{model}\" does not exist");
-        }
+        (deleted > 0)
+            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))
+            .or_pg_error();
         run(client, Model::drop_sql_iter(model));
     });
     catalog::invalidate();
@@ -689,9 +709,9 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
 
     #[test]
     fn model_names() {
-        assert!(is_valid_name("docs_v2"));
+        assert!(check_name("docs_v2").is_ok());
         for bad in ["", "Docs", "a__b", "a_", "1a", "a-b"] {
-            assert!(!is_valid_name(bad), "{bad}");
+            assert!(check_name(bad).is_err(), "{bad}");
         }
     }
 }
