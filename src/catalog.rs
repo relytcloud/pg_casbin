@@ -73,7 +73,7 @@ pub fn load_compiled(client: &SpiClient, name: &str) -> Option<Model> {
     }
     let (json, version) = t.first().get_two::<JsonB, i32>().or_pg_error();
     if version != Some(COMPILER_VERSION) {
-        error!("model \"{name}\" was compiled by an older pg_casbin; run casbin.alter_model to recompile it");
+        error!("model \"{name}\" was compiled by an older pg_casbin; drop and re-create it");
     }
     Some(serde_json::from_value(json.expect("compiled is not null").0).or_pg_error())
 }

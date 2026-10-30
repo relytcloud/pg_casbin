@@ -1,6 +1,6 @@
 //! Casbin models as pg_casbin supports them: read from casbin-rs's `DefaultModel`, compiled to SQL
 //! over per-model rule and role-closure partitions (see `ddl`, `decision`, `matcher`), and managed
-//! by casbin.create_model/alter_model/drop_model, which run as the extension owner (execute revoked
+//! by casbin.create_model/drop_model, which run as the extension owner (execute revoked
 //! from public).
 
 use crate::catalog;
@@ -70,7 +70,7 @@ pub struct Model {
     /// the p rules (or one empty rule if there are none):
     pub expr: String,
 
-    // Options passed to casbin.create_model/alter_model.
+    // Options passed to casbin.create_model.
     /// The model's name, part of its table names: `casbin.rule_{name}__p`.
     pub name: String,
     /// Role links followed at most.
@@ -367,58 +367,7 @@ fn create_model(
             )
             .or_pg_error();
         run(client, c.create_sql_iter());
-    });
-    catalog::invalidate();
-}
-
-/// Recompiles a model, keeping its rules; fails if they use a type the new model does not define.
-#[pg_extern(volatile, security_definer)]
-fn alter_model(
-    conf: &str,
-    model: default!(&str, "'default'"),
-    max_hierarchy_level: default!(i32, 10),
-    role_domain_wildcard: default!(Option<&str>, "NULL"),
-) {
-    check_name(model);
-    let c = compile(model, conf, max_hierarchy_level, role_domain_wildcard);
-    crate::pg::Spi::privileged_connect_mut(|client| {
-        let exists = !client
-            .select(
-                "select 1 from casbin.model where name = $1",
-                Some(1),
-                &[model.into()],
-            )
-            .or_pg_error()
-            .is_empty();
-        if !exists {
-            error!("model \"{model}\" does not exist");
-        }
-        let undefined = client
-            .select(
-                "select string_agg(distinct ptype, ', ') from casbin.rule where model = $1 and ptype <> all($2)",
-                Some(1),
-                &[model.into(), c.ptypes().into()],
-            )
-            .or_pg_error()
-            .first()
-            .get_one::<String>()
-            .or_pg_error();
-        if let Some(pts) = undefined {
-            error!("model \"{model}\" has rules of types not defined by the new model: {pts}");
-        }
-        run(client, [Model::save_rules_sql(model)]);
-        run(client, Model::drop_sql_iter(model));
-        let compiled = JsonB(serde_json::to_value(&c).or_pg_error());
-        client
-            .update(
-                "update casbin.model set conf = $2, compiled = $3, compiler_version = $4, updated_at = now() \
-                 where name = $1",
-                None,
-                &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
-            )
-            .or_pg_error();
-        run(client, c.create_sql_iter());
-        run(client, c.restore_rules_sql_iter());
+        run(client, c.create_index_sql_iter());
     });
     catalog::invalidate();
 }
@@ -510,13 +459,13 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             "{}",
             c.expr
         );
-        let ddl: Vec<String> = c.create_sql_iter().collect();
+        let ddl: Vec<String> = c.create_index_sql_iter().collect();
         for stmt in [
-            "create index on casbin.rule_test__p (v1, v3, v0)",
-            "create index on casbin.rule_test__p (v3, v1, v0)",
-            "create index on casbin.rule_test__p (v0, v1, v3)",
-            "create statistics on v1, v3, v0 from casbin.rule_test__p",
-            "create index on casbin.role_closure_test__g (member, dom, role)",
+            "CREATE INDEX ON casbin.rule_test__p (v1, v3, v0)",
+            "CREATE INDEX ON casbin.rule_test__p (v3, v1, v0)",
+            "CREATE INDEX ON casbin.rule_test__p (v0, v1, v3)",
+            "CREATE STATISTICS ON v1, v3, v0 FROM casbin.rule_test__p",
+            "CREATE INDEX ON casbin.role_closure_test__g (member, dom, role)",
         ] {
             assert!(ddl.iter().any(|s| s == stmt), "missing {stmt}: {ddl:#?}");
         }

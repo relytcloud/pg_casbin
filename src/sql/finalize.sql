@@ -42,7 +42,7 @@ create trigger rule_truncate after truncate on casbin.rule
 grant usage on schema casbin to public;
 grant select on casbin.model to public;
 revoke execute on function
-  casbin.create_model(text, text, int, text), casbin.alter_model(text, text, int, text), casbin.drop_model(text),
+  casbin.create_model(text, text, int, text), casbin.drop_model(text),
   casbin.add_policy(text[], text, text), casbin.add_policies(text[], text, text),
   casbin.remove_policy(text[], text, text), casbin.remove_policies(text[], text, text),
   casbin.remove_filtered_policy(int, text[], text, text), casbin.update_policy(text[], text[], text, text),

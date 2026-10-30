@@ -1,9 +1,9 @@
 //! SQL for a model's objects: table names, the statements that create and drop its rule and
-//! closure partitions (with indexes, statistics and change triggers), keep its role closure and
-//! subject levels current, and carry its rules across a recompile.
+//! closure partitions (with indexes, statistics and change triggers), and keep its role closure
+//! and subject levels current.
 
 use crate::matcher::{self, Operand, equality};
-use crate::model::{Model, RoleDefinition, rule_columns};
+use crate::model::{Model, RoleDefinition};
 use crate::pg::Quote;
 use rhai::Expr;
 
@@ -32,37 +32,66 @@ impl Model {
         format!("casbin.role_closure_{}__{gtype}", self.name)
     }
 
-    /// Creates the model's partitions, indexes, statistics and triggers.
+    /// Creates the model's partitions and change triggers.
     pub fn create_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
-            let rule = self.rule_table_name();
-            let closure = self.closure_table_name();
-            let m = self.name.quoted();
+            let rule_table = self.rule_table_name();
+            let closure_table = self.closure_table_name();
+            let model = self.name.quoted();
             yield format!(
-                "create table {rule} partition of casbin.rule for values in ({m}) partition by list (ptype)"
+                "CREATE TABLE {rule_table}
+                PARTITION OF casbin.rule FOR VALUES IN ({model})
+                PARTITION BY LIST (ptype)"
             );
-            yield format!("alter table {rule} alter column model set default {m}");
+            yield format!("ALTER TABLE {rule_table} ALTER COLUMN model SET DEFAULT {model}");
             yield format!(
-                "create table {closure} partition of casbin.role_closure for values in ({m}) partition by list (gtype)"
+                "CREATE TABLE {closure_table}
+                PARTITION OF casbin.role_closure FOR VALUES IN ({model})
+                PARTITION BY LIST (gtype)"
             );
-            for pt in self.ptypes() {
+            for ptype in self.ptypes() {
+                let rule_leaf = self.rule_leaf_name(&ptype);
+                let ptype = ptype.quoted();
                 yield format!(
-                    "create table {} partition of {rule} for values in ({})",
-                    self.rule_leaf_name(&pt),
-                    pt.quoted()
+                    "CREATE TABLE {rule_leaf}
+                    PARTITION OF {rule_table} FOR VALUES IN ({ptype})"
                 );
             }
-            for (g, _) in self.role_types() {
+            for (gtype, _) in self.role_types() {
+                let closure_leaf = self.closure_leaf_name(&gtype);
+                let gtype = gtype.quoted();
                 yield format!(
-                    "create table {} partition of {closure} for values in ({})",
-                    self.closure_leaf_name(&g),
-                    g.quoted()
+                    "CREATE TABLE {closure_leaf}
+                    PARTITION OF {closure_table} FOR VALUES IN ({gtype})"
                 );
             }
-            let leaf = self.rule_leaf_name("p");
+            let rule_leaves = self
+                .ptypes()
+                .into_iter()
+                .map(|ptype| self.rule_leaf_name(&ptype));
+            for table in std::iter::once(rule_table).chain(rule_leaves) {
+                yield format!(
+                    "CREATE TRIGGER rule_changed
+                    AFTER INSERT OR UPDATE OR DELETE ON {table}
+                    FOR EACH STATEMENT EXECUTE FUNCTION casbin.rule_changed({model})"
+                );
+                yield format!(
+                    "CREATE TRIGGER rule_truncated
+                    AFTER TRUNCATE ON {table}
+                    FOR EACH STATEMENT EXECUTE FUNCTION casbin.rule_changed({model})"
+                );
+            }
+        }
+    }
+
+    /// Creates the indexes and extended statistics that make enforcement fast; the model works
+    /// without them.
+    pub fn create_index_sql_iter(&self) -> impl Iterator<Item = String> {
+        gen move {
+            let policy_leaf = self.rule_leaf_name("p");
             // Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
             // the rule side of a role call whose other side is a request field or literal.
-            let cols: Vec<String> = {
+            let bound_columns: Vec<String> = {
                 let root = matcher::parse(&self.matcher).expect("compiled matcher parses");
                 let mut cols: Vec<usize> = vec![];
                 let mut add = |o: Option<Operand>| {
@@ -116,78 +145,76 @@ impl Model {
             };
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
-            for i in 0..cols.len() {
-                let rest = cols
+            for i in 0..bound_columns.len() {
+                let rest = bound_columns
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != i)
                     .map(|(_, c)| c.as_str());
-                let keys: Vec<&str> = std::iter::once(cols[i].as_str()).chain(rest).collect();
-                yield format!("create index on {leaf} ({})", keys.join(", "));
+                let index_columns = std::iter::once(bound_columns[i].as_str())
+                    .chain(rest)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                yield format!("CREATE INDEX ON {policy_leaf} ({index_columns})");
             }
-            if cols.len() > 1 {
-                yield format!("create statistics on {} from {leaf}", cols.join(", "));
+            if bound_columns.len() > 1 {
+                let statistics_columns = bound_columns.join(", ");
+                yield format!("CREATE STATISTICS ON {statistics_columns} FROM {policy_leaf}");
             }
             // Indexes inherited from casbin.role_closure lead with its constant model/gtype columns.
-            for (g, _) in self.role_types() {
-                let closure = self.closure_leaf_name(&g);
-                yield format!("create index on {closure} (member, dom, role)");
-                yield format!("create index on {closure} (role, dom, member)");
-                yield format!("create statistics on dom, member, role from {closure}");
-            }
-            for t in std::iter::once(rule)
-                .chain(self.ptypes().into_iter().map(|pt| self.rule_leaf_name(&pt)))
-            {
-                yield format!(
-                    "create trigger rule_changed after insert or update or delete on {t} \
-                     for each statement execute function casbin.rule_changed({m})"
-                );
-                yield format!(
-                    "create trigger rule_truncated after truncate on {t} \
-                     for each statement execute function casbin.rule_changed({m})"
-                );
+            for (gtype, _) in self.role_types() {
+                let closure_leaf = self.closure_leaf_name(&gtype);
+                yield format!("CREATE INDEX ON {closure_leaf} (member, dom, role)");
+                yield format!("CREATE INDEX ON {closure_leaf} (role, dom, member)");
+                yield format!("CREATE STATISTICS ON dom, member, role FROM {closure_leaf}");
             }
         }
     }
 
-    /// Statements that recompute the closure of role definition `g` up to the hierarchy limit.
+    /// Statements that recompute the closure of role definition `gtype` up to the hierarchy limit.
     /// With a wildcard domain W, a path may mix W-links with links of one concrete domain.
-    pub fn closure_rebuild_sql_iter(&self, g: &str) -> impl Iterator<Item = String> {
+    pub fn closure_rebuild_sql_iter(&self, gtype: &str) -> impl Iterator<Item = String> {
         gen move {
-            let leaf = self.closure_leaf_name(g);
-            let dom = if self.role(g).is_some_and(RoleDefinition::has_domain) {
+            let closure_leaf = self.closure_leaf_name(gtype);
+            let role_leaf = self.rule_leaf_name(gtype);
+            let model = self.name.quoted();
+            let quoted_gtype = gtype.quoted();
+            let max_depth = self.max_hierarchy_level;
+            let dom = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
                 "v2"
             } else {
                 "''"
             };
-            let (link, next_dom) = match self.wildcard(g) {
-                Some(w) => {
-                    let w = w.quoted();
+            let (link_matches, next_dom) = match self.wildcard(gtype) {
+                Some(wildcard) => {
+                    let wildcard = wildcard.quoted();
                     (
-                        format!("(e.dom = c.dom or e.dom = {w} or c.dom = {w})"),
-                        format!("case when c.dom = {w} then e.dom else c.dom end"),
+                        format!(
+                            "(links.dom = paths.dom OR links.dom = {wildcard} OR paths.dom = {wildcard})"
+                        ),
+                        format!("CASE WHEN paths.dom = {wildcard} THEN links.dom ELSE paths.dom END"),
                     )
                 }
-                None => ("e.dom = c.dom".to_owned(), "c.dom".to_owned()),
+                None => ("links.dom = paths.dom".to_owned(), "paths.dom".to_owned()),
             };
-            yield format!("delete from {leaf}");
+            yield format!("DELETE FROM {closure_leaf}");
             yield format!(
-                "insert into {leaf} (model, gtype, dom, member, role, depth) \
-                     with recursive e as ( \
-                       select distinct v0 as member, v1 as role, {dom} as dom from {rules} where v0 <> v1 \
-                     ), c(member, role, dom, depth) as ( \
-                       select member, role, dom, 1 from e \
-                       union \
-                       select c.member, e.role, {next_dom}, c.depth + 1 from c \
-                       join e on e.member = c.role and {link} \
-                       where c.depth < {max} \
-                     ) \
-                     select {m}, {gq}, dom, member, role, min(depth) from c \
-                     where member <> role group by dom, member, role",
-                rules = self.rule_leaf_name(g),
-                max = self.max_hierarchy_level,
-                m = self.name.quoted(),
-                gq = g.quoted(),
+                "INSERT INTO {closure_leaf} (model, gtype, dom, member, role, depth)
+                WITH RECURSIVE links AS (
+                    SELECT DISTINCT v0 AS member, v1 AS role, {dom} AS dom
+                    FROM {role_leaf}
+                    WHERE v0 <> v1
+                ), paths(member, role, dom, depth) AS (
+                    SELECT member, role, dom, 1 FROM links
+                    UNION
+                    SELECT paths.member, links.role, {next_dom}, paths.depth + 1
+                    FROM paths JOIN links ON links.member = paths.role AND {link_matches}
+                    WHERE paths.depth < {max_depth}
+                )
+                SELECT {model}, {quoted_gtype}, dom, member, role, min(depth)
+                FROM paths
+                WHERE member <> role
+                GROUP BY dom, member, role"
             );
         }
     }
@@ -197,30 +224,39 @@ impl Model {
     /// reached from a root (cycles) get level 1.
     pub fn subject_levels_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
-            let m = self.name.quoted();
+            let model = self.name.quoted();
+            let role_leaf = self.rule_leaf_name("g");
             let dom = if self.role("g").is_some_and(RoleDefinition::has_domain) {
                 "v2"
             } else {
                 "''"
             };
-            yield format!("delete from casbin.subject_level where model = {m}");
+            yield format!("DELETE FROM casbin.subject_level WHERE model = {model}");
             yield format!(
-                "insert into casbin.subject_level (model, dom, name, level) \
-                     with recursive e as ( \
-                       select distinct v0 as child, v1 as parent, {dom} as dom from {rules} \
-                     ), nodes as ( \
-                       select dom, child as name from e union select dom, parent from e \
-                     ), walk(dom, name, level) as ( \
-                       select n.dom, n.name, 0 from nodes n \
-                       where not exists (select 1 from e where e.dom = n.dom and e.child = n.name) \
-                       union \
-                       select w.dom, e.child, w.level + 1 from walk w \
-                       join e on e.dom = w.dom and e.parent = w.name where w.level < 64 \
-                     ) \
-                     select {m}, n.dom, n.name, \
-                       coalesce((select max(w.level) from walk w where w.dom = n.dom and w.name = n.name), 1) \
-                     from nodes n",
-                rules = self.rule_leaf_name("g"),
+                "INSERT INTO casbin.subject_level (model, dom, name, level)
+                WITH RECURSIVE links AS (
+                    SELECT DISTINCT v0 AS child, v1 AS parent, {dom} AS dom
+                    FROM {role_leaf}
+                ), nodes AS (
+                    SELECT dom, child AS name FROM links
+                    UNION
+                    SELECT dom, parent FROM links
+                ), walk(dom, name, level) AS (
+                    SELECT nodes.dom, nodes.name, 0
+                    FROM nodes
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM links WHERE links.dom = nodes.dom AND links.child = nodes.name
+                    )
+                    UNION
+                    SELECT walk.dom, links.child, walk.level + 1
+                    FROM walk JOIN links ON links.dom = walk.dom AND links.parent = walk.name
+                    WHERE walk.level < 64
+                )
+                SELECT {model}, nodes.dom, nodes.name, coalesce(
+                    (SELECT max(walk.level) FROM walk WHERE walk.dom = nodes.dom AND walk.name = nodes.name),
+                    1
+                )
+                FROM nodes"
             );
         }
     }
@@ -229,43 +265,21 @@ impl Model {
     /// older pg_casbin cannot be loaded, yet must stay droppable.
     pub fn drop_sql_iter(name: &str) -> impl Iterator<Item = String> {
         gen move {
-            yield format!(
-                "delete from casbin.subject_level where model = {}",
-                name.quoted()
-            );
-            yield format!("drop table if exists casbin.rule_{name}");
-            yield format!("drop table if exists casbin.role_closure_{name}");
-        }
-    }
-
-    /// Saves a model's rules in a temp table across `drop_sql_iter` and `create_sql_iter`; see
-    /// `restore_rules_sql_iter`. Takes only the name, like `drop_sql_iter`.
-    pub fn save_rules_sql(name: &str) -> String {
-        format!(
-            "create temp table pg_casbin_saved on commit drop as \
-             select id, ptype, {} from casbin.rule where model = {}",
-            rule_columns(", ", |i| format!("v{i}")),
-            name.quoted()
-        )
-    }
-
-    /// Moves the rules saved by `save_rules_sql` into this model's partitions.
-    pub fn restore_rules_sql_iter(&self) -> impl Iterator<Item = String> {
-        gen move {
-            yield format!(
-                "insert into {} (id, ptype, {cols}) select id, ptype, {cols} from pg_temp.pg_casbin_saved",
-                self.rule_table_name(),
-                cols = rule_columns(", ", |i| format!("v{i}"))
-            );
-            yield "drop table pg_temp.pg_casbin_saved".to_owned();
+            let model = name.quoted();
+            yield format!("DELETE FROM casbin.subject_level WHERE model = {model}");
+            yield format!("DROP TABLE IF EXISTS casbin.rule_{name}");
+            yield format!("DROP TABLE IF EXISTS casbin.role_closure_{name}");
         }
     }
 
     /// Whether member $1 reaches role $2 through role definition `gtype` in domain $3 or $4.
     pub fn has_link_sql(&self, gtype: &str) -> String {
+        let closure_leaf = self.closure_leaf_name(gtype);
         format!(
-            "select exists (select 1 from {} where member = $1 and role = $2 and dom in ($3, $4))",
-            self.closure_leaf_name(gtype)
+            "SELECT EXISTS (
+                SELECT 1 FROM {closure_leaf}
+                WHERE member = $1 AND role = $2 AND dom IN ($3, $4)
+            )"
         )
     }
 }

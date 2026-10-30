@@ -521,15 +521,6 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     #[pg_test]
-    fn alter_model_keeps_rules() {
-        setup("alt", RBAC, "p, reader, data, read\ng, alice, reader");
-        Spi::run(&format!("select casbin.alter_model($c${}$c$, 'alt')", RBAC.replace("r.act == p.act", "r.act == p.act && r.obj == \"data\""))).unwrap();
-        assert!(pg_enforce("alt", &["alice", "data", "read"]));
-        let n: i64 = Spi::get_one("select count(*) from casbin.rule where model = 'alt'").unwrap().unwrap();
-        assert_eq!(n, 2);
-    }
-
-    #[pg_test]
     fn runs_in_parallel_workers() {
         setup("par", RBAC, "p, reader, data, read\ng, alice, reader");
         Spi::run("create table par_docs as select g as id from generate_series(1, 1000) g").unwrap();

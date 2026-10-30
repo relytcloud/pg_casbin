@@ -73,7 +73,7 @@ where casbin-go leaves the result unspecified, pg_casbin behaves as follows.
 
 - **Role depth:** at most `max_hierarchy_level` (default 10) role links are followed, as in
   casbin-go. casbin-rs stops one link earlier on simple chains. The limit is applied when the
-  role closure is built, so changing it requires `casbin.alter_model`.
+  role closure is built, so changing it requires dropping and re-creating the model.
 - **`priority(p.eft) || deny`:** the matching rule with the lowest integer `priority` decides,
   as casbin-go orders rules. Ties keep insertion order. An empty `priority` sorts last, and a
   non-integer one makes `casbin.enforce` fail with an error; casbin-go's ordering is undefined in
