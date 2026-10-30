@@ -45,14 +45,6 @@ unsafe extern "C-unwind" fn planner_hook(
     }
 }
 
-/// A rewritten FROM item: range table index `rti`, `depth` query levels up.
-#[derive(Clone)]
-struct Target {
-    depth: u32,
-    rti: u32,
-    fields: Vec<String>,
-}
-
 /// The oids of the functions the planner hook rewrites.
 #[derive(Clone, Copy, Default)]
 struct Functions {
@@ -103,8 +95,9 @@ unsafe fn functions() -> Functions {
 /// Whether the query tree contains a call that may be rewritten.
 unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
     node.as_ref().is_some_and(|n| match n.type_ {
+        NodeTag::T_FuncExpr if is_enforce(node.cast()) => true,
+        // Returning false still walks into the RTE's contents.
         NodeTag::T_RangeTblEntry => policy_call(node.cast()).is_some(),
-        NodeTag::T_FuncExpr => enforce_func_expr(node).is_some(),
         NodeTag::T_Query => pg_sys::query_tree_walker_impl(
             node.cast(),
             Some(should_rewrite),
@@ -115,68 +108,76 @@ unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, cx: *mut c_v
     })
 }
 
-struct Ctx {
-    targets: Vec<Target>,
+/// A FROM item rewritten by `rewrite_policy_rte`: range table index `rti`, `depth` query levels up.
+#[derive(Clone)]
+struct PolicyRte {
+    depth: u32,
+    rti: u32,
+    fields: Vec<String>,
+}
+
+struct Rewrite {
+    policy_rtes: Vec<PolicyRte>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
 }
 
-unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[Target]) {
-    let mut targets: Vec<Target> = outer
+/// Rewrites query `q`, given the rewritten FROM items of the queries enclosing it.
+unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[PolicyRte]) {
+    let mut policy_rtes: Vec<PolicyRte> = outer
         .iter()
-        .map(|t| Target {
-            depth: t.depth + 1,
-            ..t.clone()
+        .map(|rte| PolicyRte {
+            depth: rte.depth + 1,
+            ..rte.clone()
         })
         .collect();
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable);
     for (i, rte) in rtable.iter_ptr().enumerate() {
-        if let Some(fields) = replace_rte(rte) {
-            targets.push(Target {
+        if let Some(fields) = rewrite_policy_rte(rte) {
+            policy_rtes.push(PolicyRte {
                 depth: 0,
                 rti: i as u32 + 1,
                 fields,
             });
         }
     }
-    let mut cx = Ctx {
-        targets,
+    let mut rewrite = Rewrite {
+        policy_rtes,
         sublinks: false,
     };
-    let cxp = &mut cx as *mut Ctx as *mut c_void;
-    pg_sys::query_tree_mutator_impl(q, Some(mutate), cxp, pg_sys::QTW_DONT_COPY_QUERY as c_int);
-    if cx.sublinks {
+    pg_sys::query_tree_mutator_impl(
+        q,
+        Some(mutate),
+        (&raw mut rewrite).cast(),
+        pg_sys::QTW_DONT_COPY_QUERY as c_int,
+    );
+    if rewrite.sublinks {
         (*q).hasSubLinks = true;
     }
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> *mut pg_sys::Node {
-    if node.is_null() {
+    let Some(n) = node.as_ref() else {
         return node;
-    }
-    let ctx = &mut *(cx as *mut Ctx);
-    if is_node(node, NodeTag::T_Query) {
-        rewrite_query(node.cast(), &ctx.targets);
-        return node;
-    }
-    if let Some(call) = enforce_func_expr(node)
-        && let Some(new) = rewrite_enforce(call)
-    {
-        ctx.sublinks = true;
-        return new;
-    }
-    if is_node(node, NodeTag::T_OpExpr)
-        && let Some(new) = rewrite_op(node.cast(), &ctx.targets)
-    {
-        return new;
-    }
-    pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx)
+    };
+    let rewrite = &mut *cx.cast::<Rewrite>();
+    let new = match n.type_ {
+        NodeTag::T_Query => {
+            rewrite_query(node.cast(), &rewrite.policy_rtes);
+            Some(node)
+        }
+        NodeTag::T_FuncExpr if is_enforce(node.cast()) => {
+            rewrite_enforce(node.cast()).inspect(|_| rewrite.sublinks = true)
+        }
+        NodeTag::T_OpExpr => rewrite_policy_op(node.cast(), &rewrite.policy_rtes),
+        _ => None,
+    };
+    new.unwrap_or_else(|| pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx))
 }
 
-unsafe fn enforce_func_expr(node: *mut pg_sys::Node) -> Option<*mut pg_sys::FuncExpr> {
-    let call = node.cast::<pg_sys::FuncExpr>();
-    (is_node(node, NodeTag::T_FuncExpr) && (*call).funcid == functions().enforce).then_some(call)
+unsafe fn is_enforce(call: *mut pg_sys::FuncExpr) -> bool {
+    (*call).funcid == functions().enforce
 }
 
 /// Why a casbin.enforce() call is left to run as a function call.
@@ -205,26 +206,6 @@ struct Inlinable {
     guard: Option<*mut pg_sys::Node>,
 }
 
-/// The target list expressions of `sql`, a SELECT with parameters of `types`.
-unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
-    let sql = CString::new(sql).expect("no NUL in SQL");
-    let sql = pg_sys::pstrdup(sql.as_ptr());
-    let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql))
-        .get_ptr(0)
-        .expect("one statement");
-    let q = pg_sys::parse_analyze_fixedparams(
-        raw,
-        sql,
-        types.as_ptr(),
-        types.len() as c_int,
-        null_mut(),
-    );
-    PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList)
-        .iter_ptr()
-        .map(|entry| (*entry).expr.cast())
-        .collect()
-}
-
 unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined> {
     let args = PgList::<pg_sys::Node>::from_pg((*call).args);
     let name = args
@@ -234,35 +215,20 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     let model = Model::cached(&name).ok_or_else(|| NotInlined::ModelNotFound(name.clone()))?;
     let arity = model.request.len();
     let request = args.get_ptr(0).expect("enforce takes a request");
-    let is_const = is_node(request, NodeTag::T_Const);
     let (fields, guard): (Vec<*mut pg_sys::Node>, _) = if is_node(request, NodeTag::T_ArrayExpr)
-        && !(*(request as *mut pg_sys::ArrayExpr)).multidims
+        && !(*request.cast::<pg_sys::ArrayExpr>()).multidims
     {
         let elements =
-            PgList::<pg_sys::Node>::from_pg((*(request as *mut pg_sys::ArrayExpr)).elements);
+            PgList::<pg_sys::Node>::from_pg((*request.cast::<pg_sys::ArrayExpr>()).elements);
         (elements.iter_ptr().collect(), None)
-    } else if is_const && !(*(request as *mut pg_sys::Const)).constisnull {
+    } else if is_node(request, NodeTag::T_Const) && !(*request.cast::<pg_sys::Const>()).constisnull
+    {
         let values =
-            Vec::<Option<String>>::from_datum((*(request as *mut pg_sys::Const)).constvalue, false)
+            Vec::<Option<String>>::from_datum((*request.cast::<pg_sys::Const>()).constvalue, false)
                 .expect("a text[] constant");
         let fields = values
-            .into_iter()
-            .map(|v| {
-                let (datum, null) = match v.and_then(String::into_datum) {
-                    Some(d) => (d, false),
-                    None => (pg_sys::Datum::from(0usize), true),
-                };
-                pg_sys::makeConst(
-                    pg_sys::TEXTOID,
-                    -1,
-                    pg_sys::DEFAULT_COLLATION_OID,
-                    -1,
-                    datum,
-                    null,
-                    false,
-                )
-                .cast()
-            })
+            .iter()
+            .map(|v| make_text_const(v.as_deref()))
             .collect();
         (fields, None)
     } else {
@@ -285,14 +251,14 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
                 ELSE casbin.enforce($1, {model_name})
             END"
         );
-        let mut sub = Substitution {
+        let mut substitution = Substitution {
             elems: &[request],
             depth: 0,
         };
-        let sub = &mut sub as *mut Substitution as *mut c_void;
+        let cx = (&raw mut substitution).cast();
         let mut exprs: Vec<*mut pg_sys::Node> = parse_select(&sql, &[pg_sys::TEXTARRAYOID])
             .into_iter()
-            .map(|e| substitute(e, sub))
+            .map(|e| substitute(e, cx))
             .collect();
         let guard = exprs.pop();
         (exprs, guard)
@@ -338,53 +304,43 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
     let expr = parse_select(&model.check_sql(), &types)[0];
-    // Rule tables read by the inserted subqueries are checked as the extension owner, as
-    // casbin.enforce() itself reads them.
-    unsafe extern "C-unwind" fn check_as_owner(
-        node: *mut pg_sys::Node,
-        owner: *mut c_void,
-    ) -> bool {
-        if node.is_null() {
-            return false;
-        }
-        if is_node(node, NodeTag::T_Query) {
-            let q = node as *mut pg_sys::Query;
-            for info in PgList::<pg_sys::RTEPermissionInfo>::from_pg((*q).rteperminfos).iter_ptr() {
-                (*info).checkAsUser = *(owner as *const Oid);
-            }
-            return pg_sys::query_tree_walker_impl(q, Some(check_as_owner), owner, 0);
-        }
-        pg_sys::expression_tree_walker_impl(node, Some(check_as_owner), owner)
-    }
     let (_, mut owner) = crate::model::model_relid_and_owner();
-    check_as_owner(expr, &mut owner as *mut Oid as *mut c_void);
-    let mut sub = Substitution {
+    check_as_owner(expr, (&raw mut owner).cast());
+    let mut substitution = Substitution {
         elems: &fields,
         depth: 0,
     };
-    let expr = substitute(expr, &mut sub as *mut Substitution as *mut c_void);
+    let expr = substitute(expr, (&raw mut substitution).cast());
     // enforce() is false, never NULL, when a request field is NULL.
-    let mut conds = PgList::<pg_sys::Node>::new();
-    if let Some(guard) = guard {
-        conds.push(guard);
-    }
-    for e in &fields {
-        if is_node(*e, NodeTag::T_Const) && !(*(*e as *mut pg_sys::Const)).constisnull {
-            continue;
+    let not_null = fields
+        .iter()
+        .filter(|&&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
+        .map(|&e| {
+            let test = pg_sys::palloc0(size_of::<pg_sys::NullTest>()).cast::<pg_sys::NullTest>();
+            (*test).xpr.type_ = NodeTag::T_NullTest;
+            (*test).arg = pg_sys::copyObjectImpl(e.cast()).cast();
+            (*test).nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;
+            (*test).location = -1;
+            test.cast()
+        });
+    Some(make_and(
+        guard.into_iter().chain(not_null).chain([expr]).collect(),
+    ))
+}
+
+/// Rule tables read by the inserted subqueries are checked as the extension owner, as
+/// casbin.enforce() itself reads them.
+unsafe extern "C-unwind" fn check_as_owner(node: *mut pg_sys::Node, owner: *mut c_void) -> bool {
+    node.as_ref().is_some_and(|n| match n.type_ {
+        NodeTag::T_Query => {
+            let q = node.cast::<pg_sys::Query>();
+            for info in PgList::<pg_sys::RTEPermissionInfo>::from_pg((*q).rteperminfos).iter_ptr() {
+                (*info).checkAsUser = *owner.cast::<Oid>();
+            }
+            pg_sys::query_tree_walker_impl(q, Some(check_as_owner), owner, 0)
         }
-        let test =
-            pg_sys::palloc0(std::mem::size_of::<pg_sys::NullTest>()) as *mut pg_sys::NullTest;
-        (*test).xpr.type_ = NodeTag::T_NullTest;
-        (*test).arg = pg_sys::copyObjectImpl((*e).cast()).cast();
-        (*test).nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;
-        (*test).location = -1;
-        conds.push(test.cast());
-    }
-    if conds.is_empty() {
-        return Some(expr);
-    }
-    conds.push(expr);
-    Some(pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, conds.into_pg(), -1).cast())
+        _ => pg_sys::expression_tree_walker_impl(node, Some(check_as_owner), owner),
+    })
 }
 
 struct Substitution<'a> {
@@ -399,31 +355,32 @@ unsafe extern "C-unwind" fn substitute(
     node: *mut pg_sys::Node,
     cx: *mut c_void,
 ) -> *mut pg_sys::Node {
-    if node.is_null() {
+    let Some(n) = node.as_ref() else {
         return node;
-    }
-    let sub = &mut *(cx as *mut Substitution);
-    if is_node(node, NodeTag::T_Param) {
-        let param = node as *mut pg_sys::Param;
-        if (*param).paramkind == pg_sys::ParamKind::PARAM_EXTERN {
-            let e = pg_sys::copyObjectImpl(sub.elems[(*param).paramid as usize - 1].cast())
-                as *mut pg_sys::Node;
-            if sub.depth > 0 {
-                pg_sys::IncrementVarSublevelsUp(e, sub.depth as c_int, 0);
+    };
+    let substitution = &mut *cx.cast::<Substitution>();
+    match n.type_ {
+        NodeTag::T_Param
+            if (*node.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN =>
+        {
+            let i = (*node.cast::<pg_sys::Param>()).paramid as usize - 1;
+            let e = pg_sys::copyObjectImpl(substitution.elems[i].cast()).cast();
+            if substitution.depth > 0 {
+                pg_sys::IncrementVarSublevelsUp(e, substitution.depth as c_int, 0);
             }
-            return e;
+            e
         }
+        NodeTag::T_Query => {
+            substitution.depth += 1;
+            let q = pg_sys::query_tree_mutator_impl(node.cast(), Some(substitute), cx, 0);
+            substitution.depth -= 1;
+            q.cast()
+        }
+        _ => pg_sys::expression_tree_mutator_impl(node, Some(substitute), cx),
     }
-    if is_node(node, NodeTag::T_Query) {
-        sub.depth += 1;
-        let q = pg_sys::query_tree_mutator_impl(node.cast(), Some(substitute), cx, 0);
-        sub.depth -= 1;
-        return q.cast();
-    }
-    pg_sys::expression_tree_mutator_impl(node, Some(substitute), cx)
 }
 
-/// The single function call of a function RTE, if it is casbin.get_policy or casbin.get_role.
+/// The call of a FROM item that is just casbin.get_policy(...) or casbin.get_role(...).
 unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::FuncExpr> {
     if (*rte).rtekind != pg_sys::RTEKind::RTE_FUNCTION || (*rte).funcordinality {
         return None;
@@ -436,52 +393,110 @@ unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::Fu
     if !is_node(expr, NodeTag::T_FuncExpr) {
         return None;
     }
-    let call = expr as *mut pg_sys::FuncExpr;
+    let call = expr.cast::<pg_sys::FuncExpr>();
     let f = functions();
     [f.get_policy, f.get_role]
         .contains(&(*call).funcid)
         .then_some(call)
 }
 
-/// Replaces our function RTE by a subquery; returns the rule's field names.
-unsafe fn replace_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
+/// Replaces a casbin.get_policy/casbin.get_role FROM item by a subquery; returns the rule's field
+/// names.
+unsafe fn rewrite_policy_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
     let call = policy_call(rte)?;
     let args = PgList::<pg_sys::Node>::from_pg((*call).args);
     let ptype = text_const(args.get_ptr(0)?)?;
     let model = text_const(args.get_ptr(1)?)?;
     let fields = Model::cached(&model)?.field_names(&ptype)?;
-    let cols: Vec<String> = (0..fields.len()).map(|i| format!("v{i}")).collect();
-    let keys: Vec<String> = fields.iter().map(|f| f.quoted()).collect();
-    let sql = format!(
-        "select pg_catalog.jsonb_object(array[{keys}]::text[], array[{cols}]::text[]), {cols} \
-         from casbin.rule where model operator(pg_catalog.=) {m} and ptype operator(pg_catalog.=) {pt} \
-         order by id",
-        keys = keys.join(", "),
-        cols = cols.join(", "),
-        m = model.quoted(),
-        pt = ptype.quoted(),
+    let columns: Vec<String> = (0..fields.len()).map(|i| format!("v{i}")).collect();
+    let sql =
+        format!(
+        "SELECT pg_catalog.jsonb_object(ARRAY[{keys}]::text[], ARRAY[{columns}]::text[]), {columns}
+        FROM casbin.rule
+        WHERE model OPERATOR(pg_catalog.=) {model}
+        AND ptype OPERATOR(pg_catalog.=) {ptype}
+        ORDER BY id",
+        keys = fields.iter().map(|f| f.quoted()).collect::<Vec<_>>().join(", "),
+        columns = columns.join(", "),
+        model = model.quoted(),
+        ptype = ptype.quoted(),
     );
-    let sql = pg_sys::pstrdup(CString::new(sql).expect("no NUL in SQL").as_ptr());
-    let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql)).get_ptr(0)?;
-    let sub = pg_sys::parse_analyze_fixedparams(raw, sql, null_mut(), 0, null_mut());
-
     (*rte).rtekind = pg_sys::RTEKind::RTE_SUBQUERY;
-    (*rte).subquery = sub;
+    (*rte).subquery = parse_query(&sql, &[]);
     (*rte).functions = null_mut();
     (*rte).security_barrier = false;
     let mut names = PgList::<pg_sys::Node>::from_pg((*(*rte).eref).colnames);
-    for c in &cols {
-        names.push(
-            pg_sys::makeString(pg_sys::pstrdup(CString::new(c.as_str()).unwrap().as_ptr())).cast(),
-        );
+    for column in &columns {
+        let column = CString::new(column.as_str()).expect("no NUL in a column name");
+        names.push(pg_sys::makeString(pg_sys::pstrdup(column.as_ptr())).cast());
     }
     (*(*rte).eref).colnames = names.into_pg();
     Some(fields)
 }
 
+/// Replaces `p ->> 'field'` and `p @> '{"field": "value", ...}'` on a rewritten FROM item's
+/// output `p` by its field columns.
+unsafe fn rewrite_policy_op(
+    op: *mut pg_sys::OpExpr,
+    policy_rtes: &[PolicyRte],
+) -> Option<*mut pg_sys::Node> {
+    let args = PgList::<pg_sys::Node>::from_pg((*op).args);
+    if args.len() != 2 || !is_node(args.get_ptr(0)?, NodeTag::T_Var) {
+        return None;
+    }
+    let var = args.get_ptr(0)?.cast::<pg_sys::Var>();
+    let rte = policy_rtes.iter().find(|rte| {
+        (*var).varno as u32 == rte.rti && (*var).varlevelsup == rte.depth && (*var).varattno == 1
+    })?;
+    let opcode = pg_sys::get_opcode((*op).opno);
+    if opcode == Oid::from(pg_sys::F_JSONB_OBJECT_FIELD_TEXT) {
+        let key = text_const(args.get_ptr(1)?)?;
+        let i = rte
+            .fields
+            .iter()
+            .position(|f| *f == key)
+            .ok_or_else(|| Error::UnknownRuleField {
+                key: key.clone(),
+                fields: rte.fields.clone(),
+            })
+            .or_pg_error();
+        return Some(field_var(var, i));
+    }
+    if opcode == Oid::from(pg_sys::F_JSONB_CONTAINS) {
+        let c = args.get_ptr(1)?;
+        if !is_node(c, NodeTag::T_Const) || (*c.cast::<pg_sys::Const>()).constisnull {
+            return None;
+        }
+        let json = JsonB::from_datum((*c.cast::<pg_sys::Const>()).constvalue, false)?;
+        let conds = json
+            .0
+            .as_object()
+            .filter(|o| !o.is_empty())?
+            .iter()
+            .map(|(k, v)| {
+                let i = rte.fields.iter().position(|f| f == k)?;
+                Some(
+                    pg_sys::make_opclause(
+                        Oid::from(pg_sys::TextEqualOperator),
+                        pg_sys::BOOLOID,
+                        false,
+                        field_var(var, i).cast(),
+                        make_text_const(Some(v.as_str()?)).cast(),
+                        pg_sys::InvalidOid,
+                        pg_sys::DEFAULT_COLLATION_OID,
+                    )
+                    .cast(),
+                )
+            })
+            .collect::<Option<_>>()?;
+        return Some(make_and(conds));
+    }
+    None
+}
+
 /// A text Var for field `i` of the rewritten FROM item `var` points at.
 unsafe fn field_var(var: *mut pg_sys::Var, i: usize) -> *mut pg_sys::Node {
-    let v = pg_sys::copyObjectImpl(var.cast()) as *mut pg_sys::Var;
+    let v = pg_sys::copyObjectImpl(var.cast()).cast::<pg_sys::Var>();
     (*v).varattno = (i + 2) as pg_sys::AttrNumber;
     (*v).varattnosyn = (*v).varattno;
     (*v).vartype = pg_sys::TEXTOID;
@@ -490,66 +505,46 @@ unsafe fn field_var(var: *mut pg_sys::Var, i: usize) -> *mut pg_sys::Node {
     v.cast()
 }
 
-unsafe fn rewrite_op(op: *mut pg_sys::OpExpr, targets: &[Target]) -> Option<*mut pg_sys::Node> {
-    let args = PgList::<pg_sys::Node>::from_pg((*op).args);
-    if args.len() != 2 || !is_node(args.get_ptr(0)?, NodeTag::T_Var) {
-        return None;
+/// The analyzed `sql`, a single statement with parameters of `types`.
+unsafe fn parse_query(sql: &str, types: &[Oid]) -> *mut pg_sys::Query {
+    let sql = pg_sys::pstrdup(CString::new(sql).expect("no NUL in SQL").as_ptr());
+    let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql))
+        .get_ptr(0)
+        .expect("one statement");
+    pg_sys::parse_analyze_fixedparams(raw, sql, types.as_ptr(), types.len() as c_int, null_mut())
+}
+
+/// The target list expressions of `sql`, a SELECT with parameters of `types`.
+unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
+    PgList::<pg_sys::TargetEntry>::from_pg((*parse_query(sql, types)).targetList)
+        .iter_ptr()
+        .map(|entry| (*entry).expr.cast())
+        .collect()
+}
+
+/// A text constant; NULL for None.
+unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
+    let datum = value.and_then(IntoDatum::into_datum);
+    pg_sys::makeConst(
+        pg_sys::TEXTOID,
+        -1,
+        pg_sys::DEFAULT_COLLATION_OID,
+        -1,
+        datum.unwrap_or(pg_sys::Datum::from(0usize)),
+        datum.is_none(),
+        false,
+    )
+    .cast()
+}
+
+/// The conjunction of `conds`, which is not empty.
+unsafe fn make_and(mut conds: Vec<*mut pg_sys::Node>) -> *mut pg_sys::Node {
+    if conds.len() == 1 {
+        return conds.pop().expect("one condition");
     }
-    let var = args.get_ptr(0)? as *mut pg_sys::Var;
-    let t = targets.iter().find(|t| {
-        (*var).varno as u32 == t.rti && (*var).varlevelsup == t.depth && (*var).varattno == 1
-    })?;
-    let opcode = pg_sys::get_opcode((*op).opno);
-    if opcode == Oid::from(pg_sys::F_JSONB_OBJECT_FIELD_TEXT) {
-        let key = text_const(args.get_ptr(1)?)?;
-        let i = t
-            .fields
-            .iter()
-            .position(|f| *f == key)
-            .ok_or_else(|| Error::UnknownRuleField {
-                key: key.clone(),
-                fields: t.fields.clone(),
-            })
-            .or_pg_error();
-        return Some(field_var(var, i));
+    let mut list = PgList::<pg_sys::Node>::new();
+    for cond in conds {
+        list.push(cond);
     }
-    if opcode == Oid::from(pg_sys::F_JSONB_CONTAINS) {
-        let c = args.get_ptr(1)?;
-        if !is_node(c, NodeTag::T_Const) || (*(c as *mut pg_sys::Const)).constisnull {
-            return None;
-        }
-        let json = JsonB::from_datum((*(c as *mut pg_sys::Const)).constvalue, false)?;
-        let obj = json.0.as_object().filter(|o| !o.is_empty())?;
-        let mut conds = PgList::<pg_sys::Node>::new();
-        for (k, v) in obj {
-            let i = t.fields.iter().position(|f| f == k)?;
-            let value = pg_sys::makeConst(
-                pg_sys::TEXTOID,
-                -1,
-                pg_sys::DEFAULT_COLLATION_OID,
-                -1,
-                v.as_str()?.into_datum()?,
-                false,
-                false,
-            );
-            conds.push(
-                pg_sys::make_opclause(
-                    Oid::from(pg_sys::TextEqualOperator),
-                    pg_sys::BOOLOID,
-                    false,
-                    field_var(var, i).cast(),
-                    value.cast(),
-                    pg_sys::InvalidOid,
-                    pg_sys::DEFAULT_COLLATION_OID,
-                )
-                .cast(),
-            );
-        }
-        return Some(if conds.len() == 1 {
-            conds.get_ptr(0)?
-        } else {
-            pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, conds.into_pg(), -1).cast()
-        });
-    }
-    None
+    pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, list.into_pg(), -1).cast()
 }

@@ -908,6 +908,17 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     #[pg_test]
+    fn enforce_inlined_inside_function_call() {
+        setup("nested", ACL, "p, alice, data, read");
+        let plan = texts(
+            "explain (costs off) \
+             select pg_catalog.booleq(casbin.enforce(array['alice', 'data', 'read'], 'nested'), true)",
+        )
+        .join("\n");
+        assert!(plan.contains("rule_nested__p"), "{plan}");
+    }
+
+    #[pg_test]
     fn default_model() {
         Spi::run(&format!("select casbin.create_model($c${ACL}$c$)")).unwrap();
         Spi::run("select casbin.add_policy(array['alice', 'data1', 'read'])").unwrap();
