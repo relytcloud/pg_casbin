@@ -1,13 +1,8 @@
-//! Planner hook, for calls whose model argument is a constant:
-//! * `pgcasbin.enforce(request, model)` is replaced by the model's compiled decision expression with
-//!   the request expressions substituted, so the planner can turn it into semi/anti-joins;
-//! * a `pgcasbin.get_policy`/`pgcasbin.get_role` call in FROM is replaced by a subquery over the model's
-//!   rules that also exposes `v0..vN`, and `p ->> 'field'` and `p @> '{"field": "value"}'` on its
-//!   output are rewritten into those columns, so filters reach the rule table's indexes.
+//! Planner hook to rewrite pgcasbin functions into plain SQL that the planner can optimize.
 //!
-//! Anything else keeps the plain functions.
-//!
-//! Rewritten queries read the rule tables as the extension owner; callers need no privileges on them.
+//! Current rewrite passes:
+//! - `pgcasbin.enforce(request, model)`
+//! - `pgcasbin.get_policy`/`pgcasbin.get_role`
 
 use crate::EXTSCHEMA;
 use crate::Error;
@@ -99,7 +94,7 @@ unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, cx: *mut c_v
     node.as_ref().is_some_and(|n| match n.type_ {
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => true,
         // Returning false still walks into the RTE's contents.
-        NodeTag::T_RangeTblEntry => policy_call(node.cast()).is_some(),
+        NodeTag::T_RangeTblEntry => list_rte_func(node.cast()).is_some(),
         NodeTag::T_Query => pg_sys::query_tree_walker_impl(
             node.cast(),
             Some(should_rewrite),
@@ -110,33 +105,33 @@ unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, cx: *mut c_v
     })
 }
 
-/// A FROM item rewritten by `rewrite_policy_rte`: range table index `rti`, `depth` query levels up.
+/// A FROM item rewritten by `rewrite_list_rte`: range table index `rti`, `depth` query levels up.
 #[derive(Clone)]
-struct PolicyRte {
+struct ListRte {
     depth: u32,
     rti: u32,
     fields: Vec<String>,
 }
 
 struct Rewrite {
-    policy_rtes: Vec<PolicyRte>,
+    list_rtes: Vec<ListRte>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
 }
 
 /// Rewrites query `q`, given the rewritten FROM items of the queries enclosing it.
-unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[PolicyRte]) {
-    let mut policy_rtes: Vec<PolicyRte> = outer
+unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[ListRte]) {
+    let mut list_rtes: Vec<ListRte> = outer
         .iter()
-        .map(|rte| PolicyRte {
+        .map(|rte| ListRte {
             depth: rte.depth + 1,
             ..rte.clone()
         })
         .collect();
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable);
     for (i, rte) in rtable.iter_ptr().enumerate() {
-        if let Some(fields) = rewrite_policy_rte(rte) {
-            policy_rtes.push(PolicyRte {
+        if let Some(fields) = rewrite_list_rte(rte) {
+            list_rtes.push(ListRte {
                 depth: 0,
                 rti: i as u32 + 1,
                 fields,
@@ -144,7 +139,7 @@ unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[PolicyRte]) {
         }
     }
     let mut rewrite = Rewrite {
-        policy_rtes,
+        list_rtes,
         sublinks: false,
     };
     pg_sys::query_tree_mutator_impl(
@@ -166,13 +161,13 @@ unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> 
     let rewrite = &mut *cx.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
-            rewrite_query(node.cast(), &rewrite.policy_rtes);
+            rewrite_query(node.cast(), &rewrite.list_rtes);
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => {
             rewrite_enforce(node.cast()).inspect(|_| rewrite.sublinks = true)
         }
-        NodeTag::T_OpExpr => rewrite_policy_op(node.cast(), &rewrite.policy_rtes),
+        NodeTag::T_OpExpr => rewrite_list_op(node.cast(), &rewrite.list_rtes),
         _ => None,
     };
     new.unwrap_or_else(|| pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx))
@@ -406,7 +401,7 @@ unsafe extern "C-unwind" fn substitute(
 }
 
 /// The call of a FROM item that is just pgcasbin.get_policy(...) or pgcasbin.get_role(...).
-unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::FuncExpr> {
+unsafe fn list_rte_func(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::FuncExpr> {
     if (*rte).rtekind != pg_sys::RTEKind::RTE_FUNCTION || (*rte).funcordinality {
         return None;
     }
@@ -425,10 +420,10 @@ unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::Fu
         .then_some(call)
 }
 
-/// Replaces a pgcasbin.get_policy/casbin.get_role FROM item by a subquery; returns the rule's field
+/// Replaces a pgcasbin.get_policy/pgcasbin.get_role FROM item by a subquery; returns the rule's field
 /// names.
-unsafe fn rewrite_policy_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
-    let call = policy_call(rte)?;
+unsafe fn rewrite_list_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
+    let call = list_rte_func(rte)?;
     let args = positional_args(call);
     let ptype = text_const(args.get_ptr(0)?)?;
     let model = text_const(args.get_ptr(1)?)?;
@@ -463,16 +458,16 @@ unsafe fn rewrite_policy_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<Stri
 
 /// Replaces `p ->> 'field'` and `p @> '{"field": "value", ...}'` on a rewritten FROM item's
 /// output `p` by its field columns.
-unsafe fn rewrite_policy_op(
+unsafe fn rewrite_list_op(
     op: *mut pg_sys::OpExpr,
-    policy_rtes: &[PolicyRte],
+    list_rtes: &[ListRte],
 ) -> Option<*mut pg_sys::Node> {
     let args = PgList::<pg_sys::Node>::from_pg((*op).args);
     if args.len() != 2 || !is_node(args.get_ptr(0)?, NodeTag::T_Var) {
         return None;
     }
     let var = args.get_ptr(0)?.cast::<pg_sys::Var>();
-    let rte = policy_rtes.iter().find(|rte| {
+    let rte = list_rtes.iter().find(|rte| {
         (*var).varno as u32 == rte.rti && (*var).varlevelsup == rte.depth && (*var).varattno == 1
     })?;
     let opcode = pg_sys::get_opcode((*op).opno);
