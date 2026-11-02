@@ -1,0 +1,3 @@
+#!/bin/sh
+# pg_regress launcher: psql with terse errors, as `cargo pgrx regress` runs it.
+exec "$@" -v VERBOSITY=terse
