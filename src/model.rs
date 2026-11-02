@@ -5,7 +5,7 @@
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Unescape};
-use crate::pg::OrPgError;
+use crate::pg::{OkOrPgError, UnwrapOrPgError};
 use casbin::Model as _;
 use pgrx::JsonB;
 use pgrx::prelude::*;
@@ -275,15 +275,14 @@ impl Model {
                     Some(1),
                     &[name.into()],
                 )
-                .or_pg_error();
+                .unwrap_or_pg_error();
             if t.is_empty() {
                 return None;
             }
-            let (json, version) = t.first().get_two::<JsonB, i32>().or_pg_error();
+            let (json, version) = t.first().get_two::<JsonB, i32>().unwrap_or_pg_error();
             (version == Some(COMPILER_VERSION))
-                .ok_or_else(|| crate::Error::OutdatedModel(name.to_owned()))
-                .or_pg_error();
-            Some(serde_json::from_value(json.expect("compiled is not null").0).or_pg_error())
+                .ok_or_pg_error(|| crate::Error::OutdatedModel(name.to_owned()));
+            Some(serde_json::from_value(json.expect("compiled is not null").0).unwrap_or_pg_error())
         })?;
         let m = Rc::new(m);
         MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
@@ -412,7 +411,7 @@ pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
             .first()
             .get_two::<pg_sys::Oid, pg_sys::Oid>()
         })
-        .or_pg_error();
+        .unwrap_or_pg_error();
         let catalog = (
             relid.expect("the model table exists"),
             owner.expect("the model table has an owner"),
@@ -439,15 +438,15 @@ fn create_model(
     max_hierarchy_level: default!(i32, 10),
     role_domain_wildcard: default!(Option<&str>, "NULL"),
 ) {
-    check_name(model).or_pg_error();
+    check_name(model).unwrap_or_pg_error();
     let c = Model::new(model, conf, max_hierarchy_level, role_domain_wildcard)
         .map_err(|source| crate::Error::Config {
             name: model.to_owned(),
             source,
         })
-        .or_pg_error();
+        .unwrap_or_pg_error();
     crate::pg::Spi::privileged_connect_mut(|client| {
-        let compiled = JsonB(serde_json::to_value(&c).or_pg_error());
+        let compiled = JsonB(serde_json::to_value(&c).unwrap_or_pg_error());
         let inserted = client
             .update(
                 &format!(
@@ -458,13 +457,11 @@ fn create_model(
                 None,
                 &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
             )
-            .or_pg_error()
+            .unwrap_or_pg_error()
             .len();
-        (inserted > 0)
-            .ok_or_else(|| crate::Error::ModelExists(model.to_owned()))
-            .or_pg_error();
+        (inserted > 0).ok_or_pg_error(|| crate::Error::ModelExists(model.to_owned()));
         for sql in c.create_sql_iter().chain(c.create_index_sql_iter()) {
-            client.update(sql.as_str(), None, &[]).or_pg_error();
+            client.update(sql.as_str(), None, &[]).unwrap_or_pg_error();
         }
     });
     invalidate_model_relcache();
@@ -473,7 +470,7 @@ fn create_model(
 /// Drops a model and all of its rules.
 #[pg_extern(volatile, security_definer)]
 fn drop_model(model: &str) {
-    check_name(model).or_pg_error();
+    check_name(model).unwrap_or_pg_error();
     crate::pg::Spi::privileged_connect_mut(|client| {
         let deleted = client
             .update(
@@ -481,13 +478,11 @@ fn drop_model(model: &str) {
                 None,
                 &[model.into()],
             )
-            .or_pg_error()
+            .unwrap_or_pg_error()
             .len();
-        (deleted > 0)
-            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))
-            .or_pg_error();
+        (deleted > 0).ok_or_pg_error(|| crate::Error::ModelNotFound(model.to_owned()));
         for sql in Model::drop_sql_iter(model) {
-            client.update(sql.as_str(), None, &[]).or_pg_error();
+            client.update(sql.as_str(), None, &[]).unwrap_or_pg_error();
         }
     });
     invalidate_model_relcache();

@@ -3,8 +3,8 @@
 
 use crate::EXTSCHEMA;
 use crate::model::{Effect, Model, rule_columns};
-use crate::pg::OrPgError;
 use crate::pg::Quote;
+use crate::pg::{OkOrPgError, UnwrapOrPgError};
 use pgrx::FromDatum;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -26,9 +26,7 @@ fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default
             Vec::<Option<String>>::from_datum(pg_sys::Datum::from(array), false),
         )
     };
-    (ndim <= 1)
-        .ok_or(crate::Error::MultidimensionalRequest)
-        .or_pg_error();
+    (ndim <= 1).ok_or_pg_error(|| crate::Error::MultidimensionalRequest);
     let Some(Some(values)) = values.map(|values| values.into_iter().collect::<Option<Vec<_>>>())
     else {
         return false;
@@ -36,15 +34,12 @@ fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default
     let vals: Vec<&str> = values.iter().map(String::as_str).collect();
     crate::pg::privileged(|| {
         let m = Model::new_from_cached(model)
-            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))
-            .or_pg_error();
-        (vals.len() == m.request.len())
-            .ok_or_else(|| crate::Error::RequestFields {
-                model: model.to_owned(),
-                expected: m.request.len(),
-                got: vals.len(),
-            })
-            .or_pg_error();
+            .ok_or_pg_error(|| crate::Error::ModelNotFound(model.to_owned()));
+        (vals.len() == m.request.len()).ok_or_pg_error(|| crate::Error::RequestFields {
+            model: model.to_owned(),
+            expected: m.request.len(),
+            got: vals.len(),
+        });
         m.enforce(&vals)
     })
 }
@@ -443,7 +438,7 @@ impl Model {
                 let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.request.len()];
                 client
                     .prepare(self.check_sql.as_str(), &types)
-                    .or_pg_error()
+                    .unwrap_or_pg_error()
                     .keep()
             });
             let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
@@ -452,7 +447,7 @@ impl Model {
                 .first()
                 .get_one::<bool>()
         })
-        .or_pg_error()
+        .unwrap_or_pg_error()
         .unwrap_or(false)
     }
 

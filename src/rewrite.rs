@@ -12,7 +12,7 @@
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::Model;
-use crate::pg::{OrPgError, Quote, is_node, text_const};
+use crate::pg::{OkOrPgError, Quote, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
@@ -479,11 +479,10 @@ unsafe fn rewrite_policy_op(
             .fields
             .iter()
             .position(|f| *f == key)
-            .ok_or_else(|| Error::UnknownRuleField {
+            .ok_or_pg_error(|| Error::UnknownRuleField {
                 key: key.clone(),
                 fields: rte.fields.clone(),
-            })
-            .or_pg_error();
+            });
         return Some(field_var(var, i));
     }
     if opcode == Oid::from(pg_sys::F_JSONB_CONTAINS) {

@@ -40,7 +40,7 @@ fn usage_guide() -> &'static str {
 /// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.
 const EXTSCHEMA: &str = "pgcasbin";
 
-/// Every error pg_casbin raises; `crate::pg::OrPgError` reports it as a Postgres ERROR.
+/// Every error pg_casbin raises; `crate::pg::UnwrapOrPgError` reports it as a Postgres ERROR.
 #[derive(Debug, thiserror::Error)]
 enum Error {
     // Models.
@@ -109,13 +109,35 @@ pub(crate) mod pg {
     use std::fmt::Display;
 
     /// Raises a Postgres ERROR for an `Err`.
-    pub trait OrPgError<T> {
-        fn or_pg_error(self) -> T;
+    pub trait UnwrapOrPgError<T> {
+        fn unwrap_or_pg_error(self) -> T;
     }
 
-    impl<T, E: Display> OrPgError<T> for Result<T, E> {
-        fn or_pg_error(self) -> T {
+    impl<T, E: Display> UnwrapOrPgError<T> for Result<T, E> {
+        fn unwrap_or_pg_error(self) -> T {
             self.unwrap_or_else(|e| error!("{e}"))
+        }
+    }
+
+    /// Raises a Postgres ERROR for `false` or `None`.
+    pub trait OkOrPgError {
+        type Output;
+        fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) -> Self::Output;
+    }
+
+    impl OkOrPgError for bool {
+        type Output = ();
+        fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) {
+            if !self {
+                error!("{}", err())
+            }
+        }
+    }
+
+    impl<T> OkOrPgError for Option<T> {
+        type Output = T;
+        fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) -> T {
+            self.unwrap_or_else(|| error!("{}", err()))
         }
     }
 
