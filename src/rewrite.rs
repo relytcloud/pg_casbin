@@ -199,6 +199,23 @@ enum NotInlined {
     VolatileRequest,
 }
 
+/// A call's arguments in declaration order, named arguments placed and defaults filled in.
+unsafe fn positional_args(call: *mut pg_sys::FuncExpr) -> PgList<pg_sys::Node> {
+    let tuple = pg_sys::SearchSysCache1(
+        pg_sys::SysCacheIdentifier::PROCOID as c_int,
+        pg_sys::Datum::from((*call).funcid),
+    );
+    assert!(!tuple.is_null(), "cache lookup failed for function {:?}", (*call).funcid);
+    let args = pg_sys::expand_function_arguments(
+        pg_sys::list_copy((*call).args),
+        false,
+        (*call).funcresulttype,
+        tuple,
+    );
+    pg_sys::ReleaseSysCache(tuple);
+    PgList::from_pg(args)
+}
+
 /// An inlinable pgcasbin.enforce() call: its model, an expression per request field, and for a
 /// request that is neither ARRAY[...] nor a constant array, a guard sending arrays of another
 /// shape (or NULL) to the function itself.
@@ -209,7 +226,7 @@ struct Inlinable {
 }
 
 unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined> {
-    let args = PgList::<pg_sys::Node>::from_pg((*call).args);
+    let args = positional_args(call);
     let name = args
         .get_ptr(1)
         .and_then(|node| text_const(node))
@@ -406,7 +423,7 @@ unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::Fu
 /// names.
 unsafe fn rewrite_policy_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
     let call = policy_call(rte)?;
-    let args = PgList::<pg_sys::Node>::from_pg((*call).args);
+    let args = positional_args(call);
     let ptype = text_const(args.get_ptr(0)?)?;
     let model = text_const(args.get_ptr(1)?)?;
     let fields = Model::cached(&model)?.field_names(&ptype)?;

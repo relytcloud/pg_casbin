@@ -1,4 +1,4 @@
-comment = 'Casbin-compatible authorization inside Postgres'
+comment = 'Casbin-compatible authorization inside Postgres; usage: select pgcasbin.usage_guide()'
 default_version = '@CARGO_VERSION@'
 module_pathname = 'pg_casbin'
 schema = pgcasbin

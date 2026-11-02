@@ -170,6 +170,42 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d
                                              Filter: ((member = 'dave'::text) AND (dom = ''::text))
 (21 rows)
 
+-- A named model argument is inlined like a positional one.
+explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], model => 'card');
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = rule_card__p.v1)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: rule_card__p.v1
+               ->  Nested Loop
+                     ->  HashAggregate
+                           Group Key: ('alice'::text)
+                           ->  Append
+                                 ->  Result
+                                 ->  Seq Scan on role_closure_card__g c
+                                       Filter: ((member = 'alice'::text) AND (dom = ''::text))
+                     ->  Append
+                           ->  Index Only Scan using rule_card__p_v2_v0_v1_idx on rule_card__p
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ('alice'::text)))
+                           ->  Subquery Scan on "*SELECT* 2"
+                                 Filter: (('alice'::text) = "*SELECT* 2"."?column?")
+                                 ->  Result
+                                       One-Time Filter: false
+(20 rows)
+
+explain (costs off) select p from pgcasbin.get_policy(model => 'card') p where p->>'sub' = 'reader';
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Subquery Scan on p
+   ->  Sort
+         Sort Key: rule.id
+         ->  Index Scan using rule_card__p_model_ptype_v0_v1_v2_v3_v4_v5_key on rule_card__p rule
+               Index Cond: ((model = 'card'::text) AND (ptype = 'p'::text) AND (v0 = 'reader'::text))
+(5 rows)
+
 -- A prepared statement plans per user the same way.
 prepare readable(text) as select id from docs d where pgcasbin.enforce(array[$1, d.id, 'read'], 'card');
 explain (costs off) execute readable('alice');

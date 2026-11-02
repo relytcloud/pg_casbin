@@ -46,6 +46,10 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.
 explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', d.id, 'write'], 'card');
 explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d.id, 'write'], 'card');
 
+-- A named model argument is inlined like a positional one.
+explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], model => 'card');
+explain (costs off) select p from pgcasbin.get_policy(model => 'card') p where p->>'sub' = 'reader';
+
 -- A prepared statement plans per user the same way.
 prepare readable(text) as select id from docs d where pgcasbin.enforce(array[$1, d.id, 'read'], 'card');
 explain (costs off) execute readable('alice');

@@ -32,6 +32,12 @@ pub extern "C-unwind" fn _PG_init() {
     rewrite::register_planner_hook();
 }
 
+/// docs/usage.md: `select pgcasbin.usage_guide();`
+#[pg_extern(immutable, parallel_safe)]
+fn usage_guide() -> &'static str {
+    include_str!("../docs/usage.md")
+}
+
 /// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.
 pub(crate) const EXTSCHEMA: &str = "pgcasbin";
 
