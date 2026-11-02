@@ -14,7 +14,6 @@ use pgrx::prelude::*;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;
-mod enforce;
 mod matcher;
 mod model;
 mod rewrite;
@@ -39,11 +38,11 @@ fn usage_guide() -> &'static str {
 }
 
 /// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.
-pub(crate) const EXTSCHEMA: &str = "pgcasbin";
+const EXTSCHEMA: &str = "pgcasbin";
 
 /// Every error pg_casbin raises; `crate::pg::OrPgError` reports it as a Postgres ERROR.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
+enum Error {
     // Models.
     #[error(
         "invalid model name \"{0}\": use at most 32 lowercase letters, digits and single underscores, \

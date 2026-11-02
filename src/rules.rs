@@ -94,7 +94,7 @@ fn rule_changed<'a>(
 /// `changed` holds the rule types a statement changed and its transition tables; only the closure
 /// rows those changes can affect are recomputed. None rebuilds everything.
 fn refresh(client: &mut SpiClient, model: &str, changed: Option<(&[String], &[&str])>) {
-    let Some(c) = Model::cached(model) else {
+    let Some(c) = Model::new_from_cached(model) else {
         return;
     };
     let key = format!("pg_casbin:{model}");
@@ -174,7 +174,7 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
 
 /// The arity of `model`'s rule type `ptype`, which must be of the given kind.
 fn arity(model: &str, ptype: &str, kind: Kind) -> usize {
-    let m = crate::pg::privileged(|| Model::cached(model))
+    let m = crate::pg::privileged(|| Model::new_from_cached(model))
         .ok_or_else(|| Error::ModelNotFound(model.to_owned()))
         .or_pg_error();
     let is_role = m.role(ptype).is_some();
@@ -218,7 +218,7 @@ fn rule_args<'a>(model: &'a str, ptype: &'a str, rules: &[Rule]) -> Vec<DatumWit
 
 /// Adds all rules, or none if any already exists or the batch repeats one (Casbin's
 /// AddPolicies).
-pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
+fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     let n = arity(model, ptype, kind);
     let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
     let columns = rule_columns(", ", |i| format!("v{i}"));
@@ -251,7 +251,7 @@ pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) 
 }
 
 /// Removes all rules, or none if any does not exist (Casbin's RemovePolicies).
-pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
+fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
     let n = arity(model, ptype, kind);
     let mut rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
     rules.sort();
@@ -288,7 +288,7 @@ pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>
 
 /// Removes rules whose fields from `field_index` on equal `values`; '' matches anything
 /// (Casbin's RemoveFilteredPolicy).
-pub fn remove_filtered(
+fn remove_filtered(
     model: &str,
     ptype: &str,
     kind: Kind,
@@ -327,7 +327,7 @@ pub fn remove_filtered(
 }
 
 /// Replaces `old` with `new`; false if `old` is missing or `new` already exists.
-pub fn update(
+fn update(
     model: &str,
     ptype: &str,
     kind: Kind,
@@ -361,7 +361,7 @@ pub fn update(
 }
 
 /// Whether the rule is stored; runs with the caller's privileges.
-pub fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> bool {
+fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> bool {
     let n = arity(model, ptype, kind);
     let rule = to_rule(rule, ptype, n);
     Spi::connect(|client| {
@@ -592,7 +592,7 @@ fn has_role(
 /// not exist. Used by get_policy/get_role to key rules by name.
 #[pg_extern(stable)]
 fn field_names(ptype: &str, model: default!(&str, "'default'")) -> Option<Vec<String>> {
-    Model::cached(model)?.field_names(ptype)
+    Model::new_from_cached(model)?.field_names(ptype)
 }
 
 /// HasLink: member reaches role directly or through other roles (in domain dom).
@@ -608,7 +608,7 @@ fn has_link(
     if member == role {
         return true;
     }
-    let m = Model::cached(model)
+    let m = Model::new_from_cached(model)
         .ok_or_else(|| Error::ModelNotFound(model.to_owned()))
         .or_pg_error();
     m.role(gtype)

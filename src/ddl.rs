@@ -11,7 +11,7 @@ use rhai::Expr;
 impl Model {
     /// `pgcasbin.rule_{name}`, the model's partition of pgcasbin.rule.
     #[inline]
-    pub fn rule_table_name(&self) -> String {
+    fn rule_table_name(&self) -> String {
         format!("{EXTSCHEMA}.rule_{}", self.name)
     }
 
@@ -23,7 +23,7 @@ impl Model {
 
     /// `pgcasbin.role_closure_{name}`, the model's partition of pgcasbin.role_closure.
     #[inline]
-    pub fn closure_table_name(&self) -> String {
+    fn closure_table_name(&self) -> String {
         format!("{EXTSCHEMA}.role_closure_{}", self.name)
     }
 
@@ -102,8 +102,7 @@ impl Model {
         }
     }
 
-    /// Creates the indexes and extended statistics that make enforcement fast; the model works
-    /// without them.
+    /// Creates optional indexes and extended statistics that make enforcement fast.
     pub fn create_index_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
             let policy_leaf = self.rule_leaf_name("p");

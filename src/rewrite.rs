@@ -205,7 +205,11 @@ unsafe fn positional_args(call: *mut pg_sys::FuncExpr) -> PgList<pg_sys::Node> {
         pg_sys::SysCacheIdentifier::PROCOID as c_int,
         pg_sys::Datum::from((*call).funcid),
     );
-    assert!(!tuple.is_null(), "cache lookup failed for function {:?}", (*call).funcid);
+    assert!(
+        !tuple.is_null(),
+        "cache lookup failed for function {:?}",
+        (*call).funcid
+    );
     let args = pg_sys::expand_function_arguments(
         pg_sys::list_copy((*call).args),
         false,
@@ -231,7 +235,8 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         .get_ptr(1)
         .and_then(|node| text_const(node))
         .ok_or(NotInlined::ModelNotConstant)?;
-    let model = Model::cached(&name).ok_or_else(|| NotInlined::ModelNotFound(name.clone()))?;
+    let model =
+        Model::new_from_cached(&name).ok_or_else(|| NotInlined::ModelNotFound(name.clone()))?;
     let arity = model.request.len();
     let request = args.get_ptr(0).expect("enforce takes a request");
     let (fields, guard): (Vec<*mut pg_sys::Node>, _) = if is_node(request, NodeTag::T_ArrayExpr)
@@ -322,7 +327,7 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
         })
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
-    let expr = parse_select(&model.check_sql(), &types)[0];
+    let expr = parse_select(&model.check_sql, &types)[0];
     let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, (&raw mut owner).cast());
     let mut substitution = Substitution {
@@ -426,7 +431,7 @@ unsafe fn rewrite_policy_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<Stri
     let args = positional_args(call);
     let ptype = text_const(args.get_ptr(0)?)?;
     let model = text_const(args.get_ptr(1)?)?;
-    let fields = Model::cached(&model)?.field_names(&ptype)?;
+    let fields = Model::new_from_cached(&model)?.field_names(&ptype)?;
     let columns: Vec<String> = (0..fields.len()).map(|i| format!("v{i}")).collect();
     let sql =
         format!(

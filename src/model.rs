@@ -7,17 +7,15 @@ use crate::EXTSCHEMA;
 use crate::matcher::{self, Unescape};
 use crate::pg::OrPgError;
 use casbin::Model as _;
-use pgrx::datum::DatumWithOid;
+use pgrx::JsonB;
 use pgrx::prelude::*;
-use pgrx::spi::{OwnedPreparedStatement, SpiClient};
-use pgrx::{JsonB, PgBuiltInOids, PgOid};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-pub const COMPILER_VERSION: i32 = 12;
+const COMPILER_VERSION: i32 = 13;
 
 /// Fields stored per rule, in columns v0..v5 of pgcasbin.rule, as in Casbin's SQL adapters.
 pub const RULE_COLUMNS: usize = 6;
@@ -69,7 +67,7 @@ pub(crate) enum Error {
 /// [matchers]
 /// m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 /// ```
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize)]
 pub struct Model {
     // Config sections, in order r, p, g, e, m.
     /// `r`, request field names.
@@ -84,7 +82,7 @@ pub struct Model {
     /// `g`, `g2`, ...: Casbin numbers definitions consecutively.
     ///
     /// `g = _, _` and `g2 = _, _, _` get `.roles = [Grouping, GroupingWithDomain]`
-    pub roles: Vec<RoleDefinition>,
+    roles: Vec<RoleDefinition>,
     /// `e = some(where (p.eft == allow))` get `.effect = Allow`
     pub effect: Effect,
     /// Matcher as escaped by casbin-rs; see `matcher::parse`.
@@ -94,9 +92,8 @@ pub struct Model {
     pub matcher: String,
 
     // Derived from the above and the options.
-    /// Boolean expression deciding a request whose fields are $1..$n (never NULL). With `P` for
-    /// the p rules (or one empty rule if there are none):
-    pub expr: String,
+    /// `compile_check_sql()`, run by `enforce()` and inlined by the planner hook.
+    pub check_sql: String,
 
     // Options passed to pgcasbin.create_model.
     /// The model's name, part of its table names: `pgcasbin.rule_{name}__p`.
@@ -104,12 +101,12 @@ pub struct Model {
     /// Role links followed at most.
     pub max_hierarchy_level: i32,
     /// Role links in this domain apply in every domain.
-    pub role_domain_wildcard: Option<String>,
+    role_domain_wildcard: Option<String>,
 
     // Per-backend state, not stored in pgcasbin.model.
-    /// `check_sql()`, prepared on first `enforce()`.
+    /// `check_sql`, prepared on first `enforce()`.
     #[serde(skip)]
-    prepared_check: PreparedStatement,
+    pub prepared_check: OnceCell<spi::OwnedPreparedStatement>,
 }
 
 /// A role definition: `g = _, _` links a member to a role; `g = _, _, _` scopes the link to a
@@ -184,7 +181,7 @@ fn key(prefix: &str, i: usize) -> String {
 
 impl Model {
     /// Parses a Casbin model config and compiles it.
-    pub fn new(
+    fn new(
         name: &str,
         conf: &str,
         max_hierarchy_level: i32,
@@ -250,44 +247,19 @@ impl Model {
             roles,
             effect,
             matcher,
-            expr: String::new(),
+            check_sql: String::new(),
             name: name.to_owned(),
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
-            prepared_check: PreparedStatement::default(),
+            prepared_check: OnceCell::new(),
         };
-        m.expr = m.enforce_expr()?;
+        m.check_sql = m.compile_check_sql()?;
         Ok(m)
-    }
-
-    /// `select <expr>`, run by `enforce()` and inlined by the planner hook.
-    pub fn check_sql(&self) -> String {
-        format!("select {}", self.expr)
-    }
-
-    /// Decides a request (fields $1..$n, none NULL) with the prepared `check_sql()`.
-    pub fn enforce(&self, request: &[&str]) -> bool {
-        Spi::connect(|client| {
-            let statement = self.prepared_check.0.get_or_init(|| {
-                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.request.len()];
-                client
-                    .prepare(self.check_sql().as_str(), &types)
-                    .or_pg_error()
-                    .keep()
-            });
-            let args: Vec<DatumWithOid> = request.iter().map(|v| (*v).into()).collect();
-            client
-                .select(statement, Some(1), &args)?
-                .first()
-                .get_one::<bool>()
-        })
-        .or_pg_error()
-        .unwrap_or(false)
     }
 
     /// The model `name` from this backend's cache, read from pgcasbin.model on first use; None if
     /// there is no such model.
-    pub fn cached(name: &str) -> Option<Rc<Model>> {
+    pub fn new_from_cached(name: &str) -> Option<Rc<Self>> {
         // clear models cache if stale
         // Drops the cached models if pgcasbin.model changed.
         let _ = model_relid_and_owner();
@@ -399,22 +371,6 @@ fn check_name(name: &str) -> Result<(), crate::Error> {
     valid.ok_or_else(|| crate::Error::InvalidModelName(name.to_owned()))
 }
 
-/// A statement prepared on first use in this backend; not part of a model's value.
-#[derive(Default)]
-struct PreparedStatement(OnceCell<OwnedPreparedStatement>);
-
-impl fmt::Debug for PreparedStatement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PreparedStatement")
-    }
-}
-
-impl PartialEq for PreparedStatement {
-    fn eq(&self, _: &PreparedStatement) -> bool {
-        true
-    }
-}
-
 thread_local! {
     /// pgcasbin.model's oid and owner; InvalidOid until read, and again once pgcasbin.model changes,
     /// when `MODELS` is dropped at the next access as well.
@@ -466,13 +422,6 @@ pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
     }
 }
 
-/// Runs each statement.
-fn run(client: &mut SpiClient, sqls: impl IntoIterator<Item = String>) {
-    for sql in sqls {
-        client.update(sql.as_str(), None, &[]).or_pg_error();
-    }
-}
-
 /// Parses and compiles a Casbin model; creates its rule/closure partitions, indexes,
 /// statistics and triggers. Matchers are parsed by casbin-rs and translated to SQL: `&&`,
 /// `||`, `!`, comparisons and `in` on r/p fields and literals, role calls (g, g2, ...),
@@ -514,8 +463,9 @@ fn create_model(
         (inserted > 0)
             .ok_or_else(|| crate::Error::ModelExists(model.to_owned()))
             .or_pg_error();
-        run(client, c.create_sql_iter());
-        run(client, c.create_index_sql_iter());
+        for sql in c.create_sql_iter().chain(c.create_index_sql_iter()) {
+            client.update(sql.as_str(), None, &[]).or_pg_error();
+        }
     });
     invalidate_model_relcache();
 }
@@ -536,7 +486,9 @@ fn drop_model(model: &str) {
         (deleted > 0)
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))
             .or_pg_error();
-        run(client, Model::drop_sql_iter(model));
+        for sql in Model::drop_sql_iter(model) {
+            client.update(sql.as_str(), None, &[]).or_pg_error();
+        }
     });
     invalidate_model_relcache();
 }
@@ -587,7 +539,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.field_names("p2"), None);
         assert_eq!(c.role("g3"), None);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g", "g2"]);
-        assert!(c.expr.contains("not exists"));
+        assert!(c.check_sql.contains("not exists"));
     }
 
     #[test]
@@ -596,13 +548,17 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.effect, Effect::Priority);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g"]);
         assert_eq!(c.arity("p"), Some(6));
-        assert!(c.expr.contains("c.dom in ($2, '*')"));
+        assert!(c.check_sql.contains("c.dom in ($2, '*')"));
         assert!(
-            c.expr.contains("(p.v1 = any(array[$2, '*']::text[]))"),
+            c.check_sql.contains("(p.v1 = any(array[$2, '*']::text[]))"),
             "{}",
-            c.expr
+            c.check_sql
         );
-        assert!(c.expr.contains("pgcasbin.rule_test__p"), "{}", c.expr);
+        assert!(
+            c.check_sql.contains("pgcasbin.rule_test__p"),
+            "{}",
+            c.check_sql
+        );
         let ddl: Vec<String> = c.create_index_sql_iter().collect();
         for stmt in [
             "CREATE INDEX ON pgcasbin.rule_test__p (v1, v3, v0)",
@@ -618,11 +574,11 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     #[test]
     fn rejects_unsupported_models() {
         let conf = RBAC_DOM.replace("r.act == p.act", "myFunc(r.act, p.act)");
-        assert!(compile(&conf, 10, None).unwrap_err().contains("myFunc"));
+        assert!(compile(&conf, 10, None).err().unwrap().contains("myFunc"));
         let conf = RBAC_DOM.replace("r.act == p.act", "r.sub.Owner == p.sub");
-        assert!(compile(&conf, 10, None).unwrap_err().contains("ABAC"));
+        assert!(compile(&conf, 10, None).err().unwrap().contains("ABAC"));
         let conf = RBAC_DOM.replace("r.act == p.act", "eval(p.act)");
-        assert!(compile(&conf, 10, None).unwrap_err().contains("eval"));
+        assert!(compile(&conf, 10, None).err().unwrap().contains("eval"));
         let conf = RBAC_DOM.replace(
             "r.act == p.act",
             "r.act == p.act && r.sub != \"root\" && !(r.act in [\"purge\"])",
@@ -631,7 +587,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let conf = RBAC_DOM.replace("g = _, _, _", "g = _, _");
         assert!(
             compile(&conf, 10, Some("*"))
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .contains("role_domain_wildcard")
         );
     }
@@ -814,13 +771,15 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         {
             let conf = std::fs::read_to_string(dir.unwrap().path().join("model.conf")).unwrap();
             let m = compile(&conf, 10, None).unwrap();
-            assert_eq!(compile(&m.to_string(), 10, None).unwrap(), m, "{conf}");
+            let json = |m: &Model| serde_json::to_value(m).unwrap();
+            let reparsed = compile(&m.to_string(), 10, None).unwrap();
+            assert_eq!(json(&reparsed), json(&m), "{conf}");
         }
     }
 
     #[test]
     fn rejects_unsupported_definitions() {
-        let err = |conf: String| compile(&conf, 10, None).unwrap_err();
+        let err = |conf: String| compile(&conf, 10, None).err().unwrap();
         assert!(err(RBAC.replace("g = _, _", "g = _, _, (_, _)")).contains("role definition g"));
         assert!(
             err(RBAC.replace("m = g(", "m2 = r.sub == p.sub\nm = g(")).contains("single \"m\"")

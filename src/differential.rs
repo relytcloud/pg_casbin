@@ -458,7 +458,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn assert_closure_matches_rebuild(model: &str, step: &str) {
         let maintained = closure_rows(model);
         Spi::connect_mut(|client| {
-            let m = crate::model::Model::cached(model).unwrap();
+            let m = crate::model::Model::new_from_cached(model).unwrap();
             for (g, _) in m.role_types() {
                 for sql in m.closure_rebuild_sql_iter(&g) {
                     client.update(sql.as_str(), None, &[]).unwrap();

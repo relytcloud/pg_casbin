@@ -1,10 +1,53 @@
-//! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
+//! pgcasbin.enforce: casbin-rs's matcher syntax tree (a rhai expression) translated into SQL over
+//! one rule row `p`, combined over the p rules by the policy effect.
 
 use crate::EXTSCHEMA;
-use crate::model::Model;
+use crate::model::{Effect, Model, rule_columns};
+use crate::pg::OrPgError;
 use crate::pg::Quote;
-use pgrx::pg_extern;
+use pgrx::FromDatum;
+use pgrx::datum::DatumWithOid;
+use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
+
+/// `pgcasbin.enforce(request text[], model text default 'default') returns bool`.
+///
+/// Planner hook should rewrite this UDF to inline SQL. But we leave this per-row implementation as fallback.
+#[pg_extern(stable, parallel_safe, cost = 1000)]
+fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default'")) -> bool {
+    let (Some(request), Some(model)) = (request, model) else {
+        return false;
+    };
+    let array = request.into_array_type();
+    // SAFETY: `array` is the detoasted argument, valid for this call.
+    let (ndim, values) = unsafe {
+        (
+            (*array).ndim,
+            Vec::<Option<String>>::from_datum(pg_sys::Datum::from(array), false),
+        )
+    };
+    (ndim <= 1)
+        .ok_or(crate::Error::MultidimensionalRequest)
+        .or_pg_error();
+    let Some(Some(values)) = values.map(|values| values.into_iter().collect::<Option<Vec<_>>>())
+    else {
+        return false;
+    };
+    let vals: Vec<&str> = values.iter().map(String::as_str).collect();
+    crate::pg::privileged(|| {
+        let m = Model::new_from_cached(model)
+            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))
+            .or_pg_error();
+        (vals.len() == m.request.len())
+            .ok_or_else(|| crate::Error::RequestFields {
+                model: model.to_owned(),
+                expected: m.request.len(),
+                got: vals.len(),
+            })
+            .or_pg_error();
+        m.enforce(&vals)
+    })
+}
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
 /// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
@@ -127,15 +170,6 @@ trait Deparse {
 }
 
 impl Model {
-    /// The matcher as a condition on one rule row `p`, with request fields bound to $1..$n.
-    pub(crate) fn rule_condition(&self) -> Result<String, Error> {
-        self.deparse(&parse(&self.matcher)?)?.into_bool()
-    }
-
-    fn deparse<E: Deparse>(&self, el: &E) -> Result<Sql, Error> {
-        el.deparse(self)
-    }
-
     /// Resolves `e` to the request field, rule field or literal it names, if any.
     pub(crate) fn resolve(&self, e: &Expr) -> Option<Operand> {
         let field = |prefix: &str, name: &str, fields: &[String]| {
@@ -197,9 +231,9 @@ impl Deparse for Expr {
             Expr::Or(xs, _) if let Some((col, values)) = m.any_of(xs) => {
                 let values = values
                     .iter()
-                    .map(|v| m.deparse(v).and_then(Sql::into_text))
+                    .map(|v| v.deparse(m).and_then(Sql::into_text))
                     .collect::<Result<Vec<_>, _>>()?;
-                let col = m.deparse(&col)?.into_text()?;
+                let col = col.deparse(m)?.into_text()?;
                 Ok(Sql::new(
                     format!("({col} = any(array[{}]::text[]))", values.join(", ")),
                     Ty::Bool,
@@ -213,7 +247,7 @@ impl Deparse for Expr {
                 };
                 let parts = xs
                     .iter()
-                    .map(|x| m.deparse(x).and_then(Sql::into_bool))
+                    .map(|x| x.deparse(m).and_then(Sql::into_bool))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Sql::new(format!("({})", parts.join(op)), Ty::Bool))
             }
@@ -221,10 +255,10 @@ impl Deparse for Expr {
             Expr::IntegerConstant(i, _) => Ok(Sql::new(i.to_string(), Ty::Int)),
             Expr::StringConstant(s, _) => Ok(Sql::new(s.quoted(), Ty::Text)),
             Expr::Variable(v, _, _) => match m.resolve(self) {
-                Some(o) => m.deparse(&o),
+                Some(o) => o.deparse(m),
                 None => Err(Error::UnknownIdentifier(v.1.unescaped())),
             },
-            Expr::FnCall(f, _) => m.deparse(f.as_ref()),
+            Expr::FnCall(f, _) => f.deparse(m),
             Expr::Dot(..) => Err(Error::AttributeAccess),
             other => Err(Error::UnsupportedExpression(format!("{other:?}"))),
         }
@@ -234,17 +268,17 @@ impl Deparse for Expr {
 impl Deparse for FnCallExpr {
     fn deparse(&self, m: &Model) -> Result<Sql, Error> {
         let (name, args) = (self.name.as_str(), &self.args[..]);
-        let text = |i: usize| m.deparse(&args[i]).and_then(Sql::into_text);
+        let text = |i: usize| args[i].deparse(m).and_then(Sql::into_text);
 
         // unary, binary ops
         if self.op_token.is_some() {
             return match (name, args.len()) {
                 ("!", 1) => Ok(Sql::new(
-                    format!("(not {})", m.deparse(&args[0])?.into_bool()?),
+                    format!("(not {})", args[0].deparse(m)?.into_bool()?),
                     Ty::Bool,
                 )),
                 ("==" | "!=" | "<" | "<=" | ">" | ">=", 2) => {
-                    let (l, r) = (m.deparse(&args[0])?, m.deparse(&args[1])?);
+                    let (l, r) = (args[0].deparse(m)?, args[1].deparse(m)?);
                     if l.ty != r.ty {
                         return Err(Error::IncomparableTypes(l.ty, r.ty));
                     }
@@ -309,7 +343,7 @@ impl Deparse for FnCallExpr {
                     let x = text(1)?;
                     let items = items
                         .iter()
-                        .map(|i| m.deparse(i).and_then(Sql::into_text))
+                        .map(|i| i.deparse(m).and_then(Sql::into_text))
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(Sql::new(
                         format!("({x} = any(array[{}]::text[]))", items.join(", ")),
@@ -398,5 +432,88 @@ impl Unescape for str {
             prev_ident = c.is_ascii_alphanumeric() || c == '_';
         }
         out
+    }
+}
+
+impl Model {
+    /// Decides a request (fields $1..$n, none NULL) with the prepared `check_sql`.
+    fn enforce(&self, request: &[&str]) -> bool {
+        Spi::connect(|client| {
+            let statement = self.prepared_check.get_or_init(|| {
+                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.request.len()];
+                client
+                    .prepare(self.check_sql.as_str(), &types)
+                    .or_pg_error()
+                    .keep()
+            });
+            let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
+            client
+                .select(statement, Some(1), &args)?
+                .first()
+                .get_one::<bool>()
+        })
+        .or_pg_error()
+        .unwrap_or(false)
+    }
+
+    /// `select <decision>` for request fields $1..$n: what pgcasbin.enforce() runs, and what the
+    /// planner hook inlines in its place.
+    pub(crate) fn compile_check_sql(&self) -> Result<String, Error> {
+        let matched = parse(&self.matcher)?.deparse(self)?.into_bool()?;
+        // The p rules, or a single all-empty allow rule when there are none: with no p rules
+        // casbin-rs evaluates the matcher once against an empty rule.
+        let p = self.rule_leaf_name("p");
+        let eft = self.policy.iter().position(|f| f == "eft");
+        let rows = format!(
+            "(select id, {} from {p} union all select null::bigint, {} where not exists (select 1 from {p})) p",
+            rule_columns(", ", |i| format!("v{i}")),
+            rule_columns(", ", |i| if Some(i) == eft {
+                "'allow'".into()
+            } else {
+                "''".into()
+            }),
+        );
+        let field = |name: &str| {
+            self.policy
+                .iter()
+                .position(|f| f == name)
+                .map(|i| format!("p.v{i}"))
+        };
+        let matching = |eft_value: &str| match field("eft") {
+            Some(e) => format!(
+                "exists (select 1 from {rows} where {e} = {} and {matched})",
+                eft_value.quoted()
+            ),
+            None => format!("exists (select 1 from {rows} where {matched})"),
+        };
+        let decision = match (self.effect, field("eft")) {
+            (Effect::DenyOverride, Some(_)) => format!("not {}", matching("deny")),
+            (Effect::DenyOverride, None) => "true".into(),
+            (Effect::AllowAndNotDeny, Some(_)) => {
+                format!("{} and not {}", matching("allow"), matching("deny"))
+            }
+            (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
+                let mut keys = vec![];
+                if let Some(pr) = field("priority") {
+                    keys.push(format!("nullif({pr}, '')::int nulls last"));
+                }
+                if self.effect == Effect::SubjectPriority {
+                    let dom = field("dom").unwrap_or_else(|| "''".into());
+                    keys.push(format!(
+                        "coalesce((select l.level from {EXTSCHEMA}.subject_level l \
+                         where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
+                        self.name.quoted()
+                    ));
+                }
+                keys.push("p.id".into());
+                format!(
+                    "coalesce((select {eft} = 'allow' from {rows} where {eft} in ('allow', 'deny') \
+                     and {matched} order by {} limit 1), false)",
+                    keys.join(", ")
+                )
+            }
+            _ => matching("allow"),
+        };
+        Ok(format!("select {decision}"))
     }
 }
