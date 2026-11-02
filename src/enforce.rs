@@ -1,5 +1,6 @@
-//! casbin.enforce: the decision for a request, the matcher over the p rules combined by the policy effect.
+//! pgcasbin.enforce: the decision for a request, the matcher over the p rules combined by the policy effect.
 
+use crate::EXTSCHEMA;
 use crate::Error;
 use crate::matcher;
 use crate::model::{Effect, Model, rule_columns};
@@ -9,7 +10,7 @@ use pgrx::FromDatum;
 use pgrx::prelude::*;
 
 impl Model {
-    /// The decision for request fields $1..$n as one boolean expression: what casbin.enforce()
+    /// The decision for request fields $1..$n as one boolean expression: what pgcasbin.enforce()
     /// evaluates, and what the planner hook inlines in its place.
     pub(crate) fn enforce_expr(&self) -> Result<String, matcher::Error> {
         let matched = self.rule_condition()?;
@@ -53,7 +54,7 @@ impl Model {
                 if self.effect == Effect::SubjectPriority {
                     let dom = field("dom").unwrap_or_else(|| "''".into());
                     keys.push(format!(
-                        "coalesce((select l.level from casbin.subject_level l \
+                        "coalesce((select l.level from {EXTSCHEMA}.subject_level l \
                          where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
                         self.name.quoted()
                     ));
@@ -70,7 +71,7 @@ impl Model {
     }
 }
 
-/// `casbin.enforce(request text[], model text default 'default') returns bool`.
+/// `pgcasbin.enforce(request text[], model text default 'default') returns bool`.
 ///
 /// Planner hook should rewrite this UDF to inline SQL. But we leave this per-row implementation as fallback.
 #[pg_extern(stable, parallel_safe, cost = 1000)]

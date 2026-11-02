@@ -2,9 +2,10 @@
 //!
 //! Rule management after Casbin's management API. Rules are text[] in definition order (missing
 //! trailing fields are ''); role rules are [member, role] or [member, role, dom]. Writes run as
-//! the extension owner (execute revoked from public); reads need SELECT on casbin.rule
-//! (casbin.role_closure for has_link).
+//! the extension owner (execute revoked from public); reads need SELECT on pgcasbin.rule
+//! (pgcasbin.role_closure for has_link).
 
+use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Effect, Model, RULE_COLUMNS, rule_columns};
 use crate::pg::OrPgError;
@@ -23,7 +24,7 @@ type Rule = [String; RULE_COLUMNS];
 
 /// Keeps role closures and subject levels current after a statement on rule tables. Changes are
 /// read from the transition tables; TRUNCATE has none and rebuilds the model (the trigger's
-/// argument) or, on casbin.rule itself, every model.
+/// argument) or, on pgcasbin.rule itself, every model.
 #[pg_trigger]
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
@@ -40,7 +41,7 @@ fn rule_changed<'a>(
         if tables.is_empty() {
             let models = if args.is_empty() {
                 client
-                    .select("SELECT name FROM casbin.model", None, &[])
+                    .select(&format!("SELECT name FROM {EXTSCHEMA}.model"), None, &[])
                     .or_pg_error()
                     .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
                     .collect::<Result<Vec<_>, _>>()
@@ -229,12 +230,12 @@ pub fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) 
                     "WITH new_rules AS (
                         SELECT * FROM {new_rules}
                     )
-                    INSERT INTO casbin.rule (model, ptype, {columns})
+                    INSERT INTO {EXTSCHEMA}.rule (model, ptype, {columns})
                     SELECT $1, $2, {columns} FROM new_rules
                     WHERE NOT EXISTS (
                         SELECT 1 FROM new_rules GROUP BY {columns} HAVING count(*) > 1
                     ) AND NOT EXISTS (
-                        SELECT 1 FROM new_rules JOIN casbin.rule existing USING ({columns})
+                        SELECT 1 FROM new_rules JOIN {EXTSCHEMA}.rule existing USING ({columns})
                         WHERE existing.model = $1 AND existing.ptype = $2
                     )
                     RETURNING 1"
@@ -266,10 +267,10 @@ pub fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>
                     "WITH targets AS (
                         SELECT * FROM {targets}
                     ), found AS (
-                        SELECT 1 FROM casbin.rule existing JOIN targets USING ({columns})
+                        SELECT 1 FROM {EXTSCHEMA}.rule existing JOIN targets USING ({columns})
                         WHERE existing.model = $1 AND existing.ptype = $2
                     )
-                    DELETE FROM casbin.rule existing USING targets
+                    DELETE FROM {EXTSCHEMA}.rule existing USING targets
                     WHERE existing.model = $1 AND existing.ptype = $2
                     AND ({existing_columns}) = ({target_columns})
                     AND (SELECT count(*) FROM found) = (SELECT count(*) FROM targets)
@@ -315,7 +316,7 @@ pub fn remove_filtered(
             }
         }
         let sql = format!(
-            "delete from casbin.rule where {} returning 1",
+            "delete from {EXTSCHEMA}.rule where {} returning 1",
             conds.join(" and ")
         );
         !client
@@ -344,9 +345,9 @@ pub fn update(
         client
             .update(
                 format!(
-                    "UPDATE casbin.rule SET {set_new}
+                    "UPDATE {EXTSCHEMA}.rule SET {set_new}
                     WHERE {matches_old}
-                    AND NOT EXISTS (SELECT 1 FROM casbin.rule WHERE model = $1 AND ptype = $2 AND {is_new})
+                    AND NOT EXISTS (SELECT 1 FROM {EXTSCHEMA}.rule WHERE model = $1 AND ptype = $2 AND {is_new})
                     RETURNING 1"
                 )
                 .as_str(),
@@ -366,7 +367,7 @@ pub fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> boo
     Spi::connect(|client| {
         !client
             .select(
-                format!("SELECT 1 FROM casbin.rule WHERE {}", match_rule()).as_str(),
+                format!("SELECT 1 FROM {EXTSCHEMA}.rule WHERE {}", match_rule()).as_str(),
                 Some(1),
                 &args(model, ptype, &rule),
             )
@@ -595,7 +596,7 @@ fn field_names(ptype: &str, model: default!(&str, "'default'")) -> Option<Vec<St
 }
 
 /// HasLink: member reaches role directly or through other roles (in domain dom).
-///   select p from casbin.get_policy('p', 'docs') p where casbin.has_link('alice', p->>'sub', model => 'docs');
+///   select p from pgcasbin.get_policy('p', 'docs') p where pgcasbin.has_link('alice', p->>'sub', model => 'docs');
 #[pg_extern(stable)]
 fn has_link(
     member: &str,

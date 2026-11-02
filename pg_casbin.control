@@ -1,7 +1,7 @@
-comment = 'Casbin-compatible RBAC enforcement pushed down into Postgres'
+comment = 'Casbin-compatible authorization inside Postgres'
 default_version = '@CARGO_VERSION@'
 module_pathname = 'pg_casbin'
-schema = casbin
+schema = pgcasbin
 relocatable = false
 superuser = true
 trusted = false

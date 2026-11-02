@@ -1,4 +1,4 @@
-//! Differential tests: casbin.enforce against casbin-rs and casbin-go on the same model and policy,
+//! Differential tests: pgcasbin.enforce against casbin-rs and casbin-go on the same model and policy,
 //! plus the rule management API.
 
 use pgrx::prelude::*;
@@ -93,12 +93,12 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         format!("array[{}]::text[]", items.join(", "))
     }
 
-    /// casbin.enforce both inlined by the planner hook (constant model) and run as the C function
+    /// pgcasbin.enforce both inlined by the planner hook (constant model) and run as the C function
     /// (non-constant model); the two must agree.
     fn pg_enforce(model: &str, req: &[&str]) -> bool {
         let req: Vec<Option<&str>> = req.iter().map(|v| Some(*v)).collect();
         let (inlined, called) = Spi::get_two::<bool, bool>(&format!(
-            "select casbin.enforce({a}, '{model}'), casbin.enforce({a}, '{model}' || '')",
+            "select pgcasbin.enforce({a}, '{model}'), pgcasbin.enforce({a}, '{model}' || '')",
             a = array(&req)
         ))
         .unwrap();
@@ -129,7 +129,7 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
 
     fn setup_with(name: &str, conf: &str, policy: &str, wildcard: Option<&str>) {
         Spi::run(&format!(
-            "select casbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => {})",
+            "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => {})",
             lit(wildcard)
         ))
         .unwrap();
@@ -165,7 +165,7 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         Some(fields)
     }
 
-    /// Adds a Casbin policy file through casbin.add_policies / casbin.add_roles, one call per
+    /// Adds a Casbin policy file through pgcasbin.add_policies / pgcasbin.add_roles, one call per
     /// rule type, keeping file order (it decides priority ties).
     fn load(name: &str, policy: &str) {
         let mut groups: Vec<(String, Vec<Vec<String>>)> = vec![];
@@ -195,7 +195,7 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
                 "add_policies"
             };
             let sql = format!(
-                "select casbin.{f}(array[{}]::text[], '{ptype}', '{name}')",
+                "select pgcasbin.{f}(array[{}]::text[], '{ptype}', '{name}')",
                 rows.join(", ")
             );
             assert_eq!(
@@ -263,7 +263,7 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
         );
     }
 
-    /// Compares casbin.enforce with casbin-go's answers in tests/casbin-go/cases/*/expected.csv
+    /// Compares pgcasbin.enforce with casbin-go's answers in tests/casbin-go/cases/*/expected.csv
     /// (regenerate them with `go run . cases/*` in tests/casbin-go).
     #[pg_test]
     fn casbin_go_reference() {
@@ -336,7 +336,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             "",
             &[&["root", "alice", ""], &["data1", ""], &["read", ""]],
         );
-        Spi::run("select casbin.add_policy(array['alice', 'data1', 'read'], model => 'nopol')")
+        Spi::run("select pgcasbin.add_policy(array['alice', 'data1', 'read'], model => 'nopol')")
             .unwrap();
         assert!(pg_enforce("nopol", &["alice", "data1", "read"]));
         assert!(!pg_enforce("nopol", &["", "", ""]));
@@ -438,16 +438,18 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn rules_written_by_adapters_update_the_closure() {
         setup("adapter", RBAC, "p, reader, data, read");
         assert!(!pg_enforce("adapter", &["erin", "data", "read"]));
-        Spi::run("insert into casbin.rule_adapter (ptype, v0, v1) values ('g', 'erin', 'reader')")
-            .unwrap();
+        Spi::run(
+            "insert into pgcasbin.rule_adapter (ptype, v0, v1) values ('g', 'erin', 'reader')",
+        )
+        .unwrap();
         assert!(pg_enforce("adapter", &["erin", "data", "read"]));
-        Spi::run("delete from casbin.rule_adapter where ptype = 'g'").unwrap();
+        Spi::run("delete from pgcasbin.rule_adapter where ptype = 'g'").unwrap();
         assert!(!pg_enforce("adapter", &["erin", "data", "read"]));
     }
 
     fn closure_rows(model: &str) -> Vec<String> {
         texts(&format!(
-            "select concat_ws(' ', gtype, dom, member, role, depth) from casbin.role_closure \
+            "select concat_ws(' ', gtype, dom, member, role, depth) from pgcasbin.role_closure \
              where model = '{model}' order by 1"
         ))
     }
@@ -466,13 +468,13 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         assert_eq!(maintained, closure_rows(model), "{model} after {step}");
     }
 
-    /// Random batches of role-link changes, through casbin.rule, the model's table and the
+    /// Random batches of role-link changes, through pgcasbin.rule, the model's table and the
     /// role-definition leaves, with cycles, self links, a wildcard domain and a depth limit.
     #[pg_test]
     fn closure_is_maintained_incrementally() {
         for (model, level, wildcard) in [("ivm", 3, "'*'"), ("ivm_plain", 10, "null")] {
             Spi::run(&format!(
-                "select casbin.create_model($c${RBAC_DOM}$c$, '{model}', {level}, {wildcard})"
+                "select pgcasbin.create_model($c${RBAC_DOM}$c$, '{model}', {level}, {wildcard})"
             ))
             .unwrap();
             let mut seed: u64 = 7;
@@ -489,7 +491,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
                     ("g", ["d1", "d2", "*"][next(3)].to_owned())
                 };
                 let node = |i: usize| format!("a{i}");
-                let leaf = format!("casbin.rule_{model}__{gtype}");
+                let leaf = format!("pgcasbin.rule_{model}__{gtype}");
                 let sql = match next(9) {
                     0..=2 => {
                         let count = 1 + next(4);
@@ -505,11 +507,11 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
                         let rows = rows.join(", ");
                         match next(3) {
                             0 => format!(
-                                "insert into casbin.rule (model, ptype, v0, v1, v2) \
+                                "insert into pgcasbin.rule (model, ptype, v0, v1, v2) \
                                  select '{model}', * from (values {rows}) v on conflict do nothing"
                             ),
                             1 => format!(
-                                "insert into casbin.rule_{model} (ptype, v0, v1, v2) values {rows} on conflict do nothing"
+                                "insert into pgcasbin.rule_{model} (ptype, v0, v1, v2) values {rows} on conflict do nothing"
                             ),
                             _ => format!(
                                 "insert into {leaf} (ptype, v0, v1, v2) values {rows} on conflict do nothing"
@@ -518,8 +520,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
                     }
                     3..=5 => {
                         let table = [
-                            String::from("casbin.rule"),
-                            format!("casbin.rule_{model}"),
+                            String::from("pgcasbin.rule"),
+                            format!("pgcasbin.rule_{model}"),
                             leaf.clone(),
                         ][next(3)]
                         .clone();
@@ -552,7 +554,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     #[should_panic(expected = "unused_fields_empty")]
     fn unused_rule_fields_must_stay_empty() {
         setup("unused", RBAC, "g, alice, reader");
-        Spi::run("insert into casbin.rule_unused__g (ptype, v0, v1, v2) values ('g', 'bob', 'reader', 'x')").unwrap();
+        Spi::run("insert into pgcasbin.rule_unused__g (ptype, v0, v1, v2) values ('g', 'bob', 'reader', 'x')").unwrap();
     }
 
     /// A request from a column is inlined as its elements, from any lower bound; NULL and NULL
@@ -570,7 +572,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         .unwrap();
         let decisions = |model: &str| {
             texts(&format!(
-                "select id || ':' || casbin.enforce(r, {model}) from cols_requests order by id"
+                "select id || ':' || pgcasbin.enforce(r, {model}) from cols_requests order by id"
             ))
         };
         let inlined = decisions("'cols'");
@@ -580,7 +582,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             ["1:true", "2:false", "3:false", "4:false", "5:true"]
         );
         let plan = texts(
-            "explain (costs off) select id from cols_requests where casbin.enforce(r, 'cols')",
+            "explain (costs off) select id from cols_requests where pgcasbin.enforce(r, 'cols')",
         )
         .join("\n");
         assert!(plan.contains("rule_cols__p"), "{plan}");
@@ -590,7 +592,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     #[should_panic(expected = "a request must be a one-dimensional array")]
     fn enforce_rejects_multidimensional_requests() {
         setup("cols2d", RBAC, "p, reader, data, read");
-        texts("select casbin.enforce(array[['alice', 'data', 'read']], 'cols2d' || '')::text");
+        texts("select pgcasbin.enforce(array[['alice', 'data', 'read']], 'cols2d' || '')::text");
     }
 
     #[pg_test]
@@ -599,7 +601,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         setup("colsx", RBAC, "p, reader, data, read");
         Spi::run("create table colsx_requests (r text[])").unwrap();
         Spi::run("insert into colsx_requests values (array['alice', 'data'])").unwrap();
-        texts("select casbin.enforce(r, 'colsx')::text from colsx_requests");
+        texts("select pgcasbin.enforce(r, 'colsx')::text from colsx_requests");
     }
 
     #[pg_test]
@@ -609,7 +611,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         Spi::run("set local role casbin_tester").unwrap();
         assert!(pg_enforce("priv", &["alice", "data", "read"]));
         assert!(
-            Spi::get_one::<bool>("select has_table_privilege('casbin.rule', 'select')").unwrap()
+            Spi::get_one::<bool>("select has_table_privilege('pgcasbin.rule', 'select')").unwrap()
                 == Some(false)
         );
         Spi::run("reset role").unwrap();
@@ -637,45 +639,45 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             "p, reader, data, read\np, writer, data, write",
         );
         let count = || {
-            Spi::get_one::<i64>("select count(*) from casbin.rule where model = 'batch'")
+            Spi::get_one::<i64>("select count(*) from pgcasbin.rule where model = 'batch'")
                 .unwrap()
                 .unwrap()
         };
         // A batch that repeats a rule adds nothing.
         assert!(!bools(
-            "select casbin.add_policies(array[array['a', 'x', 'read'], array['a', 'x', 'read']], model => 'batch')"
+            "select pgcasbin.add_policies(array[array['a', 'x', 'read'], array['a', 'x', 'read']], model => 'batch')"
         ));
         assert_eq!(count(), 2);
         // Removing a batch with one missing rule removes nothing.
         assert!(!bools(
-            "select casbin.remove_policies(array[array['reader', 'data', 'read'], array['nobody', 'x', 'y']], model => 'batch')"
+            "select pgcasbin.remove_policies(array[array['reader', 'data', 'read'], array['nobody', 'x', 'y']], model => 'batch')"
         ));
         assert_eq!(count(), 2);
         // A rule listed twice is removed once.
         assert!(bools(
-            "select casbin.remove_policies(array[array['reader', 'data', 'read'], array['reader', 'data', 'read']], model => 'batch')"
+            "select pgcasbin.remove_policies(array[array['reader', 'data', 'read'], array['reader', 'data', 'read']], model => 'batch')"
         ));
         assert_eq!(count(), 1);
         // Updating fails if the new rule exists, the old one does not, or they are equal.
         assert!(bools(
-            "select casbin.add_policy(array['reader', 'data', 'read'], model => 'batch')"
+            "select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'batch')"
         ));
         assert!(!bools(
-            "select casbin.update_policy(array['reader', 'data', 'read'], array['writer', 'data', 'write'], model => 'batch')"
+            "select pgcasbin.update_policy(array['reader', 'data', 'read'], array['writer', 'data', 'write'], model => 'batch')"
         ));
         assert!(!bools(
-            "select casbin.update_policy(array['nobody', 'x', 'y'], array['a', 'b', 'c'], model => 'batch')"
+            "select pgcasbin.update_policy(array['nobody', 'x', 'y'], array['a', 'b', 'c'], model => 'batch')"
         ));
         assert!(!bools(
-            "select casbin.update_policy(array['reader', 'data', 'read'], array['reader', 'data', 'read'], model => 'batch')"
+            "select pgcasbin.update_policy(array['reader', 'data', 'read'], array['reader', 'data', 'read'], model => 'batch')"
         ));
         assert_eq!(count(), 2);
         // Empty batches succeed and change nothing, as in Casbin.
         assert!(bools(
-            "select casbin.add_policies(array[]::text[], model => 'batch')"
+            "select pgcasbin.add_policies(array[]::text[], model => 'batch')"
         ));
         assert!(bools(
-            "select casbin.remove_policies(array[]::text[], model => 'batch')"
+            "select pgcasbin.remove_policies(array[]::text[], model => 'batch')"
         ));
         assert_eq!(count(), 2);
     }
@@ -684,51 +686,51 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn management_api() {
         setup("mgmt", RBAC, "");
         assert!(bools(
-            "select casbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"
+            "select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"
         ));
         assert!(!bools(
-            "select casbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"
+            "select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'mgmt')"
         ));
         // AddPolicies adds nothing if any rule already exists.
         assert!(!bools(
-            "select casbin.add_policies(array[array['writer', 'data', 'write'], array['reader', 'data', 'read']], model => 'mgmt')"
+            "select pgcasbin.add_policies(array[array['writer', 'data', 'write'], array['reader', 'data', 'read']], model => 'mgmt')"
         ));
         assert!(!bools(
-            "select casbin.has_policy(array['writer', 'data', 'write'], model => 'mgmt')"
+            "select pgcasbin.has_policy(array['writer', 'data', 'write'], model => 'mgmt')"
         ));
         assert!(bools(
-            "select casbin.add_policies(array[array['writer', 'data', 'write'], array['writer', 'logs', 'write']], model => 'mgmt')"
+            "select pgcasbin.add_policies(array[array['writer', 'data', 'write'], array['writer', 'logs', 'write']], model => 'mgmt')"
         ));
         assert!(bools(
-            "select casbin.add_role(array['alice', 'writer'], model => 'mgmt')"
+            "select pgcasbin.add_role(array['alice', 'writer'], model => 'mgmt')"
         ));
         assert!(pg_enforce("mgmt", &["alice", "data", "write"]));
         assert!(bools(
-            "select casbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'mgmt')"
+            "select pgcasbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'mgmt')"
         ));
         assert!(!pg_enforce("mgmt", &["alice", "data", "write"]));
         assert!(pg_enforce("mgmt", &["alice", "data", "append"]));
         assert!(bools(
-            "select casbin.remove_filtered_policy(0, array['writer'], model => 'mgmt')"
+            "select pgcasbin.remove_filtered_policy(0, array['writer'], model => 'mgmt')"
         ));
         assert!(!bools(
-            "select casbin.remove_policy(array['nobody', 'x', 'y'], model => 'mgmt')"
+            "select pgcasbin.remove_policy(array['nobody', 'x', 'y'], model => 'mgmt')"
         ));
         assert!(bools(
-            "select casbin.remove_role(array['alice', 'writer'], model => 'mgmt')"
+            "select pgcasbin.remove_role(array['alice', 'writer'], model => 'mgmt')"
         ));
         assert!(!bools(
-            "select casbin.has_role(array['alice', 'writer'], model => 'mgmt')"
+            "select pgcasbin.has_role(array['alice', 'writer'], model => 'mgmt')"
         ));
         // '' in field_values matches any value.
         assert!(bools(
-            "select casbin.add_policies(array[array['bob', 'a', 'read'], array['bob', 'b', 'read'], array['bob', 'b', 'write']], model => 'mgmt')"
+            "select pgcasbin.add_policies(array[array['bob', 'a', 'read'], array['bob', 'b', 'read'], array['bob', 'b', 'write']], model => 'mgmt')"
         ));
         assert!(bools(
-            "select casbin.remove_filtered_policy(0, array['bob', '', 'read'], model => 'mgmt')"
+            "select pgcasbin.remove_filtered_policy(0, array['bob', '', 'read'], model => 'mgmt')"
         ));
         assert_eq!(
-            texts("select p::text from casbin.get_policy('p', 'mgmt') p"),
+            texts("select p::text from pgcasbin.get_policy('p', 'mgmt') p"),
             [
                 r#"{"act": "read", "obj": "data", "sub": "reader"}"#,
                 r#"{"act": "write", "obj": "b", "sub": "bob"}"#
@@ -745,24 +747,24 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             Some("*"),
         );
         assert!(bools(
-            "select casbin.has_link('user_b', 'ag::pkg_read', 't1', model => 'hl')"
+            "select pgcasbin.has_link('user_b', 'ag::pkg_read', 't1', model => 'hl')"
         ));
         assert!(!bools(
-            "select casbin.has_link('user_b', 'ag::pkg_read', 't2', model => 'hl')"
+            "select pgcasbin.has_link('user_b', 'ag::pkg_read', 't2', model => 'hl')"
         ));
         assert!(bools(
-            "select casbin.has_link('nobody', 'nobody', model => 'hl')"
+            "select pgcasbin.has_link('nobody', 'nobody', model => 'hl')"
         ));
         assert_eq!(
             texts(
-                "select r::text from casbin.get_role(model => 'hl') r where r->>'member' = 'user_b'"
+                "select r::text from pgcasbin.get_role(model => 'hl') r where r->>'member' = 'user_b'"
             ),
             [r#"{"dom": "t1", "role": "ag::pkg_manage", "member": "user_b"}"#]
         );
         // A non-constant model skips the planner hook and runs the SQL function.
         assert_eq!(
             texts(
-                "select r::text from casbin.get_role(model => 'hl' || '') r where r->>'member' = 'user_b'"
+                "select r::text from pgcasbin.get_role(model => 'hl' || '') r where r->>'member' = 'user_b'"
             ),
             [r#"{"dom": "t1", "role": "ag::pkg_manage", "member": "user_b"}"#]
         );
@@ -775,7 +777,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             RBAC_DOM,
             "p, admin, d1, data, read, allow\np, admin, d1, data, write, allow\np, admin, d2, data, read, allow\np, alice, d1, data, read, deny",
         );
-        let q = "select p::text from casbin.get_policy('p', 'gp') p \
+        let q = "select p::text from pgcasbin.get_policy('p', 'gp') p \
                  where p->>'sub' = 'admin' and p @> '{\"dom\": \"d1\", \"act\": \"read\"}'";
         let plan = texts(&format!("explain (costs off) {q}")).join("\n");
         assert!(
@@ -813,10 +815,10 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         .unwrap();
         Spi::run("insert into inl_docs values ('secret'), ('folder')").unwrap();
         Spi::run("analyze inl_docs").unwrap();
-        let q = "select id from inl_docs d where casbin.enforce(array['alice', 'd1', d.id, 'read'], 'inl') order by id";
+        let q = "select id from inl_docs d where pgcasbin.enforce(array['alice', 'd1', d.id, 'read'], 'inl') order by id";
         let plan = texts(&format!("explain (costs off) {q}")).join("\n");
         assert!(
-            !plan.contains("casbin.enforce")
+            !plan.contains("pgcasbin.enforce")
                 && plan.contains("Semi Join")
                 && plan.contains("Anti Join"),
             "{plan}"
@@ -825,7 +827,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         assert!(
             texts(&format!("explain (costs off) {called}"))
                 .join("\n")
-                .contains("casbin.enforce")
+                .contains("pgcasbin.enforce")
         );
         assert_eq!(texts(q), ["doc1", "folder"]);
         assert_eq!(texts(q), texts(&called));
@@ -835,7 +837,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     #[should_panic(expected = "rule has no field \"suub\"")]
     fn get_policy_rejects_unknown_fields() {
         setup("gpx", RBAC, "p, reader, data, read");
-        texts("select p::text from casbin.get_policy('p', 'gpx') p where p->>'suub' = 'x'");
+        texts("select p::text from pgcasbin.get_policy('p', 'gpx') p where p->>'suub' = 'x'");
     }
 
     #[pg_test]
@@ -845,7 +847,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             .unwrap();
         Spi::run("set local debug_parallel_query = on").unwrap();
         let n: i64 = Spi::get_one(
-            "select count(*) from par_docs where casbin.enforce(array['alice', 'data', 'read'], 'par')",
+            "select count(*) from par_docs where pgcasbin.enforce(array['alice', 'data', 'read'], 'par')",
         )
         .unwrap()
         .unwrap();
@@ -856,7 +858,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn null_request_field_is_denied() {
         setup("nul", ACL, "p, alice, data1, read");
         let v: Option<bool> =
-            Spi::get_one("select casbin.enforce(array['alice', null, 'read'], 'nul')").unwrap();
+            Spi::get_one("select pgcasbin.enforce(array['alice', null, 'read'], 'nul')").unwrap();
         assert_eq!(v, Some(false));
     }
 
@@ -864,7 +866,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     #[should_panic(expected = "myFunc() is not supported")]
     fn unsupported_matcher_is_rejected() {
         Spi::run(&format!(
-            "select casbin.create_model($c${}$c$, 'bad')",
+            "select pgcasbin.create_model($c${}$c$, 'bad')",
             ACL.replace("r.obj == p.obj", "myFunc(r.obj, p.obj)")
         ))
         .unwrap();
@@ -875,7 +877,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     fn recreated_model_replaces_cached_one() {
         setup("swap", ACL, "p, alice, data, read");
         assert!(pg_enforce("swap", &["alice", "data", "read"]));
-        Spi::run("select casbin.drop_model('swap')").unwrap();
+        Spi::run("select pgcasbin.drop_model('swap')").unwrap();
         setup(
             "swap",
             RBAC,
@@ -891,15 +893,15 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         setup("ext", ACL, "p, alice, data, read");
         let plan = || {
             texts(
-                "explain (costs off) select casbin.enforce(array['alice', 'data', 'read'], 'ext')",
+                "explain (costs off) select pgcasbin.enforce(array['alice', 'data', 'read'], 'ext')",
             )
             .join("\n")
         };
         assert!(plan().contains("rule_ext__p"));
         Spi::run(
-            "alter extension pg_casbin drop function casbin.enforce; \
-             drop function casbin.enforce; \
-             create function casbin.enforce(text[], text default 'default') returns bool \
+            "alter extension pg_casbin drop function pgcasbin.enforce; \
+             drop function pgcasbin.enforce; \
+             create function pgcasbin.enforce(text[], text default 'default') returns bool \
              stable language c as '$libdir/pg_casbin', 'enforce_wrapper'",
         )
         .unwrap();
@@ -912,7 +914,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         setup("nested", ACL, "p, alice, data, read");
         let plan = texts(
             "explain (costs off) \
-             select pg_catalog.booleq(casbin.enforce(array['alice', 'data', 'read'], 'nested'), true)",
+             select pg_catalog.booleq(pgcasbin.enforce(array['alice', 'data', 'read'], 'nested'), true)",
         )
         .join("\n");
         assert!(plan.contains("rule_nested__p"), "{plan}");
@@ -920,13 +922,14 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 
     #[pg_test]
     fn default_model() {
-        Spi::run(&format!("select casbin.create_model($c${ACL}$c$)")).unwrap();
-        Spi::run("select casbin.add_policy(array['alice', 'data1', 'read'])").unwrap();
+        Spi::run(&format!("select pgcasbin.create_model($c${ACL}$c$)")).unwrap();
+        Spi::run("select pgcasbin.add_policy(array['alice', 'data1', 'read'])").unwrap();
         assert_eq!(
-            Spi::get_one::<bool>("select casbin.enforce(array['alice', 'data1', 'read'])").unwrap(),
+            Spi::get_one::<bool>("select pgcasbin.enforce(array['alice', 'data1', 'read'])")
+                .unwrap(),
             Some(true)
         );
-        Spi::run("select casbin.drop_model('default')").unwrap();
+        Spi::run("select pgcasbin.drop_model('default')").unwrap();
         assert_eq!(
             Spi::get_one::<i64>("select count(*) from pg_class where relname like 'rule_default%'")
                 .unwrap(),
@@ -1046,13 +1049,13 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             .filter(|r| !is_extra_ptype(&r[1]))
             .collect();
         Spi::run(&format!(
-            "select casbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')"
+            "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')"
         ))
         .unwrap();
         let col = |i: usize| -> Vec<String> { rows.iter().map(|r| r[i].clone()).collect() };
         let ids: Vec<i64> = rows.iter().map(|r| r[0].parse().unwrap()).collect();
         Spi::run_with_args(
-            "insert into casbin.rule (id, model, ptype, v0, v1, v2, v3, v4, v5) \
+            "insert into pgcasbin.rule (id, model, ptype, v0, v1, v2, v3, v4, v5) \
              select id, $2, ptype, v0, v1, v2, v3, v4, v5 \
              from unnest($1, $3, $4, $5, $6, $7, $8, $9) u(id, ptype, v0, v1, v2, v3, v4, v5)",
             &[

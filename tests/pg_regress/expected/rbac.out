@@ -1,5 +1,5 @@
 -- Role-based access control: users inherit permissions through (nested) roles.
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -17,19 +17,19 @@ $$, model => 'rbac');
 (1 row)
 
 -- Rule management follows Casbin's API; each call reports whether anything changed.
-select casbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
+select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
  add_policy 
 ------------
  t
 (1 row)
 
-select casbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
+select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
  add_policy 
 ------------
  f
 (1 row)
 
-select casbin.add_policies(array[
+select pgcasbin.add_policies(array[
   array['writer', 'data', 'write'],
   array['admin', 'data', 'delete']], model => 'rbac');
  add_policies 
@@ -37,7 +37,7 @@ select casbin.add_policies(array[
  t
 (1 row)
 
-select casbin.add_roles(array[
+select pgcasbin.add_roles(array[
   array['alice', 'reader'],
   array['alice', 'writer'],
   array['bob', 'reader'],
@@ -47,21 +47,21 @@ select casbin.add_roles(array[
  t
 (1 row)
 
-select casbin.remove_policy(array['nobody', 'data', 'read'], model => 'rbac');
+select pgcasbin.remove_policy(array['nobody', 'data', 'read'], model => 'rbac');
  remove_policy 
 ---------------
  f
 (1 row)
 
 -- List and filter rules and role links with SQL.
-select p from casbin.get_policy('p', model => 'rbac') p where p->>'obj' = 'data' and p->>'act' <> 'delete';
+select p from pgcasbin.get_policy('p', model => 'rbac') p where p->>'obj' = 'data' and p->>'act' <> 'delete';
                         p                         
 --------------------------------------------------
  {"act": "read", "obj": "data", "sub": "reader"}
  {"act": "write", "obj": "data", "sub": "writer"}
 (2 rows)
 
-select r from casbin.get_role('g', model => 'rbac') r where r->>'member' = 'alice';
+select r from pgcasbin.get_role('g', model => 'rbac') r where r->>'member' = 'alice';
                    r                   
 ---------------------------------------
  {"role": "reader", "member": "alice"}
@@ -71,7 +71,7 @@ select r from casbin.get_role('g', model => 'rbac') r where r->>'member' = 'alic
 -- Calls that cannot be inlined into the query run per row, with a NOTICE saying why.
 set client_min_messages = notice;
 -- The requests from Casbin's documentation; requests from a column are inlined, so no NOTICE.
-select r, casbin.enforce(r, 'rbac')
+select r, pgcasbin.enforce(r, 'rbac')
 from (values (array['alice', 'data', 'read']),
              (array['alice', 'data', 'write']),
              (array['alice', 'data', 'delete']),
@@ -85,8 +85,8 @@ from (values (array['alice', 'data', 'read']),
 (4 rows)
 
 -- A model chosen at run time cannot be inlined.
-select casbin.enforce(array['alice', 'data', 'read'], 'rb' || 'ac');
-NOTICE:  casbin.enforce() is not inlined, so it runs per row: the model argument is not a text constant
+select pgcasbin.enforce(array['alice', 'data', 'read'], 'rb' || 'ac');
+NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the model argument is not a text constant
  enforce 
 ---------
  t
@@ -94,7 +94,7 @@ NOTICE:  casbin.enforce() is not inlined, so it runs per row: the model argument
 
 reset client_min_messages;
 -- Rules that apply to alice through her roles.
-select p from casbin.get_policy('p', 'rbac') p where casbin.has_link('alice', p->>'sub', model => 'rbac');
+select p from pgcasbin.get_policy('p', 'rbac') p where pgcasbin.has_link('alice', p->>'sub', model => 'rbac');
                         p                         
 --------------------------------------------------
  {"act": "read", "obj": "data", "sub": "reader"}
@@ -108,7 +108,7 @@ create table vec (datasource_id text, dataset_id text, v float8);
 insert into vec values ('data', 'ds1', 0.1), ('data', 'ds2', 0.2), ('logs', 'ds1', 0.3), ('data', 'ds3', 0.4);
 explain (costs off)
 select datasource_id, dataset_id from vec
-where casbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
+where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
@@ -138,7 +138,7 @@ limit 50;
 (21 rows)
 
 select datasource_id, dataset_id from vec
-where casbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
+where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
@@ -151,14 +151,14 @@ limit 50;
 drop table vec;
 reset client_min_messages;
 -- Casbin adapters write to the model's partition directly; the role closure follows.
-insert into casbin.rule_rbac (ptype, v0, v1) values ('g', 'dave', 'cathy');
-select casbin.enforce(array['dave', 'data', 'delete'], 'rbac');
+insert into pgcasbin.rule_rbac (ptype, v0, v1) values ('g', 'dave', 'cathy');
+select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
  enforce 
 ---------
  t
 (1 row)
 
-select member, role, depth from casbin.role_closure where model = 'rbac' order by 1, 2;
+select member, role, depth from pgcasbin.role_closure where model = 'rbac' order by 1, 2;
  member |  role  | depth 
 --------+--------+-------
  alice  | reader |     1
@@ -170,31 +170,31 @@ select member, role, depth from casbin.role_closure where model = 'rbac' order b
 (6 rows)
 
 -- update / remove_filtered / has.
-select casbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'rbac');
+select pgcasbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'rbac');
  update_policy 
 ---------------
  t
 (1 row)
 
-select casbin.enforce(array['alice', 'data', 'append'], 'rbac');
+select pgcasbin.enforce(array['alice', 'data', 'append'], 'rbac');
  enforce 
 ---------
  t
 (1 row)
 
-select casbin.remove_filtered_role(0, array['alice'], model => 'rbac');
+select pgcasbin.remove_filtered_role(0, array['alice'], model => 'rbac');
  remove_filtered_role 
 ----------------------
  t
 (1 row)
 
-select casbin.has_role(array['alice', 'reader'], model => 'rbac');
+select pgcasbin.has_role(array['alice', 'reader'], model => 'rbac');
  has_role 
 ----------
  f
 (1 row)
 
-select casbin.enforce(array['alice', 'data', 'read'], 'rbac');
+select pgcasbin.enforce(array['alice', 'data', 'read'], 'rbac');
  enforce 
 ---------
  f
@@ -203,17 +203,17 @@ select casbin.enforce(array['alice', 'data', 'read'], 'rbac');
 -- Enforcing needs no privileges on the rule tables; reading rules does.
 create role casbin_regress_user;
 set role casbin_regress_user;
-select casbin.enforce(array['dave', 'data', 'delete'], 'rbac');
+select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
  enforce 
 ---------
  t
 (1 row)
 
-select count(*) from casbin.get_policy('p', 'rbac');
+select count(*) from pgcasbin.get_policy('p', 'rbac');
 ERROR:  permission denied for table rule
 reset role;
 drop role casbin_regress_user;
-select casbin.drop_model('rbac');
+select pgcasbin.drop_model('rbac');
  drop_model 
 ------------
  

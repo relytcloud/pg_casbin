@@ -3,7 +3,7 @@
 --  * objects are matched with keyMatch, so 'drive:*' covers every drive item;
 --  * permission packages form a role hierarchy shared by all tenants (role links in domain '*');
 --  * priority(p.eft) || deny: the matching rule with the lowest priority number decides;
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, tenant, obj, act
 
@@ -20,13 +20,13 @@ e = priority(p.eft) || deny
 m = (r.tenant == p.tenant || p.tenant == "*") && (r.act == p.act || p.act == "*") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant)
 $$, 'saas', role_domain_wildcard => '*');
 
-select casbin.add_policies(array[
+select pgcasbin.add_policies(array[
   array['alice', 't1', 'doc:*', 'read', 'deny', '1'],
   array['tenant_admin', '*', 'doc:*', '*', 'allow', '10'],
   array['tenant_member', '*', 'doc:public', 'read', 'allow', '20'],
   array['ag::pkg_read', '*', 'drive:*', 'read', 'allow', '20'],
   array['ag::pkg_write', '*', 'drive:*', 'write', 'allow', '20']], model => 'saas');
-select casbin.add_roles(array[
+select pgcasbin.add_roles(array[
   array['alice', 'tenant_admin', 't1'],
   array['bob', 'tenant_member', 't1'],
   array['bob', 'ag::pkg_write', 't1'],
@@ -35,9 +35,9 @@ select casbin.add_roles(array[
   array['ag::pkg_write', 'ag::pkg_read', '*']], model => 'saas');
 
 -- Package roles reached through the shared '*' hierarchy.
-select casbin.has_link('bob', 'ag::pkg_read', 't1', model => 'saas'), casbin.has_link('bob', 'ag::pkg_read', 't2', model => 'saas');
+select pgcasbin.has_link('bob', 'ag::pkg_read', 't1', model => 'saas'), pgcasbin.has_link('bob', 'ag::pkg_read', 't2', model => 'saas');
 
-select r, casbin.enforce(r, 'saas')
+select r, pgcasbin.enforce(r, 'saas')
 from (values
   -- alice administers t1, but a higher-priority rule denies her reading documents there.
   (array['alice', 't1', 'doc:public', 'read']),
@@ -53,10 +53,10 @@ from (values
 
 -- Read rules that may grant bob drive access in t1: tenant and action can be '*' and objects are
 -- prefix patterns, so match them the way the model does.
-select p from casbin.get_policy('p', 'saas') p
+select p from pgcasbin.get_policy('p', 'saas') p
 where p->>'tenant' in ('t1', '*') and p->>'act' in ('read', '*') and p->>'obj' like 'drive:%'
-  and casbin.has_link('bob', p->>'sub', 't1', model => 'saas');
+  and pgcasbin.has_link('bob', p->>'sub', 't1', model => 'saas');
 
-select ptype, count(*) from casbin.rule where model = 'saas' group by ptype order by ptype;
+select ptype, count(*) from pgcasbin.rule where model = 'saas' group by ptype order by ptype;
 
-select casbin.drop_model('saas');
+select pgcasbin.drop_model('saas');

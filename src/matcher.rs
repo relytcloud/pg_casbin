@@ -1,5 +1,6 @@
 //! Translates casbin-rs's matcher syntax tree (a rhai expression) into SQL over one rule row `p`.
 
+use crate::EXTSCHEMA;
 use crate::model::Model;
 use crate::pg::Quote;
 use pgrx::pg_extern;
@@ -328,13 +329,13 @@ impl Deparse for FnCallExpr {
                 ))
             }
             // Built-ins without a native SQL form call casbin-rs through the SQL function named
-            // after them in snake case (see `builtins!`): keyMatch2 is casbin.key_match2.
+            // after them in snake case (see `builtins!`): keyMatch2 is pgcasbin.key_match2.
             (
                 f @ ("keyMatch2" | "keyMatch3" | "keyMatch4" | "keyMatch5" | "regexMatch"
                 | "globMatch" | "ipMatch"),
                 2,
             ) => {
-                let function = f.chars().fold(String::from("casbin."), |mut function, c| {
+                let function = f.chars().fold(format!("{EXTSCHEMA}."), |mut function, c| {
                     if c.is_ascii_uppercase() {
                         function.push('_');
                     }

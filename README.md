@@ -1,7 +1,7 @@
 # pg_casbin
 
 Casbin-compatible authorization inside Postgres. A Casbin model is compiled into SQL over
-per-model rule tables; `casbin.enforce()` checks requests, and a planner hook inlines those checks
+per-model rule tables; `pgcasbin.enforce()` checks requests, and a planner hook inlines those checks
 so Postgres can join them with the rest of a query (for example a vector search filtered by
 permissions).
 
@@ -17,7 +17,7 @@ permissions).
 ```sql
 create extension pg_casbin;
 
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -30,12 +30,12 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 $$, 'docs');
 
-select casbin.add_policy(array['reader', 'doc1', 'read'], model => 'docs');
-select casbin.add_role(array['alice', 'reader'], model => 'docs');
+select pgcasbin.add_policy(array['reader', 'doc1', 'read'], model => 'docs');
+select pgcasbin.add_role(array['alice', 'reader'], model => 'docs');
 
-select casbin.enforce(array['alice', 'doc1', 'read'], 'docs');              -- true
-select id from documents d where casbin.enforce(array['alice', d.id, 'read'], 'docs');
-select p from casbin.get_policy('p', 'docs') p where p->>'sub' = 'reader';
+select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'docs');              -- true
+select id from documents d where pgcasbin.enforce(array['alice', d.id, 'read'], 'docs');
+select p from pgcasbin.get_policy('p', 'docs') p where p->>'sub' = 'reader';
 ```
 
 More examples are in `tests/pg_regress/sql/`.
@@ -60,7 +60,7 @@ More examples are in `tests/pg_regress/sql/`.
   `keyMatch`, `keyMatch2`..`keyMatch5`, `regexMatch`, `globMatch` and `ipMatch`. Not supported:
   `eval()`, attribute access (ABAC, `r.sub.Owner`), application-defined functions, and
   govaluate-only syntax such as `r.obj in ("a", "b")` or `=~`.
-- **Request and rule values are text.** `casbin.enforce` takes a `text[]`; comparing a field with
+- **Request and rule values are text.** `pgcasbin.enforce` takes a `text[]`; comparing a field with
   a number literal is rejected.
 - **Effects** are Casbin's five built-ins; custom effectors are not supported.
 - **Rules are unique.** Adding a rule that already exists returns false (`add_policy`) instead
@@ -76,7 +76,7 @@ where casbin-go leaves the result unspecified, pg_casbin behaves as follows.
   role closure is built, so changing it requires dropping and re-creating the model.
 - **`priority(p.eft) || deny`:** the matching rule with the lowest integer `priority` decides,
   as casbin-go orders rules. Ties keep insertion order. An empty `priority` sorts last, and a
-  non-integer one makes `casbin.enforce` fail with an error; casbin-go's ordering is undefined in
+  non-integer one makes `pgcasbin.enforce` fail with an error; casbin-go's ordering is undefined in
   both cases. casbin-rs ignores the priority field and uses load order.
 - **`subjectPriority(p.eft) || deny`:** subjects are ordered by their level in role definition
   `g`, as in casbin-go (the domain comes from a policy field named `dom`). When a subject is
@@ -87,7 +87,7 @@ where casbin-go leaves the result unspecified, pg_casbin behaves as follows.
   evaluated by casbin-rs's implementations; edge cases follow casbin-rs rather than casbin-go.
   Invalid patterns (a bad regular expression or network) raise an SQL error.
 - **`<`, `<=`, `>`, `>=` on text** compare bytes (`collate "C"`), like Go string comparison.
-- **NULL request fields:** `casbin.enforce` returns false when any request field is NULL.
+- **NULL request fields:** `pgcasbin.enforce` returns false when any request field is NULL.
 - **Consistency:** rules are ordinary rows, so a check sees exactly the rules visible to its
   transaction, including that transaction's own changes. There is no in-memory policy that must
   be reloaded or kept in sync with a watcher. Rule changes send `NOTIFY casbin_policy, '<model>'`

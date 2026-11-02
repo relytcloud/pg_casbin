@@ -1,6 +1,6 @@
 -- Unsupported Casbin features are rejected when the model is created: application-defined
 -- functions, attribute access (ABAC) and unsupported effects.
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -11,7 +11,7 @@ e = some(where (p.eft == allow))
 m = r.sub == p.sub && myFunc(r.obj, p.obj) && r.act == p.act
 $$, 'bad');
 ERROR:  cannot compile model "bad": matcher function myFunc() is not supported
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -22,7 +22,7 @@ e = some(where (p.eft == allow))
 m = r.sub.Owner == p.sub && r.obj == p.obj
 $$, 'bad');
 ERROR:  cannot compile model "bad": attribute access in matcher (ABAC) is not supported
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -34,7 +34,7 @@ m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
 ERROR:  cannot compile model "bad": policy effect some(where (p.eft == permit)) is not supported
 -- One policy type per model, like Casbin's default enforce context.
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -47,12 +47,12 @@ m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
 ERROR:  cannot compile model "bad": only a single "p" definition is supported
 -- Model names become part of table names.
-select casbin.create_model('', 'Bad-Name');
+select pgcasbin.create_model('', 'Bad-Name');
 ERROR:  invalid model name "Bad-Name": use at most 32 lowercase letters, digits and single underscores, starting with a letter
-select casbin.create_model('', 'a__b');
+select pgcasbin.create_model('', 'a__b');
 ERROR:  invalid model name "a__b": use at most 32 lowercase letters, digits and single underscores, starting with a letter
 -- A wildcard role domain needs a domain-scoped role definition.
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -65,9 +65,9 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 $$, 'bad', role_domain_wildcard => '*');
 ERROR:  cannot compile model "bad": role_domain_wildcard requires a role definition with a domain
-select casbin.enforce(array['alice', 'data', 'read'], 'missing');
+select pgcasbin.enforce(array['alice', 'data', 'read'], 'missing');
 ERROR:  model "missing" does not exist
-select casbin.create_model($$
+select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -82,38 +82,38 @@ $$, 'err');
  
 (1 row)
 
-select casbin.create_model(conf, 'err') from casbin.model where name = 'err';
+select pgcasbin.create_model(conf, 'err') from pgcasbin.model where name = 'err';
 ERROR:  model "err" already exists
-select casbin.enforce(array['alice', 'data'], 'err');
+select pgcasbin.enforce(array['alice', 'data'], 'err');
 ERROR:  model "err" expects 3 request fields, got 2
 -- Rules are checked against the model's definitions.
-select casbin.add_policy(array['alice', 'data', 'read'], 'g', 'err');
+select pgcasbin.add_policy(array['alice', 'data', 'read'], 'g', 'err');
 ERROR:  model "err" has no rule type "g"
-select casbin.add_role(array['alice', 'admin'], 'g', 'err');
+select pgcasbin.add_role(array['alice', 'admin'], 'g', 'err');
 ERROR:  model "err" has no rule type "g"
-select casbin.add_policy(array['alice', 'data', 'read', 'extra'], model => 'err');
+select pgcasbin.add_policy(array['alice', 'data', 'read', 'extra'], model => 'err');
 ERROR:  p rules take 1 to 3 fields, got 4
-select casbin.add_policy(array['alice', null, 'read'], model => 'err');
+select pgcasbin.add_policy(array['alice', null, 'read'], model => 'err');
 ERROR:  rule fields must not be NULL
-select casbin.remove_filtered_policy(2, array['read', 'x'], model => 'err');
+select pgcasbin.remove_filtered_policy(2, array['read', 'x'], model => 'err');
 ERROR:  field_index 2 with 2 values is out of range for p (3 fields)
-select casbin.add_policy(array['alice', 'data', 'read'], model => 'missing');
+select pgcasbin.add_policy(array['alice', 'data', 'read'], model => 'missing');
 ERROR:  model "missing" does not exist
-select casbin.add_policy(array['alice', 'data', 'read'], model => 'err');
+select pgcasbin.add_policy(array['alice', 'data', 'read'], model => 'err');
  add_policy 
 ------------
  t
 (1 row)
 
-select p from casbin.get_policy('p', 'err') p where p->>'subject' = 'alice';
+select p from pgcasbin.get_policy('p', 'err') p where p->>'subject' = 'alice';
 ERROR:  rule has no field "subject"; its fields are: sub, obj, act
-insert into casbin.rule (model, ptype, v0) values ('err', 'g', 'alice');
+insert into pgcasbin.rule (model, ptype, v0) values ('err', 'g', 'alice');
 ERROR:  no partition of relation "rule_err" found for row
-select casbin.drop_model('err');
+select pgcasbin.drop_model('err');
  drop_model 
 ------------
  
 (1 row)
 
-select casbin.drop_model('err');
+select pgcasbin.drop_model('err');
 ERROR:  model "err" does not exist

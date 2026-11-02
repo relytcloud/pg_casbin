@@ -1,7 +1,7 @@
 //! Planner hook, for calls whose model argument is a constant:
-//! * `casbin.enforce(request, model)` is replaced by the model's compiled decision expression with
+//! * `pgcasbin.enforce(request, model)` is replaced by the model's compiled decision expression with
 //!   the request expressions substituted, so the planner can turn it into semi/anti-joins;
-//! * a `casbin.get_policy`/`casbin.get_role` call in FROM is replaced by a subquery over the model's
+//! * a `pgcasbin.get_policy`/`pgcasbin.get_role` call in FROM is replaced by a subquery over the model's
 //!   rules that also exposes `v0..vN`, and `p ->> 'field'` and `p @> '{"field": "value"}'` on its
 //!   output are rewritten into those columns, so filters reach the rule table's indexes.
 //!
@@ -9,6 +9,7 @@
 //!
 //! Rewritten queries read the rule tables as the extension owner; callers need no privileges on them.
 
+use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::Model;
 use crate::pg::{OrPgError, Quote, is_node, text_const};
@@ -16,7 +17,7 @@ use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
@@ -78,15 +79,16 @@ unsafe fn functions() -> Functions {
     if functions.enforce != pg_sys::InvalidOid {
         return functions;
     }
-    let lookup = |name: &CStr, args: &[Oid]| {
+    let lookup = |function: &str, args: &[Oid]| {
+        let name = CString::new(format!("{EXTSCHEMA}.{function}")).expect("no NUL in a name");
         let name = pg_sys::stringToQualifiedNameList(name.as_ptr(), null_mut());
         pg_sys::LookupFuncName(name, args.len() as c_int, args.as_ptr(), true)
     };
     let text = pg_sys::TEXTOID;
     let functions = Functions {
-        enforce: lookup(c"casbin.enforce", &[pg_sys::TEXTARRAYOID, text]),
-        get_policy: lookup(c"casbin.get_policy", &[text, text]),
-        get_role: lookup(c"casbin.get_role", &[text, text]),
+        enforce: lookup("enforce", &[pg_sys::TEXTARRAYOID, text]),
+        get_policy: lookup("get_policy", &[text, text]),
+        get_role: lookup("get_role", &[text, text]),
     };
     FUNCTIONS.set(functions);
     functions
@@ -180,7 +182,7 @@ unsafe fn is_enforce(call: *mut pg_sys::FuncExpr) -> bool {
     (*call).funcid == functions().enforce
 }
 
-/// Why a casbin.enforce() call is left to run as a function call.
+/// Why a pgcasbin.enforce() call is left to run as a function call.
 #[derive(Debug, thiserror::Error)]
 enum NotInlined {
     #[error("the model argument is not a text constant")]
@@ -197,7 +199,7 @@ enum NotInlined {
     VolatileRequest,
 }
 
-/// An inlinable casbin.enforce() call: its model, an expression per request field, and for a
+/// An inlinable pgcasbin.enforce() call: its model, an expression per request field, and for a
 /// request that is neither ARRAY[...] nor a constant array, a guard sending arrays of another
 /// shape (or NULL) to the function itself.
 struct Inlinable {
@@ -233,7 +235,7 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         (fields, None)
     } else {
         // Any other text[] expression E: its n elements, from whatever lower bound. The guard
-        // passes other shapes and NULL to casbin.enforce(E) itself, which raises their error or
+        // passes other shapes and NULL to pgcasbin.enforce(E) itself, which raises their error or
         // returns false; cheaper conditions may already deny such a request first.
         if pg_sys::contain_volatile_functions(request) {
             return Err(NotInlined::VolatileRequest);
@@ -248,7 +250,7 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
                 WHEN pg_catalog.array_ndims($1) OPERATOR(pg_catalog.=) 1
                 AND pg_catalog.cardinality($1) OPERATOR(pg_catalog.=) {arity}
                 THEN true
-                ELSE casbin.enforce($1, {model_name})
+                ELSE {EXTSCHEMA}.enforce($1, {model_name})
             END"
         );
         let mut substitution = Substitution {
@@ -283,7 +285,7 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     })
 }
 
-/// Replaces casbin.enforce(request, 'model') by the model's decision expression, so the planner
+/// Replaces pgcasbin.enforce(request, 'model') by the model's decision expression, so the planner
 /// can join it with the rest of the query. A call that cannot be inlined is left as is and runs as
 /// a function call per row, with a NOTICE saying why.
 unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
@@ -298,7 +300,7 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
                 reason,
                 NotInlined::ModelNotFound(_) | NotInlined::RequestFields { .. }
             ) {
-                notice!("casbin.enforce() is not inlined, so it runs per row: {reason}");
+                notice!("{EXTSCHEMA}.enforce() is not inlined, so it runs per row: {reason}");
             }
         })
         .ok()?;
@@ -329,7 +331,7 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
 }
 
 /// Rule tables read by the inserted subqueries are checked as the extension owner, as
-/// casbin.enforce() itself reads them.
+/// pgcasbin.enforce() itself reads them.
 unsafe extern "C-unwind" fn check_as_owner(node: *mut pg_sys::Node, owner: *mut c_void) -> bool {
     node.as_ref().is_some_and(|n| match n.type_ {
         NodeTag::T_Query => {
@@ -380,7 +382,7 @@ unsafe extern "C-unwind" fn substitute(
     }
 }
 
-/// The call of a FROM item that is just casbin.get_policy(...) or casbin.get_role(...).
+/// The call of a FROM item that is just pgcasbin.get_policy(...) or pgcasbin.get_role(...).
 unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::FuncExpr> {
     if (*rte).rtekind != pg_sys::RTEKind::RTE_FUNCTION || (*rte).funcordinality {
         return None;
@@ -400,7 +402,7 @@ unsafe fn policy_call(rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::Fu
         .then_some(call)
 }
 
-/// Replaces a casbin.get_policy/casbin.get_role FROM item by a subquery; returns the rule's field
+/// Replaces a pgcasbin.get_policy/casbin.get_role FROM item by a subquery; returns the rule's field
 /// names.
 unsafe fn rewrite_policy_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String>> {
     let call = policy_call(rte)?;
@@ -412,7 +414,7 @@ unsafe fn rewrite_policy_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<Stri
     let sql =
         format!(
         "SELECT pg_catalog.jsonb_object(ARRAY[{keys}]::text[], ARRAY[{columns}]::text[]), {columns}
-        FROM casbin.rule
+        FROM {EXTSCHEMA}.rule
         WHERE model OPERATOR(pg_catalog.=) {model}
         AND ptype OPERATOR(pg_catalog.=) {ptype}
         ORDER BY id",

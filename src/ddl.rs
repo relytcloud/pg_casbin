@@ -2,34 +2,35 @@
 //! closure partitions (with indexes, statistics and change triggers), and keep its role closure
 //! and subject levels current.
 
+use crate::EXTSCHEMA;
 use crate::matcher::{self, Operand, equality};
 use crate::model::{Model, RULE_COLUMNS, RoleDefinition};
 use crate::pg::Quote;
 use rhai::Expr;
 
 impl Model {
-    /// `casbin.rule_{name}`, the model's partition of casbin.rule.
+    /// `pgcasbin.rule_{name}`, the model's partition of pgcasbin.rule.
     #[inline]
     pub fn rule_table_name(&self) -> String {
-        format!("casbin.rule_{}", self.name)
+        format!("{EXTSCHEMA}.rule_{}", self.name)
     }
 
-    /// `casbin.rule_{name}__{ptype}`, the partition of `rule_table_name` for one rule type.
+    /// `pgcasbin.rule_{name}__{ptype}`, the partition of `rule_table_name` for one rule type.
     #[inline]
     pub fn rule_leaf_name(&self, ptype: &str) -> String {
-        format!("casbin.rule_{}__{ptype}", self.name)
+        format!("{EXTSCHEMA}.rule_{}__{ptype}", self.name)
     }
 
-    /// `casbin.role_closure_{name}`, the model's partition of casbin.role_closure.
+    /// `pgcasbin.role_closure_{name}`, the model's partition of pgcasbin.role_closure.
     #[inline]
     pub fn closure_table_name(&self) -> String {
-        format!("casbin.role_closure_{}", self.name)
+        format!("{EXTSCHEMA}.role_closure_{}", self.name)
     }
 
-    /// `casbin.role_closure_{name}__{gtype}`, the closure of one role definition.
+    /// `pgcasbin.role_closure_{name}__{gtype}`, the closure of one role definition.
     #[inline]
     pub fn closure_leaf_name(&self, gtype: &str) -> String {
-        format!("casbin.role_closure_{}__{gtype}", self.name)
+        format!("{EXTSCHEMA}.role_closure_{}__{gtype}", self.name)
     }
 
     /// Creates the model's partitions and change triggers.
@@ -40,13 +41,13 @@ impl Model {
             let model = self.name.quoted();
             yield format!(
                 "CREATE TABLE {rule_table}
-                PARTITION OF casbin.rule FOR VALUES IN ({model})
+                PARTITION OF {EXTSCHEMA}.rule FOR VALUES IN ({model})
                 PARTITION BY LIST (ptype)"
             );
             yield format!("ALTER TABLE {rule_table} ALTER COLUMN model SET DEFAULT {model}");
             yield format!(
                 "CREATE TABLE {closure_table}
-                PARTITION OF casbin.role_closure FOR VALUES IN ({model})
+                PARTITION OF {EXTSCHEMA}.role_closure FOR VALUES IN ({model})
                 PARTITION BY LIST (gtype)"
             );
             for ptype in self.ptypes() {
@@ -94,7 +95,7 @@ impl Model {
                     yield format!(
                         "CREATE TRIGGER {trigger}
                         AFTER {event} ON {table} {transition_tables}
-                        FOR EACH STATEMENT EXECUTE FUNCTION casbin.rule_changed({model})"
+                        FOR EACH STATEMENT EXECUTE FUNCTION {EXTSCHEMA}.rule_changed({model})"
                     );
                 }
             }
@@ -177,7 +178,7 @@ impl Model {
                 let statistics_columns = bound_columns.join(", ");
                 yield format!("CREATE STATISTICS ON {statistics_columns} FROM {policy_leaf}");
             }
-            // Indexes inherited from casbin.role_closure lead with its constant model/gtype columns.
+            // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.
             for (gtype, _) in self.role_types() {
                 let closure_leaf = self.closure_leaf_name(&gtype);
                 yield format!("CREATE INDEX ON {closure_leaf} (member, dom, role)");
@@ -288,7 +289,7 @@ impl Model {
         )
     }
 
-    /// Statements that recompute casbin.subject_level the way casbin-go orders subjects: BFS levels
+    /// Statements that recompute pgcasbin.subject_level the way casbin-go orders subjects: BFS levels
     /// from the roots of g per literal domain; with several paths the deepest wins; members never
     /// reached from a root (cycles) get level 1.
     pub fn subject_levels_sql_iter(&self) -> impl Iterator<Item = String> {
@@ -300,9 +301,9 @@ impl Model {
             } else {
                 "''"
             };
-            yield format!("DELETE FROM casbin.subject_level WHERE model = {model}");
+            yield format!("DELETE FROM {EXTSCHEMA}.subject_level WHERE model = {model}");
             yield format!(
-                "INSERT INTO casbin.subject_level (model, dom, name, level)
+                "INSERT INTO {EXTSCHEMA}.subject_level (model, dom, name, level)
                 WITH RECURSIVE links AS (
                     SELECT DISTINCT v0 AS child, v1 AS parent, {dom} AS dom
                     FROM {role_leaf}
@@ -335,9 +336,9 @@ impl Model {
     pub fn drop_sql_iter(name: &str) -> impl Iterator<Item = String> {
         gen move {
             let model = name.quoted();
-            yield format!("DELETE FROM casbin.subject_level WHERE model = {model}");
-            yield format!("DROP TABLE IF EXISTS casbin.rule_{name}");
-            yield format!("DROP TABLE IF EXISTS casbin.role_closure_{name}");
+            yield format!("DELETE FROM {EXTSCHEMA}.subject_level WHERE model = {model}");
+            yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.rule_{name}");
+            yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.role_closure_{name}");
         }
     }
 

@@ -1,8 +1,9 @@
 //! Casbin models as pg_casbin supports them: read from casbin-rs's `DefaultModel`, compiled to SQL
 //! over per-model rule and role-closure partitions (see `ddl`, `decision`, `matcher`), and managed
-//! by casbin.create_model/drop_model, which run as the extension owner (execute revoked
+//! by pgcasbin.create_model/drop_model, which run as the extension owner (execute revoked
 //! from public).
 
+use crate::EXTSCHEMA;
 use crate::matcher::{self, Unescape};
 use crate::pg::OrPgError;
 use casbin::Model as _;
@@ -18,7 +19,7 @@ use std::rc::Rc;
 
 pub const COMPILER_VERSION: i32 = 12;
 
-/// Fields stored per rule, in columns v0..v5 of casbin.rule, as in Casbin's SQL adapters.
+/// Fields stored per rule, in columns v0..v5 of pgcasbin.rule, as in Casbin's SQL adapters.
 pub const RULE_COLUMNS: usize = 6;
 
 /// The rule columns joined by `sep`, column i written by `f`: `rule_columns(", ", |i| format!("v{i}"))`
@@ -52,7 +53,7 @@ pub(crate) enum Error {
     Matcher(#[from] matcher::Error),
 }
 
-/// A Casbin model config, stored in casbin.model with pg_casbin's options and the SQL compiled
+/// A Casbin model config, stored in pgcasbin.model with pg_casbin's options and the SQL compiled
 /// for it:
 ///
 /// ```text
@@ -97,15 +98,15 @@ pub struct Model {
     /// the p rules (or one empty rule if there are none):
     pub expr: String,
 
-    // Options passed to casbin.create_model.
-    /// The model's name, part of its table names: `casbin.rule_{name}__p`.
+    // Options passed to pgcasbin.create_model.
+    /// The model's name, part of its table names: `pgcasbin.rule_{name}__p`.
     pub name: String,
     /// Role links followed at most.
     pub max_hierarchy_level: i32,
     /// Role links in this domain apply in every domain.
     pub role_domain_wildcard: Option<String>,
 
-    // Per-backend state, not stored in casbin.model.
+    // Per-backend state, not stored in pgcasbin.model.
     /// `check_sql()`, prepared on first `enforce()`.
     #[serde(skip)]
     prepared_check: PreparedStatement,
@@ -284,11 +285,11 @@ impl Model {
         .unwrap_or(false)
     }
 
-    /// The model `name` from this backend's cache, read from casbin.model on first use; None if
+    /// The model `name` from this backend's cache, read from pgcasbin.model on first use; None if
     /// there is no such model.
     pub fn cached(name: &str) -> Option<Rc<Model>> {
         // clear models cache if stale
-        // Drops the cached models if casbin.model changed.
+        // Drops the cached models if pgcasbin.model changed.
         let _ = model_relid_and_owner();
         if let Some(m) = MODELS.with(|m| m.borrow().get(name).cloned()) {
             return Some(m);
@@ -296,7 +297,9 @@ impl Model {
         let m: Model = Spi::connect(|client| {
             let t = client
                 .select(
-                    "select compiled, compiler_version from casbin.model where name = $1",
+                    &format!(
+                        "select compiled, compiler_version from {EXTSCHEMA}.model where name = $1"
+                    ),
                     Some(1),
                     &[name.into()],
                 )
@@ -413,7 +416,7 @@ impl PartialEq for PreparedStatement {
 }
 
 thread_local! {
-    /// casbin.model's oid and owner; InvalidOid until read, and again once casbin.model changes,
+    /// pgcasbin.model's oid and owner; InvalidOid until read, and again once pgcasbin.model changes,
     /// when `MODELS` is dropped at the next access as well.
     static CATALOG: Cell<(pg_sys::Oid, pg_sys::Oid)> =
         const { Cell::new((pg_sys::InvalidOid, pg_sys::InvalidOid)) };
@@ -426,7 +429,7 @@ unsafe extern "C-unwind" fn on_relcache(_arg: pg_sys::Datum, relid: pg_sys::Oid)
     }
 }
 
-/// Clears this backend's cached models when casbin.model changes; see `invalidate_model_relcache`.
+/// Clears this backend's cached models when pgcasbin.model changes; see `invalidate_model_relcache`.
 pub fn register_relcache_callback() {
     unsafe { pg_sys::CacheRegisterRelcacheCallback(Some(on_relcache), pg_sys::Datum::from(0)) }
 }
@@ -436,7 +439,7 @@ fn invalidate_model_relcache() {
     unsafe { pg_sys::CacheInvalidateRelcacheByRelid(model_relid_and_owner().0) }
 }
 
-/// (relid, owner) of relation `casbin.model`, read on first call and again after it changes,
+/// (relid, owner) of relation `pgcasbin.model`, read on first call and again after it changes,
 /// which also drops the cached models.
 pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
     let catalog = CATALOG.get();
@@ -446,7 +449,7 @@ pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
         MODELS.with(|m| m.borrow_mut().clear());
         let (relid, owner) = Spi::connect(|c| {
             c.select(
-                "select oid, relowner from pg_catalog.pg_class where oid = 'casbin.model'::pg_catalog.regclass",
+                &format!("select oid, relowner from pg_catalog.pg_class where oid = '{EXTSCHEMA}.model'::pg_catalog.regclass"),
                 Some(1),
                 &[],
             )?
@@ -455,8 +458,8 @@ pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
         })
         .or_pg_error();
         let catalog = (
-            relid.expect("casbin.model exists"),
-            owner.expect("casbin.model has an owner"),
+            relid.expect("the model table exists"),
+            owner.expect("the model table has an owner"),
         );
         CATALOG.set(catalog);
         catalog
@@ -474,7 +477,7 @@ fn run(client: &mut SpiClient, sqls: impl IntoIterator<Item = String>) {
 /// statistics and triggers. Matchers are parsed by casbin-rs and translated to SQL: `&&`,
 /// `||`, `!`, comparisons and `in` on r/p fields and literals, role calls (g, g2, ...),
 /// keyMatch, and keyMatch2..5, regexMatch, globMatch, ipMatch (evaluated by casbin-rs through
-/// SQL functions such as casbin.key_match2). All five Casbin effects are supported, ordered as in
+/// SQL functions such as pgcasbin.key_match2). All five Casbin effects are supported, ordered as in
 /// casbin-go. Only policy type p is enforced; p2, p3, ... are stored. eval(), attribute access, role-name matching functions and conditional
 /// role links are rejected.
 /// max_hierarchy_level: role links followed at most, as in casbin-go.
@@ -498,9 +501,11 @@ fn create_model(
         let compiled = JsonB(serde_json::to_value(&c).or_pg_error());
         let inserted = client
             .update(
-                "INSERT INTO casbin.model (name, conf, compiled, compiler_version) VALUES ($1, $2, $3, $4)
-                ON CONFLICT (name) DO NOTHING
-                RETURNING 1",
+                &format!(
+                    "INSERT INTO {EXTSCHEMA}.model (name, conf, compiled, compiler_version) VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (name) DO NOTHING
+                    RETURNING 1"
+                ),
                 None,
                 &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
             )
@@ -522,7 +527,7 @@ fn drop_model(model: &str) {
     crate::pg::Spi::privileged_connect_mut(|client| {
         let deleted = client
             .update(
-                "delete from casbin.model where name = $1 returning 1",
+                &format!("delete from {EXTSCHEMA}.model where name = $1 returning 1"),
                 None,
                 &[model.into()],
             )
@@ -597,14 +602,14 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             "{}",
             c.expr
         );
-        assert!(c.expr.contains("casbin.rule_test__p"), "{}", c.expr);
+        assert!(c.expr.contains("pgcasbin.rule_test__p"), "{}", c.expr);
         let ddl: Vec<String> = c.create_index_sql_iter().collect();
         for stmt in [
-            "CREATE INDEX ON casbin.rule_test__p (v1, v3, v0)",
-            "CREATE INDEX ON casbin.rule_test__p (v3, v1, v0)",
-            "CREATE INDEX ON casbin.rule_test__p (v0, v1, v3)",
-            "CREATE STATISTICS ON v1, v3, v0 FROM casbin.rule_test__p",
-            "CREATE INDEX ON casbin.role_closure_test__g (member, dom, role)",
+            "CREATE INDEX ON pgcasbin.rule_test__p (v1, v3, v0)",
+            "CREATE INDEX ON pgcasbin.rule_test__p (v3, v1, v0)",
+            "CREATE INDEX ON pgcasbin.rule_test__p (v0, v1, v3)",
+            "CREATE STATISTICS ON v1, v3, v0 FROM pgcasbin.rule_test__p",
+            "CREATE INDEX ON pgcasbin.role_closure_test__g (member, dom, role)",
         ] {
             assert!(ddl.iter().any(|s| s == stmt), "missing {stmt}: {ddl:#?}");
         }

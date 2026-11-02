@@ -1,5 +1,5 @@
 //! pg_casbin: Casbin-compatible authorization in Postgres. Casbin models are compiled into SQL over
-//! per-model rule partitions; `casbin.enforce` checks requests, and a planner hook inlines those
+//! per-model rule partitions; `pgcasbin.enforce` checks requests, and a planner hook inlines those
 //! checks so the planner can join them with the rest of a query.
 //!
 //! Every `model` argument of the SQL functions defaults to the model named 'default'; it is a
@@ -31,6 +31,9 @@ pub extern "C-unwind" fn _PG_init() {
     rewrite::register_syscache_callback();
     rewrite::register_planner_hook();
 }
+
+/// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.
+pub(crate) const EXTSCHEMA: &str = "pgcasbin";
 
 /// Every error pg_casbin raises; `crate::pg::OrPgError` reports it as a Postgres ERROR.
 #[derive(Debug, thiserror::Error)]
@@ -139,7 +142,7 @@ pub(crate) mod pg {
     }
 
     /// Runs `f` as the extension owner with a fixed search_path, so callers need no
-    /// privileges on casbin tables and cannot redirect name resolution.
+    /// privileges on pgcasbin tables and cannot redirect name resolution.
     pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
         let (_, owner) = crate::model::model_relid_and_owner();
         unsafe {
