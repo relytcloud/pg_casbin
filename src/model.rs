@@ -5,7 +5,7 @@
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Unescape};
-use crate::pg::{OkOrPgError, UnwrapOrPgError};
+use crate::pg::UnwrapOrPgError;
 use casbin::Model as _;
 use pgrx::JsonB;
 use pgrx::prelude::*;
@@ -259,34 +259,37 @@ impl Model {
 
     /// The model `name` from this backend's cache, read from pgcasbin.model on first use; None if
     /// there is no such model.
-    pub fn new_from_cached(name: &str) -> Option<Rc<Self>> {
+    pub fn new_from_cached(name: &str) -> Result<Option<Rc<Self>>, crate::Error> {
         // clear models cache if stale
         // Drops the cached models if pgcasbin.model changed.
         let _ = model_relid_and_owner();
         if let Some(m) = MODELS.with(|m| m.borrow().get(name).cloned()) {
-            return Some(m);
+            return Ok(Some(m));
         }
-        let m: Model = Spi::connect(|client| {
-            let t = client
-                .select(
-                    &format!(
-                        "select compiled, compiler_version from {EXTSCHEMA}.model where name = $1"
-                    ),
-                    Some(1),
-                    &[name.into()],
-                )
-                .unwrap_or_pg_error();
+        let m = Spi::connect(|client| -> Result<Option<Model>, crate::Error> {
+            let t = client.select(
+                &format!(
+                    "select compiled, compiler_version from {EXTSCHEMA}.model where name = $1"
+                ),
+                Some(1),
+                &[name.into()],
+            )?;
             if t.is_empty() {
-                return None;
+                return Ok(None);
             }
-            let (json, version) = t.first().get_two::<JsonB, i32>().unwrap_or_pg_error();
+            let (json, version) = t.first().get_two::<JsonB, i32>()?;
             (version == Some(COMPILER_VERSION))
-                .ok_or_pg_error(|| crate::Error::OutdatedModel(name.to_owned()));
-            Some(serde_json::from_value(json.expect("compiled is not null").0).unwrap_or_pg_error())
+                .ok_or_else(|| crate::Error::OutdatedModel(name.to_owned()))?;
+            Ok(Some(serde_json::from_value(
+                json.expect("compiled is not null").0,
+            )?))
         })?;
+        let Some(m) = m else {
+            return Ok(None);
+        };
         let m = Rc::new(m);
         MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
-        Some(m)
+        Ok(Some(m))
     }
 
     pub fn role(&self, gtype: &str) -> Option<RoleDefinition> {
@@ -437,16 +440,17 @@ fn create_model(
     model: default!(&str, "'default'"),
     max_hierarchy_level: default!(i32, 10),
     role_domain_wildcard: default!(Option<&str>, "NULL"),
-) {
-    check_name(model).unwrap_or_pg_error();
-    let c = Model::new(model, conf, max_hierarchy_level, role_domain_wildcard)
-        .map_err(|source| crate::Error::Config {
-            name: model.to_owned(),
-            source,
-        })
-        .unwrap_or_pg_error();
-    crate::pg::Spi::privileged_connect_mut(|client| {
-        let compiled = JsonB(serde_json::to_value(&c).unwrap_or_pg_error());
+) -> Result<(), crate::Error> {
+    check_name(model)?;
+    let c =
+        Model::new(model, conf, max_hierarchy_level, role_domain_wildcard).map_err(|source| {
+            crate::Error::Config {
+                name: model.to_owned(),
+                source,
+            }
+        })?;
+    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
+        let compiled = JsonB(serde_json::to_value(&c)?);
         let inserted = client
             .update(
                 &format!(
@@ -456,36 +460,38 @@ fn create_model(
                 ),
                 None,
                 &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
-            )
-            .unwrap_or_pg_error()
+            )?
             .len();
-        (inserted > 0).ok_or_pg_error(|| crate::Error::ModelExists(model.to_owned()));
+        (inserted > 0).ok_or_else(|| crate::Error::ModelExists(model.to_owned()))?;
         for sql in c.create_sql_iter().chain(c.create_index_sql_iter()) {
-            client.update(sql.as_str(), None, &[]).unwrap_or_pg_error();
+            client.update(sql.as_str(), None, &[])?;
         }
-    });
+        Ok(())
+    })?;
     invalidate_model_relcache();
+    Ok(())
 }
 
 /// Drops a model and all of its rules.
 #[pg_extern(volatile, security_definer)]
-fn drop_model(model: &str) {
-    check_name(model).unwrap_or_pg_error();
-    crate::pg::Spi::privileged_connect_mut(|client| {
+fn drop_model(model: &str) -> Result<(), crate::Error> {
+    check_name(model)?;
+    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         let deleted = client
             .update(
                 &format!("delete from {EXTSCHEMA}.model where name = $1 returning 1"),
                 None,
                 &[model.into()],
-            )
-            .unwrap_or_pg_error()
+            )?
             .len();
-        (deleted > 0).ok_or_pg_error(|| crate::Error::ModelNotFound(model.to_owned()));
+        (deleted > 0).ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         for sql in Model::drop_sql_iter(model) {
-            client.update(sql.as_str(), None, &[]).unwrap_or_pg_error();
+            client.update(sql.as_str(), None, &[])?;
         }
-    });
+        Ok(())
+    })?;
     invalidate_model_relcache();
+    Ok(())
 }
 
 #[cfg(test)]

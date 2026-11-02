@@ -6,6 +6,7 @@
 //! literal, not a setting, so cached plans compiled against it cannot go stale.
 
 #![feature(gen_blocks)]
+#![feature(once_cell_try)]
 // Unsafe fns are thin FFI wrappers; their bodies stay unsafe as in edition 2021.
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -40,7 +41,7 @@ fn usage_guide() -> &'static str {
 /// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.
 const EXTSCHEMA: &str = "pgcasbin";
 
-/// Every error pg_casbin raises; `crate::pg::UnwrapOrPgError` reports it as a Postgres ERROR.
+/// Every error pg_casbin raises, as a Postgres ERROR with SQLSTATE 22000 like pgrx's `Err` returns.
 #[derive(Debug, thiserror::Error)]
 enum Error {
     // Models.
@@ -98,6 +99,14 @@ enum Error {
     RulesArrayDimensions,
     #[error("rule has no field \"{key}\"; its fields are: {}", fields.join(", "))]
     UnknownRuleField { key: String, fields: Vec<String> },
+
+    // From pgrx and serde.
+    #[error(transparent)]
+    Spi(#[from] pgrx::spi::Error),
+    #[error(transparent)]
+    Trigger(#[from] pgrx::PgTriggerError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 /// Postgres helpers.
@@ -108,6 +117,11 @@ pub(crate) mod pg {
     use pgrx::spi::SpiClient;
     use std::fmt::Display;
 
+    /// Raises `e` as a Postgres ERROR, as pgrx does for a `#[pg_extern]` returning `Err`.
+    pub fn raise(e: impl Display) -> ! {
+        ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_EXCEPTION, e.to_string());
+    }
+
     /// Raises a Postgres ERROR for an `Err`.
     pub trait UnwrapOrPgError<T> {
         fn unwrap_or_pg_error(self) -> T;
@@ -115,7 +129,7 @@ pub(crate) mod pg {
 
     impl<T, E: Display> UnwrapOrPgError<T> for Result<T, E> {
         fn unwrap_or_pg_error(self) -> T {
-            self.unwrap_or_else(|e| error!("{e}"))
+            self.unwrap_or_else(|e| raise(e))
         }
     }
 
@@ -129,7 +143,7 @@ pub(crate) mod pg {
         type Output = ();
         fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) {
             if !self {
-                error!("{}", err())
+                raise(err())
             }
         }
     }
@@ -137,7 +151,7 @@ pub(crate) mod pg {
     impl<T> OkOrPgError for Option<T> {
         type Output = T;
         fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) -> T {
-            self.unwrap_or_else(|| error!("{}", err()))
+            self.unwrap_or_else(|| raise(err()))
         }
     }
 

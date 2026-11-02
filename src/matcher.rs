@@ -4,7 +4,6 @@
 use crate::EXTSCHEMA;
 use crate::model::{Effect, Model, rule_columns};
 use crate::pg::Quote;
-use crate::pg::{OkOrPgError, UnwrapOrPgError};
 use pgrx::FromDatum;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -14,9 +13,12 @@ use rhai::{Engine, Expr, FnCallExpr, Stmt};
 ///
 /// Planner hook should rewrite this UDF to inline SQL. But we leave this per-row implementation as fallback.
 #[pg_extern(stable, parallel_safe, cost = 1000)]
-fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default'")) -> bool {
+fn enforce(
+    request: Option<Array<&str>>,
+    model: default!(Option<&str>, "'default'"),
+) -> Result<bool, crate::Error> {
     let (Some(request), Some(model)) = (request, model) else {
-        return false;
+        return Ok(false);
     };
     let array = request.into_array_type();
     // SAFETY: `array` is the detoasted argument, valid for this call.
@@ -26,20 +28,20 @@ fn enforce(request: Option<Array<&str>>, model: default!(Option<&str>, "'default
             Vec::<Option<String>>::from_datum(pg_sys::Datum::from(array), false),
         )
     };
-    (ndim <= 1).ok_or_pg_error(|| crate::Error::MultidimensionalRequest);
+    (ndim <= 1).ok_or(crate::Error::MultidimensionalRequest)?;
     let Some(Some(values)) = values.map(|values| values.into_iter().collect::<Option<Vec<_>>>())
     else {
-        return false;
+        return Ok(false);
     };
     let vals: Vec<&str> = values.iter().map(String::as_str).collect();
     crate::pg::privileged(|| {
-        let m = Model::new_from_cached(model)
-            .ok_or_pg_error(|| crate::Error::ModelNotFound(model.to_owned()));
-        (vals.len() == m.request.len()).ok_or_pg_error(|| crate::Error::RequestFields {
+        let m = Model::new_from_cached(model)?
+            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
+        (vals.len() == m.request.len()).ok_or_else(|| crate::Error::RequestFields {
             model: model.to_owned(),
             expected: m.request.len(),
             got: vals.len(),
-        });
+        })?;
         m.enforce(&vals)
     })
 }
@@ -432,23 +434,19 @@ impl Unescape for str {
 
 impl Model {
     /// Decides a request (fields $1..$n, none NULL) with the prepared `check_sql`.
-    fn enforce(&self, request: &[&str]) -> bool {
+    fn enforce(&self, request: &[&str]) -> Result<bool, crate::Error> {
         Spi::connect(|client| {
-            let statement = self.prepared_check.get_or_init(|| {
+            let statement = self.prepared_check.get_or_try_init(|| {
                 let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.request.len()];
-                client
-                    .prepare(self.check_sql.as_str(), &types)
-                    .unwrap_or_pg_error()
-                    .keep()
-            });
+                Ok::<_, pgrx::spi::Error>(client.prepare(self.check_sql.as_str(), &types)?.keep())
+            })?;
             let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
-            client
+            let allowed = client
                 .select(statement, Some(1), &args)?
                 .first()
-                .get_one::<bool>()
+                .get_one::<bool>()?;
+            Ok(allowed.unwrap_or(false))
         })
-        .unwrap_or_pg_error()
-        .unwrap_or(false)
     }
 
     /// `select <decision>` for request fields $1..$n: what pgcasbin.enforce() runs, and what the

@@ -8,7 +8,6 @@
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Effect, Model, RULE_COLUMNS, rule_columns};
-use crate::pg::{OkOrPgError, UnwrapOrPgError};
 use pgrx::FromDatum;
 use pgrx::array::RawArray;
 use pgrx::callconv::{Arg, ArgAbi};
@@ -28,31 +27,29 @@ type Rule = [String; RULE_COLUMNS];
 #[pg_trigger]
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
-) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, PgTriggerError> {
+) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, Error> {
     let args = trigger.extra_args()?;
     let tables: Vec<&str> = [
-        trigger.new_transition_table_name(),
-        trigger.old_transition_table_name(),
+        trigger.new_transition_table_name()?,
+        trigger.old_transition_table_name()?,
     ]
     .into_iter()
-    .filter_map(UnwrapOrPgError::unwrap_or_pg_error)
+    .flatten()
     .collect();
-    crate::pg::Spi::privileged_connect_mut(|client| {
+    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
             let models = if args.is_empty() {
                 client
-                    .select(&format!("SELECT name FROM {EXTSCHEMA}.model"), None, &[])
-                    .unwrap_or_pg_error()
+                    .select(&format!("SELECT name FROM {EXTSCHEMA}.model"), None, &[])?
                     .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap_or_pg_error()
+                    .collect::<Result<Vec<_>, _>>()?
             } else {
                 args
             };
             for model in &models {
-                refresh(client, model, None);
+                refresh(client, model, None)?;
             }
-            return;
+            return Ok(());
         }
         unsafe {
             pg_sys::SPI_register_trigger_data(
@@ -69,54 +66,53 @@ fn rule_changed<'a>(
                 format!("{changed_types} ORDER BY model, ptype").as_str(),
                 None,
                 &[],
-            )
-            .unwrap_or_pg_error()
+            )?
             .map(|row| {
                 Ok((
                     row.get::<String>(1)?.unwrap_or_default(),
                     row.get::<String>(2)?.unwrap_or_default(),
                 ))
             })
-            .collect::<Result<Vec<_>, pgrx::spi::Error>>()
-            .unwrap_or_pg_error();
+            .collect::<Result<Vec<_>, pgrx::spi::Error>>()?;
         for model_changes in changes.chunk_by(|a, b| a.0 == b.0) {
             let ptypes: Vec<String> = model_changes
                 .iter()
                 .map(|(_, ptype)| ptype.clone())
                 .collect();
-            refresh(client, &model_changes[0].0, Some((&ptypes, &tables)));
+            refresh(client, &model_changes[0].0, Some((&ptypes, &tables)))?;
         }
-    });
+        Ok(())
+    })?;
     Ok(None)
 }
 
 /// Brings `model`'s role closures and subject levels up to date and notifies listeners.
 /// `changed` holds the rule types a statement changed and its transition tables; only the closure
 /// rows those changes can affect are recomputed. None rebuilds everything.
-fn refresh(client: &mut SpiClient, model: &str, changed: Option<(&[String], &[&str])>) {
-    let Some(c) = Model::new_from_cached(model) else {
-        return;
+fn refresh(
+    client: &mut SpiClient,
+    model: &str,
+    changed: Option<(&[String], &[&str])>,
+) -> Result<(), Error> {
+    let Some(c) = Model::new_from_cached(model)? else {
+        return Ok(());
     };
     let key = format!("pg_casbin:{model}");
-    client
-        .update(
-            "SELECT pg_advisory_xact_lock(hashtext($1))",
-            None,
-            &[key.as_str().into()],
-        )
-        .unwrap_or_pg_error();
+    client.update(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        None,
+        &[key.as_str().into()],
+    )?;
     let mut roles_changed = false;
     for (gtype, _) in c.role_types() {
         match changed {
             None => {
                 for sql in c.closure_rebuild_sql_iter(&gtype) {
-                    client.update(sql.as_str(), None, &[]).unwrap_or_pg_error();
+                    client.update(sql.as_str(), None, &[])?;
                 }
             }
             Some((ptypes, tables)) if ptypes.contains(&gtype) => {
-                client
-                    .update(c.closure_update_sql(&gtype, tables).as_str(), None, &[])
-                    .unwrap_or_pg_error();
+                client.update(c.closure_update_sql(&gtype, tables).as_str(), None, &[])?;
             }
             Some(_) => continue,
         }
@@ -124,16 +120,15 @@ fn refresh(client: &mut SpiClient, model: &str, changed: Option<(&[String], &[&s
     }
     if roles_changed && c.effect == Effect::SubjectPriority {
         for sql in c.subject_levels_sql_iter() {
-            client.update(sql.as_str(), None, &[]).unwrap_or_pg_error();
+            client.update(sql.as_str(), None, &[])?;
         }
     }
-    client
-        .update(
-            "SELECT pg_notify('casbin_policy', $1)",
-            None,
-            &[model.into()],
-        )
-        .unwrap_or_pg_error();
+    client.update(
+        "SELECT pg_notify('casbin_policy', $1)",
+        None,
+        &[model.into()],
+    )?;
+    Ok(())
 }
 
 /// Policy types (`p`, `p2`, ...) or role definitions (`g`, `g2`, ...).
@@ -143,17 +138,17 @@ pub enum Kind {
     Role,
 }
 
-fn to_rule(values: &[Option<String>], ptype: &str, arity: usize) -> Rule {
-    (!values.is_empty() && values.len() <= arity).ok_or_pg_error(|| Error::RuleFields {
+fn to_rule(values: &[Option<String>], ptype: &str, arity: usize) -> Result<Rule, Error> {
+    (!values.is_empty() && values.len() <= arity).ok_or_else(|| Error::RuleFields {
         ptype: ptype.to_owned(),
         arity,
         got: values.len(),
-    });
+    })?;
     let mut r: Rule = Default::default();
     for (i, v) in values.iter().enumerate() {
-        r[i] = v.clone().ok_or_pg_error(|| Error::NullRuleField);
+        r[i] = v.clone().ok_or(Error::NullRuleField)?;
     }
-    r
+    Ok(r)
 }
 
 /// Condition matching one stored rule: $1 model, $2 ptype, $3.. its fields.
@@ -171,27 +166,26 @@ fn args<'a>(model: &'a str, ptype: &'a str, r: &'a Rule) -> Vec<DatumWithOid<'a>
 }
 
 /// The arity of `model`'s rule type `ptype`, which must be of the given kind.
-fn arity(model: &str, ptype: &str, kind: Kind) -> usize {
-    let m = crate::pg::privileged(|| Model::new_from_cached(model))
-        .ok_or_pg_error(|| Error::ModelNotFound(model.to_owned()));
+fn arity(model: &str, ptype: &str, kind: Kind) -> Result<usize, Error> {
+    let m = crate::pg::privileged(|| Model::new_from_cached(model))?
+        .ok_or_else(|| Error::ModelNotFound(model.to_owned()))?;
     let is_role = m.role(ptype).is_some();
     let names = || (model.to_owned(), ptype.to_owned());
-    let err = match m.arity(ptype) {
-        Some(n) if is_role == (kind == Kind::Role) => return n,
+    match m.arity(ptype) {
+        Some(n) if is_role == (kind == Kind::Role) => Ok(n),
         Some(_) if is_role => {
             let (model, ptype) = names();
-            Error::NotPolicyType { model, ptype }
+            Err(Error::NotPolicyType { model, ptype })
         }
         Some(_) => {
             let (model, ptype) = names();
-            Error::NotRoleDefinition { model, ptype }
+            Err(Error::NotRoleDefinition { model, ptype })
         }
         None => {
             let (model, ptype) = names();
-            Error::UnknownRuleType { model, ptype }
+            Err(Error::UnknownRuleType { model, ptype })
         }
-    };
-    error!("{err}")
+    }
 }
 
 /// `unnest(...) AS {name}(v0, ..., v5)` over the rule columns bound by `rule_args`.
@@ -215,9 +209,12 @@ fn rule_args<'a>(model: &'a str, ptype: &'a str, rules: &[Rule]) -> Vec<DatumWit
 
 /// Adds all rules, or none if any already exists or the batch repeats one (Casbin's
 /// AddPolicies).
-fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
-    let n = arity(model, ptype, kind);
-    let rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
+fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> Result<bool, Error> {
+    let n = arity(model, ptype, kind)?;
+    let rules: Vec<Rule> = rules
+        .iter()
+        .map(|r| to_rule(r, ptype, n))
+        .collect::<Result<_, _>>()?;
     let columns = rule_columns(", ", |i| format!("v{i}"));
     let new_rules = unnest_rules("new_rules");
     let inserted = crate::pg::Spi::privileged_connect_mut(|client| {
@@ -241,16 +238,23 @@ fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> b
                 None,
                 &rule_args(model, ptype, &rules),
             )
-            .unwrap_or_pg_error()
-            .len()
-    });
-    inserted == rules.len()
+            .map(|t| t.len())
+    })?;
+    Ok(inserted == rules.len())
 }
 
 /// Removes all rules, or none if any does not exist (Casbin's RemovePolicies).
-fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> bool {
-    let n = arity(model, ptype, kind);
-    let mut rules: Vec<Rule> = rules.iter().map(|r| to_rule(r, ptype, n)).collect();
+fn remove(
+    model: &str,
+    ptype: &str,
+    kind: Kind,
+    rules: &[Vec<Option<String>>],
+) -> Result<bool, Error> {
+    let n = arity(model, ptype, kind)?;
+    let mut rules: Vec<Rule> = rules
+        .iter()
+        .map(|r| to_rule(r, ptype, n))
+        .collect::<Result<_, _>>()?;
     rules.sort();
     rules.dedup();
     let columns = rule_columns(", ", |i| format!("v{i}"));
@@ -277,10 +281,9 @@ fn remove(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -
                 None,
                 &rule_args(model, ptype, &rules),
             )
-            .unwrap_or_pg_error()
-            .len()
-    });
-    deleted == rules.len()
+            .map(|t| t.len())
+    })?;
+    Ok(deleted == rules.len())
 }
 
 /// Removes rules whose fields from `field_index` on equal `values`; '' matches anything
@@ -291,22 +294,22 @@ fn remove_filtered(
     kind: Kind,
     field_index: i32,
     values: &[Option<String>],
-) -> bool {
-    let n = arity(model, ptype, kind);
+) -> Result<bool, Error> {
+    let n = arity(model, ptype, kind)?;
     crate::pg::Spi::privileged_connect_mut(|client| {
         let start = usize::try_from(field_index).unwrap_or(usize::MAX);
-        (!values.is_empty() && start.saturating_add(values.len()) <= n).ok_or_pg_error(|| {
+        (!values.is_empty() && start.saturating_add(values.len()) <= n).ok_or_else(|| {
             Error::FieldIndexOutOfRange {
                 field_index,
                 count: values.len(),
                 ptype: ptype.to_owned(),
                 arity: n,
             }
-        });
+        })?;
         let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
         let mut conds = vec!["model = $1".to_owned(), "ptype = $2".to_owned()];
         for (i, v) in values.iter().enumerate() {
-            let v = v.as_deref().ok_or_pg_error(|| Error::NullFieldValue);
+            let v = v.as_deref().ok_or(Error::NullFieldValue)?;
             if !v.is_empty() {
                 a.push(v.into());
                 conds.push(format!("v{} = ${}", start + i, a.len()));
@@ -316,10 +319,7 @@ fn remove_filtered(
             "delete from {EXTSCHEMA}.rule where {} returning 1",
             conds.join(" and ")
         );
-        !client
-            .update(sql.as_str(), None, &a)
-            .unwrap_or_pg_error()
-            .is_empty()
+        Ok(!client.update(sql.as_str(), None, &a)?.is_empty())
     })
 }
 
@@ -330,9 +330,9 @@ fn update(
     kind: Kind,
     old: &[Option<String>],
     new: &[Option<String>],
-) -> bool {
-    let n = arity(model, ptype, kind);
-    let (old, new) = (to_rule(old, ptype, n), to_rule(new, ptype, n));
+) -> Result<bool, Error> {
+    let n = arity(model, ptype, kind)?;
+    let (old, new) = (to_rule(old, ptype, n)?, to_rule(new, ptype, n)?);
     let mut a = args(model, ptype, &old);
     a.extend(new.iter().map(|v| DatumWithOid::from(v.as_str())));
     let set_new = rule_columns(", ", |i| format!("v{i} = ${}", i + 3 + RULE_COLUMNS));
@@ -351,25 +351,23 @@ fn update(
                 None,
                 &a,
             )
-            .unwrap_or_pg_error()
-            .len()
-    });
-    updated > 0
+            .map(|t| t.len())
+    })?;
+    Ok(updated > 0)
 }
 
 /// Whether the rule is stored; runs with the caller's privileges.
-fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> bool {
-    let n = arity(model, ptype, kind);
-    let rule = to_rule(rule, ptype, n);
+fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> Result<bool, Error> {
+    let n = arity(model, ptype, kind)?;
+    let rule = to_rule(rule, ptype, n)?;
     Spi::connect(|client| {
-        !client
+        Ok(!client
             .select(
                 format!("SELECT 1 FROM {EXTSCHEMA}.rule WHERE {}", match_rule()).as_str(),
                 Some(1),
                 &args(model, ptype, &rule),
-            )
-            .unwrap_or_pg_error()
-            .is_empty()
+            )?
+            .is_empty())
     })
 }
 
@@ -394,7 +392,7 @@ impl FromDatum for Rules {
             [] => vec![],
             [_] => vec![flat],
             [_, width] => flat.chunks(width as usize).map(<[_]>::to_vec).collect(),
-            _ => error!("{}", Error::RulesArrayDimensions),
+            _ => crate::pg::raise(Error::RulesArrayDimensions),
         }))
     }
 }
@@ -427,7 +425,7 @@ fn add_policy(
     rule: Array<&str>,
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     add(model, ptype, Kind::Policy, &[values(rule)])
 }
 
@@ -437,7 +435,7 @@ fn add_policies(
     rules: Rules,
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     add(model, ptype, Kind::Policy, &rules.0)
 }
 
@@ -447,7 +445,7 @@ fn remove_policy(
     rule: Array<&str>,
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     remove(model, ptype, Kind::Policy, &[values(rule)])
 }
 
@@ -457,7 +455,7 @@ fn remove_policies(
     rules: Rules,
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     remove(model, ptype, Kind::Policy, &rules.0)
 }
 
@@ -469,7 +467,7 @@ fn remove_filtered_policy(
     field_values: Array<&str>,
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     remove_filtered(
         model,
         ptype,
@@ -486,7 +484,7 @@ fn update_policy(
     new_rule: Array<&str>,
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     update(
         model,
         ptype,
@@ -502,7 +500,7 @@ fn has_policy(
     rule: Array<&str>,
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     has(model, ptype, Kind::Policy, &values(rule))
 }
 
@@ -512,7 +510,7 @@ fn add_role(
     rule: Array<&str>,
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     add(model, gtype, Kind::Role, &[values(rule)])
 }
 
@@ -522,7 +520,7 @@ fn add_roles(
     rules: Rules,
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     add(model, gtype, Kind::Role, &rules.0)
 }
 
@@ -532,7 +530,7 @@ fn remove_role(
     rule: Array<&str>,
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     remove(model, gtype, Kind::Role, &[values(rule)])
 }
 
@@ -542,7 +540,7 @@ fn remove_roles(
     rules: Rules,
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     remove(model, gtype, Kind::Role, &rules.0)
 }
 
@@ -553,7 +551,7 @@ fn remove_filtered_role(
     field_values: Array<&str>,
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     remove_filtered(model, gtype, Kind::Role, field_index, &values(field_values))
 }
 
@@ -564,7 +562,7 @@ fn update_role(
     new_rule: Array<&str>,
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     update(
         model,
         gtype,
@@ -580,7 +578,7 @@ fn has_role(
     rule: Array<&str>,
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     has(model, gtype, Kind::Role, &values(rule))
 }
 
@@ -588,8 +586,11 @@ fn has_role(
 /// [member, role] or [member, role, dom] for role definitions. NULL if the model or type does
 /// not exist. Used by get_policy/get_role to key rules by name.
 #[pg_extern(stable)]
-fn field_names(ptype: &str, model: default!(&str, "'default'")) -> Option<Vec<String>> {
-    Model::new_from_cached(model)?.field_names(ptype)
+fn field_names(
+    ptype: &str,
+    model: default!(&str, "'default'"),
+) -> Result<Option<Vec<String>>, Error> {
+    Ok(Model::new_from_cached(model)?.and_then(|m| m.field_names(ptype)))
 }
 
 /// HasLink: member reaches role directly or through other roles (in domain dom).
@@ -601,18 +602,17 @@ fn has_link(
     dom: default!(&str, "''"),
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
-) -> bool {
+) -> Result<bool, Error> {
     if member == role {
-        return true;
+        return Ok(true);
     }
-    let m = Model::new_from_cached(model).ok_or_pg_error(|| Error::ModelNotFound(model.to_owned()));
-    m.role(gtype)
-        .ok_or_pg_error(|| Error::UnknownRoleDefinition {
-            model: model.to_owned(),
-            gtype: gtype.to_owned(),
-        });
+    let m = Model::new_from_cached(model)?.ok_or_else(|| Error::ModelNotFound(model.to_owned()))?;
+    m.role(gtype).ok_or_else(|| Error::UnknownRoleDefinition {
+        model: model.to_owned(),
+        gtype: gtype.to_owned(),
+    })?;
     let wildcard = m.wildcard(gtype).unwrap_or(dom);
-    Spi::connect(|client| {
+    let allowed = Spi::connect(|client| {
         client
             .select(
                 m.has_link_sql(gtype).as_str(),
@@ -621,7 +621,6 @@ fn has_link(
             )?
             .first()
             .get_one::<bool>()
-    })
-    .unwrap_or_pg_error()
-    .unwrap_or(false)
+    })?;
+    Ok(allowed.unwrap_or(false))
 }
