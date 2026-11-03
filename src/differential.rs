@@ -551,6 +551,44 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         }
     }
 
+    /// A drive tree under random moves, inheritance stops and restores, and new files, through the
+    /// management API; most of the tree lies outside each change, so the closure update reuses it.
+    #[pg_test]
+    fn closure_of_a_tree_is_maintained_incrementally() {
+        Spi::run(&format!(
+            "select pgcasbin.create_model($c${RBAC_DOM}$c$, 'tree', 64);
+             select pgcasbin.add_roles(array(
+               select array['n' || k, 'n' || (k - 1) / 3] from generate_series(1, 299) k
+             ), 'g2', 'tree')"
+        ))
+        .unwrap();
+        assert_closure_matches_rebuild("tree", "load");
+        let mut seed: u64 = 11;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for step in 0..60 {
+            let (node, to) = (1 + next(299), next(300));
+            let sql = match next(4) {
+                0 => format!(
+                    "select pgcasbin.update_role(r, array['n{node}', 'n{to}'], 'g2', 'tree')
+                     from (select array[v0, v1] r from pgcasbin.rule_tree__g2 where v0 = 'n{node}') old"
+                ),
+                1 => format!("select pgcasbin.remove_filtered_role(0, array['n{node}'], 'g2', 'tree')"),
+                2 => format!(
+                    "select pgcasbin.add_role(array['n{node}', 'n{to}'], 'g2', 'tree')
+                     where not exists (select 1 from pgcasbin.rule_tree__g2 where v0 = 'n{node}')"
+                ),
+                _ => format!("select pgcasbin.add_role(array['f{step}', 'n{to}'], 'g2', 'tree')"),
+            };
+            Spi::run(&sql).unwrap();
+            assert_closure_matches_rebuild("tree", &format!("step {step}: {sql}"));
+        }
+    }
+
     /// Fields a rule type does not define must stay empty, also when written directly.
     #[pg_test]
     #[should_panic(expected = "unused_fields_empty")]

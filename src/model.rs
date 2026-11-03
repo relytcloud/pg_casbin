@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-const COMPILER_VERSION: i32 = 13;
+const COMPILER_VERSION: i32 = 14;
 
 /// Fields stored per rule, in columns v0..v5 of pgcasbin.rule, as in Casbin's SQL adapters.
 pub const RULE_COLUMNS: usize = 6;

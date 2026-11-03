@@ -1,7 +1,7 @@
--- Plans for inlined enforce(): the user's roles come from the role closure (index on member) and
--- lead to their rules (one index led by each rule column bound to a request field). The planner
--- estimates from per-table statistics, so the number of roles a member has shapes the plan; how
--- many rules those roles grant lives in another table, which the estimates cannot see.
+-- Plans for inlined enforce(): the user's roles come from the role closure (index on member), once
+-- per query as an array, and their rules from one index scan over that array (one index led by
+-- each rule column bound to a request field). Neither the number of roles nor of their rules,
+-- which the estimates cannot see, changes the plan.
 set max_parallel_workers_per_gather = 0;
 
 select pgcasbin.create_model($$
@@ -37,12 +37,11 @@ analyze pgcasbin.rule;
 analyze pgcasbin.role_closure;
 
 -- alice's role grants 5 documents and bob's 15000, yet both get the same plan: roles, then an
--- index-only lookup of their rules, hashed against docs.
+-- index lookup of their rules, hashed against docs.
 explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], 'card');
 explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card');
 
--- The number of roles does show: carol's one role looks its rules up through the index, dave's
--- 200 roles switch that step to a hash join over the rules.
+-- So do carol's one role and dave's 200.
 explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', d.id, 'write'], 'card');
 explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d.id, 'write'], 'card');
 

@@ -318,12 +318,14 @@ impl Deparse for FnCallExpr {
             };
             let rule_bound =
                 |a: &Expr| !matches!(m.resolve(a), Some(Operand::R(_) | Operand::Lit(_)));
+            // With the request side fixed, the rule column takes one of a few values: as an array,
+            // they probe the rule indexes, where an IN join could scan every rule of the other fields.
             let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
                 (false, true) => format!(
-                    "({role} in (select {member} union all select c.role from {closure} c where c.member = {member} and {dom}))"
+                    "({role} = any (array(select {member} union all select c.role from {closure} c where c.member = {member} and {dom})))"
                 ),
                 (true, false) => format!(
-                    "({member} in (select {role} union all select c.member from {closure} c where c.role = {role} and {dom}))"
+                    "({member} = any (array(select {role} union all select c.member from {closure} c where c.role = {role} and {dom})))"
                 ),
                 _ => format!(
                     "({member} = {role} or exists (select 1 from {closure} c where c.member = {member} and c.role = {role} and {dom}))"

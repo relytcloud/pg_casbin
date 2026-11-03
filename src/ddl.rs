@@ -193,7 +193,7 @@ impl Model {
             let closure_leaf = self.closure_leaf_name(gtype);
             let model = self.name.quoted();
             let quoted_gtype = gtype.quoted();
-            let paths = self.closure_paths_sql(gtype, "TRUE");
+            let paths = self.closure_paths_sql(gtype, None);
             yield format!("DELETE FROM {closure_leaf}");
             yield format!(
                 "INSERT INTO {closure_leaf} (model, gtype, dom, member, role, depth)
@@ -207,13 +207,15 @@ impl Model {
     }
 
     /// Updates the closure of role definition `gtype` after a statement changed its links, given
-    /// the statement's transition tables. Closure rows only follow paths from their member, so
-    /// only the rows of the changed links' members, and of every member that reaches one of them,
-    /// are recomputed; the others are left untouched, as are recomputed rows that did not change.
+    /// the statement's transition tables. Only the rows of the changed links' members, and of every
+    /// member that reaches one of them, can change. Their paths are walked along their own links
+    /// until they leave that set, and continue with the unchanged closure rows of the member they
+    /// leave it at, so the cost follows the rows recomputed, not the size of the model.
     pub fn closure_update_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
         let closure_leaf = self.closure_leaf_name(gtype);
         let model = self.name.quoted();
         let quoted_gtype = gtype.quoted();
+        let max_depth = self.max_hierarchy_level;
         let changed = transition_tables
             .iter()
             .map(|table| {
@@ -221,7 +223,8 @@ impl Model {
             })
             .collect::<Vec<_>>()
             .join(" UNION ");
-        let paths = self.closure_paths_sql(gtype, "member IN (SELECT member FROM affected)");
+        let paths = self.closure_paths_sql(gtype, Some("SELECT member FROM affected"));
+        let (closure_matches, closure_dom) = self.path_step_sql(gtype, "c.dom");
         // `stale` deletes and the INSERT upserts disjoint rows, so their order does not matter.
         format!(
             "WITH RECURSIVE changed(member) AS (
@@ -229,18 +232,32 @@ impl Model {
             ), affected(member) AS (
                 SELECT member FROM changed
                 UNION
-                SELECT member FROM {closure_leaf} WHERE role IN (SELECT member FROM changed)
+                SELECT c.member FROM changed, LATERAL (
+                    SELECT member FROM {closure_leaf} c WHERE c.role = changed.member OFFSET 0
+                ) c
             ), {paths}, fresh AS (
                 SELECT dom, member, role, min(depth) AS depth
-                FROM paths
+                FROM (
+                    SELECT dom, member, role, depth FROM paths
+                    UNION ALL
+                    SELECT {closure_dom}, paths.member, c.role, paths.depth + c.depth
+                    FROM paths, LATERAL (
+                        SELECT role, dom, depth FROM {closure_leaf} c
+                        WHERE c.member = paths.role OFFSET 0
+                    ) c
+                    WHERE paths.role NOT IN (SELECT member FROM affected)
+                    AND {closure_matches} AND paths.depth + c.depth <= {max_depth}
+                ) all_paths
                 WHERE member <> role
                 GROUP BY dom, member, role
             ), stale AS (
                 DELETE FROM {closure_leaf} closure
-                WHERE closure.member IN (SELECT member FROM affected)
-                AND NOT EXISTS (
-                    SELECT 1 FROM fresh
-                    WHERE (fresh.dom, fresh.member, fresh.role) = (closure.dom, closure.member, closure.role)
+                WHERE (closure.dom, closure.member, closure.role) IN (
+                    SELECT c.dom, c.member, c.role FROM affected, LATERAL (
+                        SELECT dom, member, role FROM {closure_leaf} c
+                        WHERE c.member = affected.member OFFSET 0
+                    ) c
+                    WHERE (c.dom, c.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
                 )
             )
             INSERT INTO {closure_leaf} AS closure (model, gtype, dom, member, role, depth)
@@ -250,40 +267,71 @@ impl Model {
         )
     }
 
-    /// The `links` and `paths` CTEs of role definition `gtype`: paths from members whose links
-    /// satisfy `role_where_clause`, up to the hierarchy limit. With a wildcard domain W, a path may mix
-    /// W-links with links of one concrete domain.
-    fn closure_paths_sql(&self, gtype: &str, role_where_clause: &str) -> String {
-        let role_leaf = self.rule_leaf_name(gtype);
-        let max_depth = self.max_hierarchy_level;
-        let dom = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-            "v2"
-        } else {
-            "''"
-        };
-        let (link_matches, next_dom) = match self.wildcard(gtype) {
+    /// Whether a path in domain `paths.dom` may continue with a step (a link or a closure row) in
+    /// domain `step_dom`, and its domain after the step. With a wildcard domain W, a path may mix
+    /// W-steps with steps of one concrete domain.
+    fn path_step_sql(&self, gtype: &str, step_dom: &str) -> (String, String) {
+        match self.wildcard(gtype) {
             Some(wildcard) => {
                 let wildcard = wildcard.quoted();
                 (
                     format!(
-                        "(links.dom = paths.dom OR links.dom = {wildcard} OR paths.dom = {wildcard})"
+                        "({step_dom} = paths.dom OR {step_dom} = {wildcard} OR paths.dom = {wildcard})"
                     ),
-                    format!("CASE WHEN paths.dom = {wildcard} THEN links.dom ELSE paths.dom END"),
+                    format!("CASE WHEN paths.dom = {wildcard} THEN {step_dom} ELSE paths.dom END"),
                 )
             }
-            None => ("links.dom = paths.dom".to_owned(), "paths.dom".to_owned()),
+            None => (format!("{step_dom} = paths.dom"), "paths.dom".to_owned()),
+        }
+    }
+
+    /// The `paths` CTE of role definition `gtype`: paths along its links up to the hierarchy limit,
+    /// from and through the members `members` selects (all without it). Links are looked up per
+    /// member in LATERAL subqueries the planner cannot flatten, so a walk costs an index probe per
+    /// path, also when statistics are stale, as on a model loaded in the same transaction.
+    fn closure_paths_sql(&self, gtype: &str, members: Option<&str>) -> String {
+        let role_leaf = self.rule_leaf_name(gtype);
+        let max_depth = self.max_hierarchy_level;
+        let dom = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            "links.v2"
+        } else {
+            "''"
         };
+        let (link_matches, next_dom) = self.path_step_sql(gtype, dom);
+        let (model, quoted_gtype) = (self.name.quoted(), gtype.quoted());
+        // The constant model and ptype let lookups by v0 use the inherited unique index.
+        let links_of = |member: &str| {
+            format!(
+                "LATERAL (
+                    SELECT v0, v1, v2 FROM {role_leaf} l
+                    WHERE l.model = {model} AND l.ptype = {quoted_gtype} AND l.v0 = {member}
+                    AND l.v0 <> l.v1 OFFSET 0
+                ) links"
+            )
+        };
+        let (start, through) = match members {
+            Some(m) => (
+                format!("({m}) start(member), {}", links_of("start.member")),
+                // Not a top-level IN, which the planner would turn into a join on estimates
+                // that are poor for transition tables; this stays a hashed subplan.
+                format!("(paths.role IN ({m})) IS TRUE"),
+            ),
+            None => (
+                format!(
+                    "{role_leaf} links WHERE links.model = {model} AND links.ptype = {quoted_gtype} \
+                     AND links.v0 <> links.v1"
+                ),
+                "TRUE".to_owned(),
+            ),
+        };
+        let walk = links_of("paths.role");
         format!(
-            "links AS (
-                SELECT DISTINCT v0 AS member, v1 AS role, {dom} AS dom
-                FROM {role_leaf}
-                WHERE v0 <> v1
-            ), paths(member, role, dom, depth) AS (
-                SELECT member, role, dom, 1 FROM links WHERE {role_where_clause}
+            "paths(member, role, dom, depth) AS (
+                SELECT links.v0, links.v1, {dom}, 1 FROM {start}
                 UNION
-                SELECT paths.member, links.role, {next_dom}, paths.depth + 1
-                FROM paths JOIN links ON links.member = paths.role AND {link_matches}
-                WHERE paths.depth < {max_depth}
+                SELECT paths.member, links.v1, {next_dom}, paths.depth + 1
+                FROM paths, {walk}
+                WHERE paths.depth < {max_depth} AND {through} AND {link_matches}
             )"
         )
     }

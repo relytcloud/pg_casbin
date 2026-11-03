@@ -97,28 +97,32 @@ fn refresh(
     let Some(c) = Model::new_from_cached(model)? else {
         return Ok(());
     };
-    let key = format!("pg_casbin:{model}");
-    client.update(
-        "SELECT pg_advisory_xact_lock(hashtext($1))",
-        None,
-        &[key.as_str().into()],
-    )?;
-    let mut roles_changed = false;
+    let mut g_changed = false;
     for (gtype, _) in c.role_types() {
+        if changed.is_some_and(|(ptypes, _)| !ptypes.contains(&gtype)) {
+            continue;
+        }
+        // Closure updates read links other transactions may be changing; serialize them per
+        // role definition until commit.
+        let key = format!("pg_casbin:{model}:{gtype}");
+        client.update(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            None,
+            &[key.as_str().into()],
+        )?;
         match changed {
             None => {
                 for sql in c.closure_rebuild_sql_iter(&gtype) {
                     client.update(sql.as_str(), None, &[])?;
                 }
             }
-            Some((ptypes, tables)) if ptypes.contains(&gtype) => {
+            Some((_, tables)) => {
                 client.update(c.closure_update_sql(&gtype, tables).as_str(), None, &[])?;
             }
-            Some(_) => continue,
         }
-        roles_changed = true;
+        g_changed |= gtype == "g";
     }
-    if roles_changed && c.effect == Effect::SubjectPriority {
+    if g_changed && c.effect == Effect::SubjectPriority {
         for sql in c.subject_levels_sql_iter() {
             client.update(sql.as_str(), None, &[])?;
         }

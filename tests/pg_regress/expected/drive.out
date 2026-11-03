@@ -1,0 +1,240 @@
+-- A drive's item-level ACL: grants (p) name a node and a role and may expire, g2 links each node
+-- to its parent unless it stops inheritance, and g lists the actions each role implies.
+set max_parallel_workers_per_gather = 0;
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, dom, obj, act, now
+[policy_definition]
+p = sub, dom, obj, act, exp
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (p.exp == "" || r.now < p.exp)
+$$, 'drive', max_hierarchy_level => 64);
+ create_model 
+--------------
+ 
+(1 row)
+
+select pgcasbin.add_roles(array[
+  array['viewer', 'read'], array['editor', 'viewer'], array['editor', 'update'],
+  array['editor', 'create'], array['editor', 'delete'], array['manager', 'editor'],
+  array['manager', 'manage']
+], 'g', 'drive');
+ add_roles 
+-----------
+ t
+(1 row)
+
+-- root
+-- |- team (stops inheritance) - doc
+-- |- shared - file
+-- `- homes - home0 .. home1999 (each stops inheritance)
+create table inode (id text primary key, parent text);
+insert into inode values ('root', null), ('team', 'root'), ('doc', 'team'), ('shared', 'root'),
+  ('file', 'shared'), ('homes', 'root');
+insert into inode select 'home' || j, 'homes' from generate_series(0, 1999) j;
+select pgcasbin.add_roles(array[array['doc', 'team'], array['shared', 'root'],
+  array['file', 'shared'], array['homes', 'root']], 'g2', 'drive');
+ add_roles 
+-----------
+ t
+(1 row)
+
+select pgcasbin.add_policies(array[
+  array['tenant', 'd', 'root', 'viewer', ''],
+  array['team1', 'd', 'team', 'editor', ''],
+  array['u3', 'd', 'team', 'manager', ''],
+  array['u2', 'd', 'shared', 'editor', '2026-01-01T00:00:00Z'],
+  array['u6', 'd', 'shared', 'editor', '2027-01-01T00:00:00Z']
+], model => 'drive');
+ add_policies 
+--------------
+ t
+(1 row)
+
+-- Each home directory has its owner; u1 may read every 100th.
+select pgcasbin.add_policies(array(
+  select array['u' || (j + 100), 'd', 'home' || j, 'manager', ''] from generate_series(0, 1999) j
+  union all
+  select array['u1', 'd', 'home' || j, 'viewer', ''] from generate_series(0, 1999, 100) j
+), model => 'drive');
+ add_policies 
+--------------
+ t
+(1 row)
+
+analyze inode;
+analyze pgcasbin.rule;
+analyze pgcasbin.role_closure;
+-- Permission bits (read 1, update 2, create 4, delete 8, manage 16) of each subject set on each
+-- node, as of 2026-06-01: a subject set holds an action if any of its subjects does.
+create function bits(subjects text[], node text) returns int language sql as $$
+  select coalesce(sum(bit), 0)::int from (values ('read', 1), ('update', 2), ('create', 4), ('delete', 8),
+    ('manage', 16)) a(act, bit)
+  where exists (select 1 from unnest(subjects) s
+    where pgcasbin.enforce(array[s, 'd', node, a.act, '2026-06-01T00:00:00Z'], 'drive'))
+$$;
+select subjects, node, bits(subjects, node)
+from (values (array['u1', 'tenant']), (array['u2', 'tenant', 'team1']),
+             (array['u3']), (array['u6']), (array['u105'])) s(subjects),
+     (values ('root'), ('team'), ('doc'), ('shared'), ('file'), ('home0'), ('home5'), ('home100')) n(node)
+order by 1, 2;
+     subjects      |  node   | bits 
+-------------------+---------+------
+ {u1,tenant}       | doc     |    0
+ {u1,tenant}       | file    |    1
+ {u1,tenant}       | home0   |    1
+ {u1,tenant}       | home100 |    1
+ {u1,tenant}       | home5   |    0
+ {u1,tenant}       | root    |    1
+ {u1,tenant}       | shared  |    1
+ {u1,tenant}       | team    |    0
+ {u105}            | doc     |    0
+ {u105}            | file    |    0
+ {u105}            | home0   |    0
+ {u105}            | home100 |    0
+ {u105}            | home5   |   31
+ {u105}            | root    |    0
+ {u105}            | shared  |    0
+ {u105}            | team    |    0
+ {u2,tenant,team1} | doc     |   15
+ {u2,tenant,team1} | file    |    1
+ {u2,tenant,team1} | home0   |    0
+ {u2,tenant,team1} | home100 |    0
+ {u2,tenant,team1} | home5   |    0
+ {u2,tenant,team1} | root    |    1
+ {u2,tenant,team1} | shared  |    1
+ {u2,tenant,team1} | team    |   15
+ {u3}              | doc     |   31
+ {u3}              | file    |    0
+ {u3}              | home0   |    0
+ {u3}              | home100 |    0
+ {u3}              | home5   |    0
+ {u3}              | root    |    0
+ {u3}              | shared  |    0
+ {u3}              | team    |   31
+ {u6}              | doc     |    0
+ {u6}              | file    |   15
+ {u6}              | home0   |    0
+ {u6}              | home100 |    0
+ {u6}              | home5   |    0
+ {u6}              | root    |    0
+ {u6}              | shared  |   15
+ {u6}              | team    |    0
+(40 rows)
+
+-- Listing a directory where few children are visible looks up each child's grants by its
+-- ancestors (an array, one index probe each), however many grants the subjects hold elsewhere.
+explain (costs off)
+select i.id from inode i
+where i.parent = 'homes' and exists (
+  select 1 from unnest(array['u1', 'tenant']) s
+  where pgcasbin.enforce(array[s, 'd', i.id, 'read', '2026-06-01T00:00:00Z'], 'drive'))
+order by i.id limit 100;
+                                                                QUERY PLAN                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   ->  Nested Loop Semi Join
+         Join Filter: EXISTS(SubPlan 3)
+         ->  Index Scan using inode_pkey on inode i
+               Filter: (parent = 'homes'::text)
+         ->  Function Scan on unnest s
+               Filter: (s IS NOT NULL)
+         SubPlan 3
+           ->  Append
+                 InitPlan 1
+                   ->  Append
+                         ->  Result
+                         ->  Seq Scan on role_closure_drive__g2 c
+                               Filter: ((member = i.id) AND (dom = ''::text))
+                 InitPlan 2
+                   ->  Append
+                         ->  Result
+                         ->  Seq Scan on role_closure_drive__g c_1
+                               Filter: ((role = 'read'::text) AND (dom = ''::text))
+                 ->  Index Scan using rule_drive__p_v3_v0_v1_v2_idx on rule_drive__p
+                       Index Cond: ((v3 = ANY ((InitPlan 2).col1)) AND (v0 = s.s) AND (v1 = 'd'::text) AND (v2 = ANY ((InitPlan 1).col1)))
+                       Filter: ((v4 = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < v4))
+                 ->  Subquery Scan on "*SELECT* 2"
+                       ->  Result
+                             One-Time Filter: false
+(25 rows)
+
+select i.id from inode i
+where i.parent = 'homes' and exists (
+  select 1 from unnest(array['u1', 'tenant']) s
+  where pgcasbin.enforce(array[s, 'd', i.id, 'read', '2026-06-01T00:00:00Z'], 'drive'))
+order by i.id limit 100;
+    id    
+----------
+ home0
+ home100
+ home1000
+ home1100
+ home1200
+ home1300
+ home1400
+ home1500
+ home1600
+ home1700
+ home1800
+ home1900
+ home200
+ home300
+ home400
+ home500
+ home600
+ home700
+ home800
+ home900
+(20 rows)
+
+-- Moving a directory, stopping and restoring inheritance update what its subtree inherits.
+select pgcasbin.update_role(array['file', 'shared'], array['file', 'team'], 'g2', 'drive');
+ update_role 
+-------------
+ t
+(1 row)
+
+select bits(array['team1'], 'file') as moved_to_team, bits(array['u6'], 'file') as from_shared;
+ moved_to_team | from_shared 
+---------------+-------------
+            15 |           0
+(1 row)
+
+select pgcasbin.remove_role(array['shared', 'root'], 'g2', 'drive');
+ remove_role 
+-------------
+ t
+(1 row)
+
+select bits(array['tenant'], 'shared') as stopped;
+ stopped 
+---------
+       0
+(1 row)
+
+select pgcasbin.add_role(array['shared', 'root'], 'g2', 'drive');
+ add_role 
+----------
+ t
+(1 row)
+
+select bits(array['tenant'], 'shared') as restored;
+ restored 
+----------
+        1
+(1 row)
+
+drop function bits;
+drop table inode;
+select pgcasbin.drop_model('drive');
+ drop_model 
+------------
+ 
+(1 row)
+
