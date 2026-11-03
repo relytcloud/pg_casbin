@@ -361,7 +361,7 @@ impl Model {
                 UNION
                 SELECT l.v1, false FROM affected, LATERAL (
                     SELECT v1 FROM {role_leaf} l
-                    WHERE l.model = {model} AND l.ptype = {quoted_gtype} AND l.v0 = affected.member
+                    WHERE l.v0 = affected.member
                     AND l.v0 <> l.v1 OFFSET 0
                 ) l
                 WHERE (l.v1 IN (SELECT member FROM affected)) IS NOT TRUE
@@ -415,13 +415,13 @@ impl Model {
             "''"
         };
         let (link_matches, next_dom) = self.path_step_sql(gtype, dom);
-        let (model, quoted_gtype) = (self.name.quoted(), gtype.quoted());
-        // The constant model and ptype let lookups by v0 use the inherited unique index.
+        // By v0 alone: conditions on the leaf's constant model and ptype look selective without
+        // statistics and would let the planner scan its primary key instead of the v0 index.
         let links_of = |member: &str| {
             format!(
                 "LATERAL (
                     SELECT v0, v1, v2 FROM {role_leaf} l
-                    WHERE l.model = {model} AND l.ptype = {quoted_gtype} AND l.v0 = {member}
+                    WHERE l.v0 = {member}
                     AND l.v0 <> l.v1 OFFSET 0
                 ) links"
             )
@@ -434,10 +434,7 @@ impl Model {
                 format!("(paths.role IN ({m})) IS TRUE"),
             ),
             None => (
-                format!(
-                    "{role_leaf} links WHERE links.model = {model} AND links.ptype = {quoted_gtype} \
-                     AND links.v0 <> links.v1"
-                ),
+                format!("{role_leaf} links WHERE links.v0 <> links.v1"),
                 "TRUE".to_owned(),
             ),
         };

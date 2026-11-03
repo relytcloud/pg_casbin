@@ -178,6 +178,9 @@ impl Model {
             }
             // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.
             for (gtype, _) in self.role_types() {
+                // Closure maintenance looks links up by member.
+                let role_leaf = self.rule_leaf_name(&gtype);
+                yield format!("CREATE INDEX ON {role_leaf} (v0, v1, v2)");
                 let closure_leaf = self.closure_leaf_name(&gtype);
                 yield format!("CREATE INDEX ON {closure_leaf} (member, dom, role)");
                 yield format!("CREATE INDEX ON {closure_leaf} (role, dom, member)");

@@ -5,7 +5,14 @@
 //! Rule i grants role r(i % roles) read on object o(i); roles form a 4-ary hierarchy and each of
 //! USERS users has one role. Both engines answer the same requests: half for an object of the
 //! user's role, half for a random object. pg_casbin runs prepared statements (enforce is inlined
-//! by the planner hook). Compare fitting in memory with spilling out of shared_buffers:
+//! by the planner hook).
+//!
+//! The `drive_*` benches time a file-tree ACL (g2 links each node to its parent): adding a file,
+//! moving a small and a big directory, stopping and restoring inheritance, adding a grant, the
+//! permission bits of one node, listing a directory where few children are visible, and loading a
+//! 20-level tree into a new model in one statement.
+//!
+//! Compare fitting in memory with spilling out of shared_buffers:
 //!
 //!     cargo pgrx bench --group-name memory --postgresql-conf shared_buffers=4GB
 //!     cargo pgrx bench --group-name disk --postgresql-conf shared_buffers=8MB
@@ -17,7 +24,7 @@ mod benches {
     use casbin::{CoreApi, DefaultModel, Enforcer, MgmtApi, StringAdapter};
     use pgrx::prelude::*;
     use pgrx::spi::{OwnedPreparedStatement, PreparedStatement};
-    use pgrx_bench::{Bencher, black_box};
+    use pgrx_bench::{BatchSize, Bencher, black_box};
 
     const USERS: u64 = 10_000;
 
@@ -418,6 +425,115 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         });
     }
 
+    /// Moves one of the top directories n1..n9 (a ninth of the tree each) under the next one and
+    /// back, rotating through them as drive_move_dir does.
+    fn drive_move_big_dir(b: &mut Bencher, nodes: u64) {
+        drive_write(
+            b,
+            nodes,
+            "select pgcasbin.update_role($1, $2, 'g2', 'drive')",
+            |i, _| {
+                let dir = 1 + (i - 1) / 2 % 9;
+                let (dir, next) = (format!("n{dir}"), format!("n{}", dir % 9 + 1));
+                let (from, to) = if i % 2 == 1 {
+                    ("n0", next.as_str())
+                } else {
+                    (next.as_str(), "n0")
+                };
+                vec![texts(&[&dir, from]), texts(&[&dir, to])]
+            },
+        );
+    }
+
+    /// Stops and restores, alternately, inheritance of one of n11..n110 (a 1/100 of the tree each)
+    /// from its parent, rotating through them as drive_move_dir does.
+    fn drive_stop_restore_inheritance(b: &mut Bencher, nodes: u64) {
+        drive(nodes, 44);
+        let link = PgOid::from(pg_sys::TEXTARRAYOID);
+        let stop = prepare("select pgcasbin.remove_role($1, 'g2', 'drive')", &[link]);
+        let restore = prepare("select pgcasbin.add_role($1, 'g2', 'drive')", &[link]);
+        let mut i = 0;
+        b.iter(move || {
+            i += 1;
+            let dir = 11 + (i - 1) / 2 % 100;
+            let stmt = if i % 2 == 1 { &stop } else { &restore };
+            let args = [texts(&[&format!("n{dir}"), &format!("n{}", (dir - 1) / 10)]).into()];
+            let done = Spi::connect_mut(|client| {
+                client
+                    .update(stmt, Some(1), &args)?
+                    .first()
+                    .get_one::<bool>()
+            });
+            assert_eq!(done.unwrap(), Some(true));
+        });
+    }
+
+    /// The five permission bits (read 1, update 2, create 4, delete 8, manage 16) of node
+    /// n(i % nodes) for u1 or tenant, planned on every call as an application sends it.
+    fn drive_stat_bits(b: &mut Bencher, nodes: u64) {
+        drive(nodes, 44);
+        let mut i = 0;
+        b.iter(move || {
+            i += 1;
+            let node = format!("n{}", i % nodes);
+            let bits = ["read", "update", "create", "delete", "manage"]
+                .iter()
+                .enumerate()
+                .map(|(bit, act)| {
+                    format!(
+                        "(case when exists (select 1 from unnest(array['u1', 'tenant']) s \
+                         where pgcasbin.enforce(array[s, 'd', '{node}', '{act}', '{NOW}'], 'drive')) \
+                         then {} else 0 end)",
+                        1 << bit
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            Spi::get_one::<i32>(&format!("select {bits}")).unwrap()
+        });
+    }
+
+    /// Links of a 20-level tree: 20 nodes under root, then 1056 per level, each under a
+    /// pseudo-random node of the level above; ids are 33-character hashes.
+    const TREE_LINKS: &str = "
+        create temp table tree_links as
+        with recursive level(depth, width) as (
+          select 1, 20 union all select depth + 1, 1056 from level where depth < 19
+        )
+        select 'n' || md5(depth || ':' || k) as child,
+          case when depth = 1 then 'root'
+          else 'n' || md5((depth - 1) || ':' || (k * 7919 % (case when depth = 2 then 20 else 1056 end)))
+          end as parent,
+          depth
+        from level, generate_series(0, width - 1) k";
+
+    /// Adds the first `links` links of the tree, by depth, in one statement to a new model, as when
+    /// a model is loaded from existing data: its tables have no statistics yet.
+    fn drive_bulk_load(b: &mut Bencher, links: u64) {
+        Spi::run(TREE_LINKS).unwrap();
+        let mut i = 0;
+        b.iter_batched(
+            move || {
+                i += 1;
+                let model = format!("bulk{i}");
+                Spi::run(&format!(
+                    "select pgcasbin.create_model($m${DRIVE}$m$, '{model}', max_hierarchy_level => 20)"
+                ))
+                .unwrap();
+                model
+            },
+            move |model| {
+                Spi::get_one::<bool>(&format!(
+                    "select pgcasbin.add_roles(array(
+                       select array[child, parent] from tree_links order by depth, child limit {links}
+                     ), 'g2', '{model}')"
+                ))
+                .unwrap()
+            },
+            BatchSize::PerIteration,
+        );
+    }
+
     macro_rules! drive_writes {
         ($($nodes:literal => $cell:ident;)*) => { pastey::paste! {$(
             #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
@@ -440,6 +556,26 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     drive_writes! {
         1_000 => _1k_nodes;
         10_000 => _10k_nodes;
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_move_big_dir_10k_nodes(b: &mut Bencher) {
+        drive_move_big_dir(b, 10_000);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_stop_restore_inheritance_10k_nodes(b: &mut Bencher) {
+        drive_stop_restore_inheritance(b, 10_000);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_stat_bits_10k_nodes(b: &mut Bencher) {
+        drive_stat_bits(b, 10_000);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_bulk_load_8k_links(b: &mut Bencher) {
+        drive_bulk_load(b, 8_000);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
