@@ -12,10 +12,14 @@ default = ["pg17"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17" ]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18" ]
 pg_test = []
+# casbin-rs's default `incremental` updates role links per added rule instead of rebuilding them.
+pg_bench = ["dep:pgrx-bench", "dep:pastey", "casbin/incremental"]
 
 [dependencies]
 casbin = { version = "2.20.0", default-features = false, features = ["runtime-tokio", "glob", "ip"] }
 pgrx = "=0.18.1"
+pgrx-bench = { version = "=0.18.1", optional = true }
+pastey = { version = "0.2", optional = true }
 pollster = "1.0.1"
 rhai = { version = "1", features = ["internals"] }
 serde = { version = "1.0.229", features = ["derive"] }

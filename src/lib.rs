@@ -12,6 +12,8 @@
 
 use pgrx::prelude::*;
 
+#[cfg(feature = "pg_bench")]
+mod bench;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;
