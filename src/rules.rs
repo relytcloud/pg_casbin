@@ -89,7 +89,7 @@ fn rule_changed<'a>(
 /// Brings `model`'s role closures and subject levels up to date and notifies listeners.
 /// `changed` holds the rule types a statement changed and its transition tables; only the closure
 /// rows those changes can affect are recomputed. None rebuilds everything.
-fn refresh(
+pub(crate) fn refresh(
     client: &mut SpiClient,
     model: &str,
     changed: Option<(&[String], &[&str])>,

@@ -43,6 +43,7 @@ grant usage on schema @extschema@ to public;
 grant select on @extschema@.model to public;
 revoke execute on function
   @extschema@.create_model(text, text, int, text), @extschema@.drop_model(text),
+  @extschema@.refresh_model(text),
   @extschema@.add_policy(text[], text, text), @extschema@.add_policies(text[], text, text),
   @extschema@.remove_policy(text[], text, text), @extschema@.remove_policies(text[], text, text),
   @extschema@.remove_filtered_policy(int, text[], text, text), @extschema@.update_policy(text[], text[], text, text),
@@ -59,6 +60,8 @@ comment on function @extschema@.create_model(text, text, int, text) is
 'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Superuser or granted.';
 comment on function @extschema@.drop_model(text) is
 'drop_model(model): drops a model and all of its rules. Re-create a model to change it. Superuser or granted.';
+comment on function @extschema@.refresh_model(text) is
+'refresh_model(model): recompiles a model from its stored conf with the installed pg_casbin, re-creates its indexes and rebuilds its role closures; rules are kept. Run by extension upgrades. Superuser or granted.';
 
 comment on function @extschema@.enforce(text[], text) is
 'enforce(request text[], model => ''default'') returns bool: true if the model allows the request, given in request_definition order: enforce(array[''alice'', d.id, ''read''], ''docs''). False if any request field is NULL; an error if the field count differs from r = .... With a literal model name, the planner inlines it into joins with the rule tables; otherwise it runs per row and a NOTICE says so.';

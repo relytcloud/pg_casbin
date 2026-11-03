@@ -589,6 +589,41 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         }
     }
 
+    /// A model left by an older pg_casbin errors until refresh_model recompiles it; the refresh
+    /// keeps its rules, indexes and closure.
+    #[pg_test]
+    fn refresh_model_recompiles_an_outdated_model() {
+        setup(
+            "refresh",
+            RBAC,
+            "p, reader, data, read\ng, alice, reader\ng, bob, alice",
+        );
+        let indexes = || {
+            texts(
+                "select indexdef from pg_indexes where schemaname = 'pgcasbin' \
+                 and (tablename like 'rule\\_refresh%' or tablename like 'role\\_closure\\_refresh%') \
+                 order by 1",
+            )
+        };
+        let before = (indexes(), closure_rows("refresh"));
+        Spi::run(
+            "update pgcasbin.model set compiler_version = 0, compiled = '{}' where name = 'refresh';
+             delete from pgcasbin.role_closure where model = 'refresh'",
+        )
+        .unwrap();
+        unsafe {
+            pg_sys::CacheInvalidateRelcacheByRelid(crate::model::model_relid_and_owner().0);
+            pg_sys::CommandCounterIncrement();
+        }
+        assert!(matches!(
+            crate::model::Model::new_from_cached("refresh"),
+            Err(crate::Error::OutdatedModel(_))
+        ));
+        Spi::run("select pgcasbin.refresh_model('refresh')").unwrap();
+        assert!(pg_enforce("refresh", &["bob", "data", "read"]));
+        assert_eq!((indexes(), closure_rows("refresh")), before);
+    }
+
     /// Fields a rule type does not define must stay empty, also when written directly.
     #[pg_test]
     #[should_panic(expected = "unused_fields_empty")]

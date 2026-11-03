@@ -494,6 +494,57 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
+/// Recompiles a model from its stored conf and options with the installed pg_casbin, re-creates
+/// the indexes and statistics derived from it and rebuilds its role closures. Rules are kept.
+#[pg_extern(volatile, security_definer)]
+fn refresh_model(model: &str) -> Result<(), crate::Error> {
+    check_name(model)?;
+    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
+        let stored = client.update(
+            &format!(
+                "SELECT conf, (compiled->>'max_hierarchy_level')::int, compiled->>'role_domain_wildcard'
+                FROM {EXTSCHEMA}.model WHERE name = $1 FOR UPDATE"
+            ),
+            Some(1),
+            &[model.into()],
+        )?;
+        if stored.is_empty() {
+            return Err(crate::Error::ModelNotFound(model.to_owned()));
+        }
+        let (conf, level, wildcard) = stored.first().get_three::<String, i32, String>()?;
+        let c = Model::new(
+            model,
+            &conf.unwrap_or_default(),
+            level.unwrap_or(10),
+            wildcard.as_deref(),
+        )
+        .map_err(|source| crate::Error::Config {
+            name: model.to_owned(),
+            source,
+        })?;
+        let compiled = JsonB(serde_json::to_value(&c)?);
+        client.update(
+            &format!(
+                "UPDATE {EXTSCHEMA}.model SET compiled = $2, compiler_version = $3, updated_at = now()
+                WHERE name = $1"
+            ),
+            None,
+            &[model.into(), compiled.into(), COMPILER_VERSION.into()],
+        )?;
+        MODELS.with(|ms| ms.borrow_mut().remove(model));
+        let drops = client
+            .select(c.drop_index_sql().as_str(), None, &[])?
+            .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
+            .collect::<Result<Vec<_>, _>>()?;
+        for sql in drops.iter().cloned().chain(c.create_index_sql_iter()) {
+            client.update(sql.as_str(), None, &[])?;
+        }
+        crate::rules::refresh(client, model, None)
+    })?;
+    invalidate_model_relcache();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

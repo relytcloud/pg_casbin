@@ -187,6 +187,27 @@ impl Model {
         }
     }
 
+    /// A query listing the statements that drop the indexes and extended statistics
+    /// `create_index_sql_iter` made on the model's partitions; those inherited from
+    /// pgcasbin.rule and pgcasbin.role_closure stay.
+    pub fn drop_index_sql(&self) -> String {
+        let leaves = format!(
+            "SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent IN ({}::pg_catalog.regclass, {}::pg_catalog.regclass)",
+            self.rule_table_name().quoted(),
+            self.closure_table_name().quoted()
+        );
+        format!(
+            "SELECT pg_catalog.format('DROP INDEX %s', i.indexrelid::pg_catalog.regclass)
+            FROM pg_catalog.pg_index i
+            WHERE i.indrelid IN ({leaves})
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = i.indexrelid)
+            UNION ALL
+            SELECT pg_catalog.format('DROP STATISTICS %s.%I', s.stxnamespace::pg_catalog.regnamespace, s.stxname)
+            FROM pg_catalog.pg_statistic_ext s
+            WHERE s.stxrelid IN ({leaves})"
+        )
+    }
+
     /// Statements that recompute the whole closure of role definition `gtype`.
     pub fn closure_rebuild_sql_iter(&self, gtype: &str) -> impl Iterator<Item = String> {
         gen move {

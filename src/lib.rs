@@ -56,7 +56,7 @@ enum Error {
     ModelExists(String),
     #[error("model \"{0}\" does not exist")]
     ModelNotFound(String),
-    #[error("model \"{0}\" was compiled by an older pg_casbin; drop and re-create it")]
+    #[error("model \"{0}\" was compiled by an older pg_casbin; run pgcasbin.refresh_model('{0}')")]
     OutdatedModel(String),
     #[error("cannot compile model \"{name}\": {source}")]
     Config { name: String, source: model::Error },
