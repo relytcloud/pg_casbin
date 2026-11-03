@@ -14,7 +14,7 @@ select pg_catalog.pg_extension_config_dump('@extschema@.model', '');
 --   @extschema@.rule_<model>__<ptype> one leaf per p/g type in the model
 -- Point a Casbin adapter at @extschema@.rule_<model>; its `model` column defaults to '<model>'.
 create table @extschema@.rule (
-  id    bigserial,
+  id    bigserial,                     -- insertion order: priority ties, get_policy order
   model text not null,
   ptype text not null,
   v0    text not null default '',
@@ -23,8 +23,7 @@ create table @extschema@.rule (
   v3    text not null default '',
   v4    text not null default '',
   v5    text not null default '',
-  primary key (model, ptype, id),
-  unique (model, ptype, v0, v1, v2, v3, v4, v5)
+  primary key (model, ptype, v0, v1, v2, v3, v4, v5)
 ) partition by list (model);
 select pg_catalog.pg_extension_config_dump('@extschema@.rule_id_seq', '');
 

@@ -195,7 +195,7 @@ explain (costs off) select p from pgcasbin.get_policy(model => 'card') p where p
  Subquery Scan on p
    ->  Sort
          Sort Key: rule.id
-         ->  Index Scan using rule_card__p_model_ptype_v0_v1_v2_v3_v4_v5_key on rule_card__p rule
+         ->  Index Scan using rule_card__p_pkey on rule_card__p rule
                Index Cond: ((model = 'card'::text) AND (ptype = 'p'::text) AND (v0 = 'reader'::text))
 (5 rows)
 
