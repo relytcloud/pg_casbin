@@ -44,24 +44,27 @@ create index on @extschema@.role_closure (model, gtype, dom, role, member);
 
 -- Level of each subject in role definition g (roots are 0), per domain, for models with
 -- subjectPriority(p.eft) || deny: rules of deeper subjects take precedence, as in casbin-go.
--- Maintained together with @extschema@.role_closure.
+-- Maintained together with @extschema@.role_closure. create_model() adds partition
+-- @extschema@.subject_level_<model> for values in ('<model>').
 create table @extschema@.subject_level (
   model text not null,
   dom   text not null,
   name  text not null,
   level int  not null,
   primary key (model, dom, name)
-);
+) partition by list (model);
 
--- One row per node of each role definition, locked by closure updates so that only updates
--- touching the same nodes wait for each other: FOR UPDATE on the nodes whose closure rows they
--- rewrite, FOR KEY SHARE on those whose closure rows they reuse. Rows are added when first locked.
+-- One row per node and domain ('' without one) of each role definition, locked by closure updates
+-- so that only updates touching the same nodes of the same domain wait for each other: FOR UPDATE
+-- on those whose closure rows they rewrite, FOR KEY SHARE on those whose closure rows they reuse.
+-- Rows are added when first locked.
 -- create_model() adds partitions like those of @extschema@.role_closure:
 --   @extschema@.role_node_<model>          for values in ('<model>'), partitioned by gtype
 --   @extschema@.role_node_<model>__<gtype> one leaf per role definition
 create table @extschema@.role_node (
   model  text not null,
   gtype  text not null,
+  dom    text not null,
   member text not null,
-  primary key (model, gtype, member)
+  primary key (model, gtype, dom, member)
 ) partition by list (model);

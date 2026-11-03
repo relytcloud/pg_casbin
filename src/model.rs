@@ -107,6 +107,9 @@ pub struct Model {
     /// `check_sql`, prepared on first `enforce()`.
     #[serde(skip)]
     pub prepared_check: OnceCell<spi::OwnedPreparedStatement>,
+    /// Statements of closure maintenance, prepared on first use; see `ivm`.
+    #[serde(skip)]
+    pub ivm_plans: RefCell<HashMap<String, Rc<spi::OwnedPreparedStatement>>>,
 }
 
 /// A role definition: `g = _, _` links a member to a role; `g = _, _, _` scopes the link to a
@@ -252,6 +255,7 @@ impl Model {
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             prepared_check: OnceCell::new(),
+            ivm_plans: RefCell::default(),
         };
         m.check_sql = m.compile_check_sql()?;
         Ok(m)
@@ -537,16 +541,6 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
             .select(c.drop_index_sql().as_str(), None, &[])?
             .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
             .collect::<Result<Vec<_>, _>>()?;
-        // An upgrade from 0.1.0 refreshes models before the 0.2.0 script adds pgcasbin.role_node.
-        let nodes = client
-            .select(
-                &format!("SELECT pg_catalog.to_regclass('{EXTSCHEMA}.role_node') IS NOT NULL"),
-                Some(1),
-                &[],
-            )?
-            .first()
-            .get_one::<bool>()?
-            .unwrap_or_default();
         // A model's tables are its own, not members of the extension, also when an upgrade script
         // refreshes it; Postgres resets these globals itself if the script fails.
         let (in_script, extension) = unsafe {
@@ -555,11 +549,20 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
             pg_sys::CurrentExtensionObject = pg_sys::InvalidOid;
             saved
         };
-        for sql in c
-            .create_materialized_table_sql_iter(nodes)
-            .chain(drops.iter().cloned())
-            .chain(c.create_index_sql_iter())
-        {
+        // Upgrade scripts refresh models before later ones partition the tables these go into.
+        let partitioned =
+            "SELECT relkind = 'p' FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($1)";
+        for (parent, sql) in c.create_materialized_table_sql_iter() {
+            let ready = client
+                .select(partitioned, Some(1), &[parent.as_str().into()])?
+                .first()
+                .get_one::<bool>()?
+                .unwrap_or_default();
+            if ready {
+                client.update(sql.as_str(), None, &[])?;
+            }
+        }
+        for sql in drops.iter().cloned().chain(c.create_index_sql_iter()) {
             client.update(sql.as_str(), None, &[])?;
         }
         unsafe {

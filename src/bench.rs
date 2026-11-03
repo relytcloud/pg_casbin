@@ -10,7 +10,8 @@
 //! The `drive_*` benches time a file-tree ACL (g2 links each node to its parent): adding a file,
 //! moving a small and a big directory, stopping and restoring inheritance, adding a grant, the
 //! permission bits of one node, listing a directory where few children are visible, and loading a
-//! 20-level tree into a new model in one statement.
+//! 20-level tree into a new model in one statement. The `drives_*` benches do the same writes on
+//! 100 drives in one model, as domains of g2.
 //!
 //! Compare fitting in memory with spilling out of shared_buffers:
 //!
@@ -325,7 +326,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         .unwrap();
     }
 
-    /// Runs `sql` with the `i`th iteration's text arguments, expecting `true`.
+    /// Runs `sql` on a drive of `nodes` nodes with the `i`th iteration's text arguments.
     fn drive_write(
         b: &mut Bencher,
         nodes: u64,
@@ -333,6 +334,16 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         args: fn(u64, u64) -> Vec<Vec<String>>,
     ) {
         drive(nodes, 44);
+        write_loop(b, nodes, sql, args);
+    }
+
+    /// Runs `sql` with the `i`th iteration's text arguments, expecting `true`.
+    fn write_loop(
+        b: &mut Bencher,
+        nodes: u64,
+        sql: &'static str,
+        args: fn(u64, u64) -> Vec<Vec<String>>,
+    ) {
         let n = args(0, nodes).len();
         let stmt = prepare(sql, &vec![PgOid::from(pg_sys::TEXTARRAYOID); n]);
         let mut i = 0;
@@ -534,6 +545,89 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         );
     }
 
+    /// The drive model with domains: g2 links nodes within a drive, its domain.
+    const DRIVES: &str = "
+[request_definition]
+r = sub, dom, obj, act, now
+[policy_definition]
+p = sub, dom, obj, act, exp
+[role_definition]
+g = _, _
+g2 = _, _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.act) && (p.exp == \"\" || r.now < p.exp)
+";
+
+    /// Drives d0..d99 in one model, each a tree of `per_drive` nodes named as in `drive`: the same
+    /// names in every drive, told apart by the domain.
+    const DRIVE_COUNT: u64 = 100;
+
+    fn drives(per_drive: u64) {
+        Spi::run(&format!(
+            "select pgcasbin.create_model($m${DRIVES}$m$, 'drive', max_hierarchy_level => 64);
+             select pgcasbin.add_roles(array[
+               array['viewer', 'read'], array['editor', 'viewer'], array['editor', 'update'],
+               array['editor', 'create'], array['editor', 'delete'], array['manager', 'editor'],
+               array['manager', 'manage']
+             ], 'g', 'drive');
+             select pgcasbin.add_roles(array(
+               select array['n' || k, 'n' || (k - 1) / 10, 'd' || j]
+               from generate_series(0, {DRIVE_COUNT} - 1) j, generate_series(1, {per_drive} - 1) k
+             ), 'g2', 'drive');
+             select pgcasbin.add_policies(array(
+               select array['tenant', 'd' || j, 'n0', 'viewer', ''] from generate_series(0, {DRIVE_COUNT} - 1) j
+             ), model => 'drive');
+             analyze pgcasbin.rule;
+             analyze pgcasbin.role_closure;"
+        ))
+        .unwrap();
+    }
+
+    /// A new file under node n(i % per_drive) of drive d(i % 100).
+    fn drives_add_file(b: &mut Bencher, per_drive: u64) {
+        drives(per_drive);
+        write_loop(
+            b,
+            per_drive,
+            "select pgcasbin.add_role($1, 'g2', 'drive')",
+            |i, per_drive| {
+                let (node, drive) = (i % per_drive, i % DRIVE_COUNT);
+                vec![texts(&[
+                    &format!("f{i}"),
+                    &format!("n{node}"),
+                    &format!("d{drive}"),
+                ])]
+            },
+        );
+    }
+
+    /// Moves one of n11..n99 of a drive to the next of n1..n9, rotating through the drives and
+    /// then the directories, as drive_move_dir does.
+    fn drives_move_dir(b: &mut Bencher, per_drive: u64) {
+        drives(per_drive);
+        write_loop(
+            b,
+            per_drive,
+            "select pgcasbin.update_role($1, $2, 'g2', 'drive')",
+            |i, _| {
+                let t = i - 1;
+                let (drive, dir, moves) = (
+                    t % DRIVE_COUNT,
+                    11 + t / DRIVE_COUNT % 89,
+                    t / (DRIVE_COUNT * 89),
+                );
+                let parent = |m: u64| 1 + ((dir - 1) / 10 - 1 + m) % 9;
+                let (dir, drive) = (format!("n{dir}"), format!("d{drive}"));
+                vec![
+                    texts(&[&dir, &format!("n{}", parent(moves)), &drive]),
+                    texts(&[&dir, &format!("n{}", parent(moves + 1)), &drive]),
+                ]
+            },
+        );
+    }
+
     macro_rules! drive_writes {
         ($($nodes:literal => $cell:ident;)*) => { pastey::paste! {$(
             #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
@@ -571,6 +665,16 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_stat_bits_10k_nodes(b: &mut Bencher) {
         drive_stat_bits(b, 10_000);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drives_add_file_100x100_nodes(b: &mut Bencher) {
+        drives_add_file(b, 100);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drives_move_dir_100x100_nodes(b: &mut Bencher) {
+        drives_move_dir(b, 100);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]

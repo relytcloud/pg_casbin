@@ -45,6 +45,12 @@ impl Model {
         format!("{EXTSCHEMA}.role_node_{}__{gtype}", self.name)
     }
 
+    /// `pgcasbin.subject_level_{name}`, the model's partition of pgcasbin.subject_level.
+    #[inline]
+    pub fn subject_level_table_name(&self) -> String {
+        format!("{EXTSCHEMA}.subject_level_{}", self.name)
+    }
+
     /// Creates the model's partitions, change triggers and materialized tables.
     pub fn create_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
@@ -98,7 +104,10 @@ impl Model {
                 }
             }
         }
-        .chain(self.create_materialized_table_sql_iter(true))
+        .chain(
+            self.create_materialized_table_sql_iter()
+                .map(|(_, sql)| sql),
+        )
     }
 
     /// Creates optional indexes and extended statistics that make enforcement fast.
@@ -210,15 +219,14 @@ impl Model {
         )
     }
 
-    /// Drops a model's partitions and subject levels. Takes only the name: a model compiled by an
-    /// older pg_casbin cannot be loaded, yet must stay droppable.
+    /// Drops a model's partitions. Takes only the name: a model compiled by an older pg_casbin
+    /// cannot be loaded, yet must stay droppable.
     pub fn drop_sql_iter(name: &str) -> impl Iterator<Item = String> {
         gen move {
-            let model = name.quoted();
-            yield format!("DELETE FROM {EXTSCHEMA}.subject_level WHERE model = {model}");
             yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.rule_{name}");
-            yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.role_closure_{name}");
-            yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.role_node_{name}");
+            for table in ["role_closure", "role_node", "subject_level"] {
+                yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.{table}_{name}");
+            }
         }
     }
 

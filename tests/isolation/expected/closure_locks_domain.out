@@ -1,0 +1,96 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_move_a s2_begin s2_file_b s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_move_a: select pgcasbin.update_role(array['d', 'root', 'A'], array['d', 'e', 'A'], model => 'isod');
+update_role
+-----------
+t          
+(1 row)
+
+step s2_begin: begin;
+step s2_file_b: select pgcasbin.add_role(array['g', 'f', 'B'], model => 'isod');
+add_role
+--------
+t       
+(1 row)
+
+step s1_commit: commit;
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('g', 'root', 'A', model => 'isod') as g_in_a, pgcasbin.has_link('g', 'e', 'A', model => 'isod') as g_under_e_in_a;
+closure_ok|g_in_a|g_under_e_in_a
+----------+------+--------------
+t         |f     |f             
+(1 row)
+
+
+starting permutation: s1_begin s1_move_a s2_begin s2_file_a s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_move_a: select pgcasbin.update_role(array['d', 'root', 'A'], array['d', 'e', 'A'], model => 'isod');
+update_role
+-----------
+t          
+(1 row)
+
+step s2_begin: begin;
+step s2_file_a: select pgcasbin.add_role(array['g', 'f', 'A'], model => 'isod'); <waiting ...>
+step s1_commit: commit;
+step s2_file_a: <... completed>
+add_role
+--------
+t       
+(1 row)
+
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('g', 'root', 'A', model => 'isod') as g_in_a, pgcasbin.has_link('g', 'e', 'A', model => 'isod') as g_under_e_in_a;
+closure_ok|g_in_a|g_under_e_in_a
+----------+------+--------------
+t         |t     |t             
+(1 row)
+
+
+starting permutation: s1_begin s1_move_a s2_begin s2_wildcard s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_move_a: select pgcasbin.update_role(array['d', 'root', 'A'], array['d', 'e', 'A'], model => 'isod');
+update_role
+-----------
+t          
+(1 row)
+
+step s2_begin: begin;
+step s2_wildcard: select pgcasbin.add_role(array['y', 'root', '*'], model => 'isod'); <waiting ...>
+step s1_commit: commit;
+step s2_wildcard: <... completed>
+add_role
+--------
+t       
+(1 row)
+
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('g', 'root', 'A', model => 'isod') as g_in_a, pgcasbin.has_link('g', 'e', 'A', model => 'isod') as g_under_e_in_a;
+closure_ok|g_in_a|g_under_e_in_a
+----------+------+--------------
+t         |f     |f             
+(1 row)
+
+
+starting permutation: s1_begin s1_move_a s2_rr s2_file_a s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_move_a: select pgcasbin.update_role(array['d', 'root', 'A'], array['d', 'e', 'A'], model => 'isod');
+update_role
+-----------
+t          
+(1 row)
+
+step s2_rr: begin isolation level repeatable read;
+step s2_file_a: select pgcasbin.add_role(array['g', 'f', 'A'], model => 'isod'); <waiting ...>
+step s1_commit: commit;
+step s2_file_a: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('g', 'root', 'A', model => 'isod') as g_in_a, pgcasbin.has_link('g', 'e', 'A', model => 'isod') as g_under_e_in_a;
+closure_ok|g_in_a|g_under_e_in_a
+----------+------+--------------
+t         |f     |f             
+(1 row)
+

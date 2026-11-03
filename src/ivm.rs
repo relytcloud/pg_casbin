@@ -12,7 +12,8 @@ use crate::Error;
 use crate::model::{Effect, Model, RoleDefinition};
 use crate::pg::Quote;
 use pgrx::prelude::*;
-use pgrx::spi::SpiClient;
+use pgrx::spi::{OwnedPreparedStatement, SpiClient};
+use std::rc::Rc;
 
 /// Keeps role closures and subject levels current after a statement on rule tables. Changes are
 /// read from the transition tables; TRUNCATE has none and rebuilds the model (the trigger's
@@ -99,15 +100,19 @@ pub(crate) fn refresh(
             g_changed |= gtype == "g";
         })
     {
-        lock_closure(client, &c, &gtype, changed.map(|(_, tables)| tables))?;
-        match changed {
+        let tables = changed.map(|(_, tables)| tables);
+        let rebuild = lock_closure(client, &c, &gtype, tables)?;
+        match tables.filter(|_| !rebuild) {
+            Some(tables) => {
+                let update = c.ivm_plan(client, "update", &gtype, tables, &[], || {
+                    c.closure_update_sql(&gtype, tables)
+                })?;
+                client.update(&*update, None, &[])?;
+            }
             None => {
                 for sql in c.closure_rebuild_sql_iter(&gtype) {
                     client.update(sql.as_str(), None, &[])?;
                 }
-            }
-            Some((_, tables)) => {
-                client.update(c.closure_update_sql(&gtype, tables).as_str(), None, &[])?;
             }
         }
     }
@@ -128,13 +133,16 @@ pub(crate) fn refresh(
 const NODE_LOCK_LIMIT: i64 = 10_000;
 
 /// Locks, until commit, what the closure update of role definition `gtype` for a statement's
-/// transition `tables` reads and writes, so that concurrent updates touching the same nodes run
-/// one after the other and the later one sees the earlier one's links. Rebuilds (no tables), large
-/// updates and g of a subjectPriority model, whose subject levels read all of g, lock the closure
-/// table in SHARE ROW EXCLUSIVE mode. Other updates lock it in ROW EXCLUSIVE mode, which only
-/// those exclude, and their nodes' `role_node` rows: FOR UPDATE where they rewrite closure rows,
-/// FOR KEY SHARE where they reuse them. Nodes are listed and locked again until their set stops
-/// changing, as waiting for a lock may have let another update change it. Under REPEATABLE READ and
+/// transition `tables` reads and writes, so that concurrent updates touching the same nodes of the
+/// same domain run one after the other and the later one sees the earlier one's links. Returns
+/// whether the closure is to be rebuilt rather than updated: without tables, or when links of a
+/// wildcard domain changed, which every domain's closure rows may follow. Rebuilds, large updates
+/// and g of a subjectPriority model, whose subject levels read all of g, lock the closure table in
+/// SHARE ROW EXCLUSIVE mode. Other updates lock it in ROW EXCLUSIVE mode, which only those
+/// exclude, so wildcard links and closure rows they read cannot change, and the `role_node` rows
+/// of their nodes in the changed domains: FOR UPDATE where they rewrite closure rows, FOR KEY
+/// SHARE where they reuse them. Nodes are listed and locked again until their set stops changing,
+/// as waiting for a lock may have let another update change it. Under REPEATABLE READ and
 /// SERIALIZABLE the snapshot cannot see what was waited for, so a busy lock is a serialization
 /// failure instead.
 fn lock_closure(
@@ -142,7 +150,7 @@ fn lock_closure(
     c: &Model,
     gtype: &str,
     tables: Option<&[&str]>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let fixed_snapshot = unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
     let conflict = || -> ! {
         crate::pg::raise_serialization_failure(Error::ConcurrentRoleChange(c.name.clone()))
@@ -169,18 +177,52 @@ fn lock_closure(
     let whole_table = || lock_table(pg_sys::ShareRowExclusiveLock);
     let Some(tables) = tables else {
         whole_table();
-        return Ok(());
+        return Ok(true);
     };
+    if let Some(wildcard) = c.wildcard(gtype) {
+        let changed = tables
+            .iter()
+            .map(|t| {
+                format!(
+                    "SELECT 1 FROM {t} WHERE model = {} AND ptype = {} AND v2 = {}",
+                    c.name.quoted(),
+                    gtype.quoted(),
+                    wildcard.quoted()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let wildcard_changed = client
+            .select(&format!("SELECT EXISTS ({changed})"), Some(1), &[])?
+            .first()
+            .get_one::<bool>()?
+            .unwrap_or_default();
+        if wildcard_changed {
+            whole_table();
+            return Ok(true);
+        }
+    }
     if gtype == "g" && c.effect == Effect::SubjectPriority {
         whole_table();
-        return Ok(());
+        return Ok(false);
     }
     // A round lists the nodes and, if there are at most `limit`, locks them; it returns their
-    // count and a digest of their set. Planned once, as it runs at least twice.
-    let lock_sql = c.lock_nodes_sql(gtype, tables, fixed_snapshot);
-    let round = client.prepare_mut(lock_sql.as_str(), &[PgOid::from(pg_sys::INT8OID)])?;
+    // count and a digest of their set.
+    let kind = if fixed_snapshot {
+        "lock skip locked"
+    } else {
+        "lock"
+    };
+    let round = c.ivm_plan(
+        client,
+        kind,
+        gtype,
+        tables,
+        &[PgOid::from(pg_sys::INT8OID)],
+        || c.lock_nodes_sql(gtype, tables, fixed_snapshot),
+    )?;
     let mut lock_round = |limit: i64| -> Result<(i64, Option<String>), Error> {
-        let row = client.update(&round, Some(1), &[limit.into()])?;
+        let row = client.update(&*round, Some(1), &[limit.into()])?;
         let (nodes, digest, locked) = row.first().get_three::<i64, String, i64>()?;
         let nodes = nodes.unwrap_or_default();
         if fixed_snapshot && nodes <= limit && locked.unwrap_or_default() < nodes {
@@ -193,24 +235,47 @@ fn lock_closure(
     let (nodes, mut digest) = lock_round(NODE_LOCK_LIMIT)?;
     if nodes > NODE_LOCK_LIMIT {
         whole_table();
-        return Ok(());
+        return Ok(false);
     }
     lock_table(pg_sys::RowExclusiveLock);
     // Done once a round that locks nothing lists the nodes already locked.
     loop {
         let (_, now) = lock_round(-1)?;
         if now == digest {
-            return Ok(());
+            return Ok(false);
         }
         digest = lock_round(i64::MAX)?.1;
     }
 }
 
 impl Model {
-    /// Creates the model's partitions of the materialized tables, per role definition: its closure
-    /// (pgcasbin.role_closure) and, with `nodes`, its lockable nodes (pgcasbin.role_node). Existing
-    /// ones are kept, so that refresh_model also adds those an older pg_casbin did not create.
-    pub fn create_materialized_table_sql_iter(&self, nodes: bool) -> impl Iterator<Item = String> {
+    /// The statement `kind` of closure maintenance for role definition `gtype` and the transition
+    /// `tables` a trigger registered, prepared from `sql` on first use and kept with the cached
+    /// model, as planning these statements costs more than running them for small changes.
+    /// Postgres plans them again after DDL on the tables they read.
+    fn ivm_plan(
+        &self,
+        client: &SpiClient,
+        kind: &str,
+        gtype: &str,
+        tables: &[&str],
+        args: &[PgOid],
+        sql: impl FnOnce() -> String,
+    ) -> Result<Rc<OwnedPreparedStatement>, Error> {
+        let key = format!("{kind} {gtype} {}", tables.join(" "));
+        if let Some(plan) = self.ivm_plans.borrow().get(&key) {
+            return Ok(plan.clone());
+        }
+        let plan = Rc::new(client.prepare_mut(sql().as_str(), args)?.keep());
+        self.ivm_plans.borrow_mut().insert(key, plan.clone());
+        Ok(plan)
+    }
+
+    /// Creates the model's partitions of the materialized tables, as (parent, statement): per role
+    /// definition, its closure (pgcasbin.role_closure) and its lockable nodes (pgcasbin.role_node),
+    /// and its subject levels (pgcasbin.subject_level). Existing ones are kept, so that
+    /// refresh_model also adds those an older pg_casbin did not create.
+    pub fn create_materialized_table_sql_iter(&self) -> impl Iterator<Item = (String, String)> {
         gen move {
             let model = self.name.quoted();
             for (table, parent, leaf_name) in [
@@ -220,24 +285,35 @@ impl Model {
                     Self::closure_leaf_name as fn(&Self, &str) -> String,
                 ),
                 (self.node_table_name(), "role_node", Self::node_leaf_name),
-            ]
-            .into_iter()
-            .take(if nodes { 2 } else { 1 })
-            {
-                yield format!(
-                    "CREATE TABLE IF NOT EXISTS {table}
-                    PARTITION OF {EXTSCHEMA}.{parent} FOR VALUES IN ({model})
-                    PARTITION BY LIST (gtype)"
+            ] {
+                yield (
+                    format!("{EXTSCHEMA}.{parent}"),
+                    format!(
+                        "CREATE TABLE IF NOT EXISTS {table}
+                        PARTITION OF {EXTSCHEMA}.{parent} FOR VALUES IN ({model})
+                        PARTITION BY LIST (gtype)"
+                    ),
                 );
                 for (gtype, _) in self.role_types() {
                     let leaf = leaf_name(self, &gtype);
                     let gtype = gtype.quoted();
-                    yield format!(
-                        "CREATE TABLE IF NOT EXISTS {leaf}
-                        PARTITION OF {table} FOR VALUES IN ({gtype})"
+                    yield (
+                        table.clone(),
+                        format!(
+                            "CREATE TABLE IF NOT EXISTS {leaf}
+                            PARTITION OF {table} FOR VALUES IN ({gtype})"
+                        ),
                     );
                 }
             }
+            let subject_levels = self.subject_level_table_name();
+            yield (
+                format!("{EXTSCHEMA}.subject_level"),
+                format!(
+                    "CREATE TABLE IF NOT EXISTS {subject_levels}
+                    PARTITION OF {EXTSCHEMA}.subject_level FOR VALUES IN ({model})"
+                ),
+            );
         }
     }
 
@@ -247,7 +323,7 @@ impl Model {
             let closure_leaf = self.closure_leaf_name(gtype);
             let model = self.name.quoted();
             let quoted_gtype = gtype.quoted();
-            let paths = self.closure_paths_sql(gtype, None);
+            let paths = self.closure_paths_sql(gtype);
             yield format!("DELETE FROM {closure_leaf}");
             yield format!(
                 "INSERT INTO {closure_leaf} (model, gtype, dom, member, role, depth)
@@ -260,45 +336,86 @@ impl Model {
         }
     }
 
-    /// Updates the closure of role definition `gtype` after a statement changed its links, given
-    /// the statement's transition tables. Only the rows of the changed links' members, and of every
-    /// member that reaches one of them, can change. Their paths are walked along their own links
-    /// until they leave that set, and continue with the unchanged closure rows of the member they
-    /// leave it at, so the cost follows the rows recomputed, not the size of the model.
+    /// Updates the closure of role definition `gtype` after a statement changed links of concrete
+    /// domains (not a wildcard one), given its transition tables. Only the closure rows of the
+    /// changed links' domains, and in each of the changed members and every member reaching one of
+    /// them, can change. Their paths are walked along their own links of that domain (or the
+    /// wildcard one) until they leave that set, and continue with the unchanged closure rows of the
+    /// member they leave it at, so the cost follows the rows recomputed, not the size of the model.
+    /// A path takes the domain of its first concrete link, so paths of wildcard links only stay
+    /// wildcard rows, which do not change; `target` is the domain whose rows a path is for.
     fn closure_update_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
+        let role_leaf = self.rule_leaf_name(gtype);
         let closure_leaf = self.closure_leaf_name(gtype);
         let model = self.name.quoted();
         let quoted_gtype = gtype.quoted();
         let max_depth = self.max_hierarchy_level;
         let affected = self.affected_sql(gtype, transition_tables);
-        let paths = self.closure_paths_sql(gtype, Some("SELECT member FROM affected"));
-        let (closure_matches, closure_dom) = self.path_step_sql(gtype, "c.dom");
-        // `stale` deletes and the INSERT upserts disjoint rows, so their order does not matter.
+        let wildcard = self.wildcard(gtype).map(Quote::quoted);
+        // Domains a path for `target` may step through, and its domain after a step into `next`.
+        let within = |target: &str| match &wildcard {
+            Some(w) => format!("IN ({target}, {w})"),
+            None => format!("= {target}"),
+        };
+        let next_dom = |path: &str, next: &str| match &wildcard {
+            Some(w) => format!("CASE WHEN {path} = {w} THEN {next} ELSE {path} END"),
+            None => path.to_owned(),
+        };
+        let links_of = |member: &str, target: &str| {
+            format!(
+                "LATERAL (
+                    SELECT v1, v2 FROM {role_leaf} l
+                    WHERE l.v0 = {member} AND l.v0 <> l.v1 AND l.v2 {} OFFSET 0
+                ) links",
+                within(target)
+            )
+        };
+        let (start_links, walk_links) = (
+            links_of("start.member", "start.dom"),
+            links_of("paths.role", "paths.target"),
+        );
+        let (start_dom, walk_dom, jump_dom) = (
+            next_dom("links.v2", "links.v2"),
+            next_dom("paths.dom", "links.v2"),
+            next_dom("paths.dom", "c.dom"),
+        );
+        let reused = within("paths.target");
+        // Not top-level IN, which the planner would turn into joins on estimates that are poor for
+        // transition tables; these stay hashed subplans.
+        let in_affected = "((paths.role, paths.target) IN (SELECT member, dom FROM affected))";
+        // `stale` deletes and the INSERT upserts disjoint rows, so their order does not matter. It
+        // deletes the rows it found by ctid, which no join estimate can turn into a scan.
         format!(
-            "WITH RECURSIVE {affected}, {paths}, fresh AS (
+            "WITH RECURSIVE {affected}, paths(member, role, target, dom, depth) AS (
+                SELECT start.member, links.v1, start.dom, {start_dom}, 1
+                FROM affected start, {start_links}
+                UNION
+                SELECT paths.member, links.v1, paths.target, {walk_dom}, paths.depth + 1
+                FROM paths, {walk_links}
+                WHERE paths.depth < {max_depth} AND {in_affected} IS TRUE
+            ), fresh AS (
                 SELECT dom, member, role, min(depth) AS depth
                 FROM (
-                    SELECT dom, member, role, depth FROM paths
+                    SELECT target, dom, member, role, depth FROM paths
                     UNION ALL
-                    SELECT {closure_dom}, paths.member, c.role, paths.depth + c.depth
+                    SELECT paths.target, {jump_dom}, paths.member, c.role, paths.depth + c.depth
                     FROM paths, LATERAL (
                         SELECT role, dom, depth FROM {closure_leaf} c
-                        WHERE c.member = paths.role OFFSET 0
+                        WHERE c.member = paths.role AND c.dom {reused} OFFSET 0
                     ) c
-                    WHERE paths.role NOT IN (SELECT member FROM affected)
-                    AND {closure_matches} AND paths.depth + c.depth <= {max_depth}
+                    WHERE {in_affected} IS NOT TRUE AND paths.depth + c.depth <= {max_depth}
                 ) all_paths
-                WHERE member <> role
+                WHERE dom = target AND member <> role
                 GROUP BY dom, member, role
             ), stale AS (
-                DELETE FROM {closure_leaf} closure
-                WHERE (closure.dom, closure.member, closure.role) IN (
-                    SELECT c.dom, c.member, c.role FROM affected, LATERAL (
-                        SELECT dom, member, role FROM {closure_leaf} c
-                        WHERE c.member = affected.member OFFSET 0
+                DELETE FROM {closure_leaf}
+                WHERE ctid = ANY (ARRAY(
+                    SELECT c.ctid FROM affected, LATERAL (
+                        SELECT ctid, role FROM {closure_leaf} c
+                        WHERE c.member = affected.member AND c.dom = affected.dom OFFSET 0
                     ) c
-                    WHERE (c.dom, c.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
-                )
+                    WHERE (affected.dom, affected.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
+                ))
             )
             INSERT INTO {closure_leaf} AS closure (model, gtype, dom, member, role, depth)
             SELECT {model}, {quoted_gtype}, dom, member, role, depth FROM fresh
@@ -307,70 +424,77 @@ impl Model {
         )
     }
 
-    /// The `changed` and `affected` CTEs of a closure update: the members of the links a statement
-    /// changed, and those members with every member that reaches one of them.
+    /// The `changed` and `affected` CTEs of a closure update, as (member, dom): the members of the
+    /// links a statement changed in their links' domains ('' without one), and in each domain those
+    /// members with every member that reaches one of them there.
     fn affected_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
         let closure_leaf = self.closure_leaf_name(gtype);
         let (model, quoted_gtype) = (self.name.quoted(), gtype.quoted());
         let changed = transition_tables
             .iter()
             .map(|table| {
-                format!("SELECT v0 FROM {table} WHERE model = {model} AND ptype = {quoted_gtype}")
+                format!(
+                    "SELECT v0, v2 FROM {table} WHERE model = {model} AND ptype = {quoted_gtype}"
+                )
             })
             .collect::<Vec<_>>()
             .join(" UNION ");
         format!(
-            "changed(member) AS (
+            "changed(member, dom) AS (
                 {changed}
-            ), affected(member) AS (
-                SELECT member FROM changed
+            ), affected(member, dom) AS (
+                SELECT member, dom FROM changed
                 UNION
-                SELECT c.member FROM changed, LATERAL (
-                    SELECT member FROM {closure_leaf} c WHERE c.role = changed.member OFFSET 0
+                SELECT c.member, changed.dom FROM changed, LATERAL (
+                    SELECT member FROM {closure_leaf} c
+                    WHERE c.role = changed.member AND c.dom = changed.dom OFFSET 0
                 ) c
             )"
         )
     }
 
-    /// One round of node locking for a closure update. The nodes it touches are its affected
-    /// members, whose closure rows it rewrites, and the members their links lead to outside them,
-    /// whose closure rows it reuses; two updates can interfere only if one rewrites a node the other
-    /// touches. With at most $1 nodes, adds their missing `role_node` rows, which other updates wait
-    /// for until commit like for a lock, and locks the others in member order: FOR UPDATE if
-    /// rewritten, else FOR KEY SHARE; with `skip_locked`, a row another transaction holds is skipped
-    /// rather than waited for. Returns the node count, a digest of the node set and the rows locked
-    /// or added.
+    /// One round of node locking for a closure update. The nodes it touches, per changed domain,
+    /// are its affected members, whose closure rows it rewrites, and the members their links lead to
+    /// outside them, whose closure rows it reuses; two updates can interfere only if one rewrites a
+    /// node the other touches in the same domain. With at most $1 nodes, adds their missing
+    /// `role_node` rows, which other updates wait for until commit like for a lock, and locks the
+    /// others in (dom, member) order: FOR UPDATE if rewritten, else FOR KEY SHARE; with
+    /// `skip_locked`, a row another transaction holds is skipped rather than waited for. Returns the
+    /// node count, a digest of the node set and the rows locked or added.
     fn lock_nodes_sql(&self, gtype: &str, transition_tables: &[&str], skip_locked: bool) -> String {
         let role_leaf = self.rule_leaf_name(gtype);
         let (model, quoted_gtype) = (self.name.quoted(), gtype.quoted());
         let affected = self.affected_sql(gtype, transition_tables);
         let node_leaf = self.node_leaf_name(gtype);
         let wait = if skip_locked { " SKIP LOCKED" } else { "" };
+        let within = match self.wildcard(gtype) {
+            Some(w) => format!("IN (affected.dom, {})", w.quoted()),
+            None => "= affected.dom".to_owned(),
+        };
         let locked = |rewritten: &str, strength: &str| {
             format!(
                 "SELECT 1 FROM {node_leaf}
                 WHERE model = {model} AND gtype = {quoted_gtype} AND (SELECT small FROM size)
-                AND member = ANY (ARRAY(SELECT member FROM nodes WHERE rewritten = {rewritten}))
-                ORDER BY member FOR {strength}{wait}"
+                AND (dom, member) IN (SELECT dom, member FROM nodes WHERE rewritten = {rewritten})
+                ORDER BY dom, member FOR {strength}{wait}"
             )
         };
         let (rewrite, reuse) = (locked("true", "UPDATE"), locked("false", "KEY SHARE"));
         format!(
-            "WITH {affected}, nodes(member, rewritten) AS MATERIALIZED (
-                SELECT member, true FROM affected
+            "WITH {affected}, nodes(dom, member, rewritten) AS MATERIALIZED (
+                SELECT dom, member, true FROM affected
                 UNION
-                SELECT l.v1, false FROM affected, LATERAL (
+                SELECT affected.dom, l.v1, false FROM affected, LATERAL (
                     SELECT v1 FROM {role_leaf} l
-                    WHERE l.v0 = affected.member
-                    AND l.v0 <> l.v1 OFFSET 0
+                    WHERE l.v0 = affected.member AND l.v0 <> l.v1 AND l.v2 {within} OFFSET 0
                 ) l
-                WHERE (l.v1 IN (SELECT member FROM affected)) IS NOT TRUE
+                WHERE ((affected.dom, l.v1) IN (SELECT dom, member FROM affected)) IS NOT TRUE
             ), size AS (
                 SELECT count(*) AS nodes, count(*) <= $1 AS small FROM nodes
             ), added AS (
-                INSERT INTO {node_leaf} (model, gtype, member)
-                SELECT {model}, {quoted_gtype}, member FROM nodes WHERE (SELECT small FROM size)
-                ORDER BY member
+                INSERT INTO {node_leaf} (model, gtype, dom, member)
+                SELECT {model}, {quoted_gtype}, dom, member FROM nodes WHERE (SELECT small FROM size)
+                ORDER BY dom, member
                 ON CONFLICT DO NOTHING
                 RETURNING 1
             ), rewrite AS (
@@ -379,14 +503,14 @@ impl Model {
                 {reuse}
             )
             SELECT (SELECT nodes FROM size),
-                (SELECT pg_catalog.md5(pg_catalog.string_agg(member || ':' || rewritten, ',' ORDER BY member)) FROM nodes),
+                (SELECT pg_catalog.md5(pg_catalog.string_agg(dom || ':' || member || ':' || rewritten, ',' ORDER BY dom, member)) FROM nodes),
                 (SELECT count(*) FROM added) + (SELECT count(*) FROM rewrite) + (SELECT count(*) FROM reuse)"
         )
     }
 
-    /// Whether a path in domain `paths.dom` may continue with a step (a link or a closure row) in
-    /// domain `step_dom`, and its domain after the step. With a wildcard domain W, a path may mix
-    /// W-steps with steps of one concrete domain.
+    /// Whether a path in domain `paths.dom` may continue with a link in domain `step_dom`, and its
+    /// domain after the step. With a wildcard domain W, a path may mix W-links with links of one
+    /// concrete domain.
     fn path_step_sql(&self, gtype: &str, step_dom: &str) -> (String, String) {
         match self.wildcard(gtype) {
             Some(wildcard) => {
@@ -402,50 +526,27 @@ impl Model {
         }
     }
 
-    /// The `paths` CTE of role definition `gtype`: paths along its links up to the hierarchy limit,
-    /// from and through the members `members` selects (all without it). Links are looked up per
-    /// member in LATERAL subqueries the planner cannot flatten, so a walk costs an index probe per
-    /// path, also when statistics are stale, as on a model loaded in the same transaction.
-    fn closure_paths_sql(&self, gtype: &str, members: Option<&str>) -> String {
+    /// The `paths` CTE of role definition `gtype`: paths along all its links up to the hierarchy
+    /// limit. Each step looks its links up per member in a LATERAL subquery the planner cannot
+    /// flatten, so the walk costs an index probe per path, also when statistics are stale, as on a
+    /// model loaded in the same transaction.
+    fn closure_paths_sql(&self, gtype: &str) -> String {
         let role_leaf = self.rule_leaf_name(gtype);
         let max_depth = self.max_hierarchy_level;
-        let dom = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-            "links.v2"
-        } else {
-            "''"
-        };
-        let (link_matches, next_dom) = self.path_step_sql(gtype, dom);
+        let (link_matches, next_dom) = self.path_step_sql(gtype, "links.v2");
         // By v0 alone: conditions on the leaf's constant model and ptype look selective without
         // statistics and would let the planner scan its primary key instead of the v0 index.
-        let links_of = |member: &str| {
-            format!(
-                "LATERAL (
-                    SELECT v0, v1, v2 FROM {role_leaf} l
-                    WHERE l.v0 = {member}
-                    AND l.v0 <> l.v1 OFFSET 0
-                ) links"
-            )
-        };
-        let (start, through) = match members {
-            Some(m) => (
-                format!("({m}) start(member), {}", links_of("start.member")),
-                // Not a top-level IN, which the planner would turn into a join on estimates
-                // that are poor for transition tables; this stays a hashed subplan.
-                format!("(paths.role IN ({m})) IS TRUE"),
-            ),
-            None => (
-                format!("{role_leaf} links WHERE links.v0 <> links.v1"),
-                "TRUE".to_owned(),
-            ),
-        };
-        let walk = links_of("paths.role");
         format!(
             "paths(member, role, dom, depth) AS (
-                SELECT links.v0, links.v1, {dom}, 1 FROM {start}
+                SELECT links.v0, links.v1, links.v2, 1
+                FROM {role_leaf} links WHERE links.v0 <> links.v1
                 UNION
                 SELECT paths.member, links.v1, {next_dom}, paths.depth + 1
-                FROM paths, {walk}
-                WHERE paths.depth < {max_depth} AND {through} AND {link_matches}
+                FROM paths, LATERAL (
+                    SELECT v1, v2 FROM {role_leaf} l
+                    WHERE l.v0 = paths.role AND l.v0 <> l.v1 OFFSET 0
+                ) links
+                WHERE paths.depth < {max_depth} AND {link_matches}
             )"
         )
     }
