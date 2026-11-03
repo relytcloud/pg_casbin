@@ -17,6 +17,7 @@ mod bench;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential;
+mod ivm;
 mod matcher;
 mod model;
 mod rewrite;
@@ -58,6 +59,10 @@ enum Error {
     ModelNotFound(String),
     #[error("model \"{0}\" was compiled by an older pg_casbin; run pgcasbin.refresh_model('{0}')")]
     OutdatedModel(String),
+    #[error(
+        "could not serialize access: a concurrent transaction is changing role links of model \"{0}\""
+    )]
+    ConcurrentRoleChange(String),
     #[error("cannot compile model \"{name}\": {source}")]
     Config { name: String, source: model::Error },
 
@@ -122,6 +127,15 @@ pub(crate) mod pg {
     /// Raises `e` as a Postgres ERROR, as pgrx does for a `#[pg_extern]` returning `Err`.
     pub fn raise(e: impl Display) -> ! {
         ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_EXCEPTION, e.to_string());
+    }
+
+    /// Raises `e` with SQLSTATE 40001, which tells clients to retry the transaction.
+    pub fn raise_serialization_failure(e: impl Display) -> ! {
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+            e.to_string()
+        );
     }
 
     /// Raises a Postgres ERROR for an `Err`.

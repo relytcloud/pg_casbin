@@ -1,4 +1,4 @@
-//! Rules: closure maintenance, the change trigger, and Casbin-style rule management.
+//! Rules: Casbin-style rule management. The change trigger that keeps closures current is in `ivm`.
 //!
 //! Rule management after Casbin's management API. Rules are text[] in definition order (missing
 //! trailing fields are ''); role rules are [member, role] or [member, role, dom]. Writes run as
@@ -7,7 +7,7 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::model::{Effect, Model, RULE_COLUMNS, rule_columns};
+use crate::model::{Model, RULE_COLUMNS, rule_columns};
 use pgrx::FromDatum;
 use pgrx::array::RawArray;
 use pgrx::callconv::{Arg, ArgAbi};
@@ -16,124 +16,9 @@ use pgrx::pgrx_sql_entity_graph::metadata::{
     ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable, TypeOrigin,
 };
 use pgrx::prelude::*;
-use pgrx::spi::SpiClient;
 use std::ptr::NonNull;
 
 type Rule = [String; RULE_COLUMNS];
-
-/// Keeps role closures and subject levels current after a statement on rule tables. Changes are
-/// read from the transition tables; TRUNCATE has none and rebuilds the model (the trigger's
-/// argument) or, on pgcasbin.rule itself, every model.
-#[pg_trigger]
-fn rule_changed<'a>(
-    trigger: &'a PgTrigger<'a>,
-) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, Error> {
-    let args = trigger.extra_args()?;
-    let tables: Vec<&str> = [
-        trigger.new_transition_table_name()?,
-        trigger.old_transition_table_name()?,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
-        if tables.is_empty() {
-            let models = if args.is_empty() {
-                client
-                    .select(&format!("SELECT name FROM {EXTSCHEMA}.model"), None, &[])?
-                    .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                args
-            };
-            for model in &models {
-                refresh(client, model, None)?;
-            }
-            return Ok(());
-        }
-        unsafe {
-            pg_sys::SPI_register_trigger_data(
-                trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData
-            );
-        }
-        let changed_types = tables
-            .iter()
-            .map(|t| format!("SELECT model, ptype FROM {t}"))
-            .collect::<Vec<_>>()
-            .join(" UNION ");
-        let changes = client
-            .select(
-                format!("{changed_types} ORDER BY model, ptype").as_str(),
-                None,
-                &[],
-            )?
-            .map(|row| {
-                Ok((
-                    row.get::<String>(1)?.unwrap_or_default(),
-                    row.get::<String>(2)?.unwrap_or_default(),
-                ))
-            })
-            .collect::<Result<Vec<_>, pgrx::spi::Error>>()?;
-        for model_changes in changes.chunk_by(|a, b| a.0 == b.0) {
-            let ptypes: Vec<String> = model_changes
-                .iter()
-                .map(|(_, ptype)| ptype.clone())
-                .collect();
-            refresh(client, &model_changes[0].0, Some((&ptypes, &tables)))?;
-        }
-        Ok(())
-    })?;
-    Ok(None)
-}
-
-/// Brings `model`'s role closures and subject levels up to date and notifies listeners.
-/// `changed` holds the rule types a statement changed and its transition tables; only the closure
-/// rows those changes can affect are recomputed. None rebuilds everything.
-pub(crate) fn refresh(
-    client: &mut SpiClient,
-    model: &str,
-    changed: Option<(&[String], &[&str])>,
-) -> Result<(), Error> {
-    let Some(c) = Model::new_from_cached(model)? else {
-        return Ok(());
-    };
-    let mut g_changed = false;
-    for (gtype, _) in c.role_types() {
-        if changed.is_some_and(|(ptypes, _)| !ptypes.contains(&gtype)) {
-            continue;
-        }
-        // Closure updates read links other transactions may be changing; serialize them per
-        // role definition until commit.
-        let key = format!("pg_casbin:{model}:{gtype}");
-        client.update(
-            "SELECT pg_advisory_xact_lock(hashtext($1))",
-            None,
-            &[key.as_str().into()],
-        )?;
-        match changed {
-            None => {
-                for sql in c.closure_rebuild_sql_iter(&gtype) {
-                    client.update(sql.as_str(), None, &[])?;
-                }
-            }
-            Some((_, tables)) => {
-                client.update(c.closure_update_sql(&gtype, tables).as_str(), None, &[])?;
-            }
-        }
-        g_changed |= gtype == "g";
-    }
-    if g_changed && c.effect == Effect::SubjectPriority {
-        for sql in c.subject_levels_sql_iter() {
-            client.update(sql.as_str(), None, &[])?;
-        }
-    }
-    client.update(
-        "SELECT pg_notify('casbin_policy', $1)",
-        None,
-        &[model.into()],
-    )?;
-    Ok(())
-}
 
 /// Policy types (`p`, `p2`, ...) or role definitions (`g`, `g2`, ...).
 #[derive(Clone, Copy, PartialEq)]

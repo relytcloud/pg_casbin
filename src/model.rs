@@ -494,8 +494,9 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
-/// Recompiles a model from its stored conf and options with the installed pg_casbin, re-creates
-/// the indexes and statistics derived from it and rebuilds its role closures. Rules are kept.
+/// Recompiles a model from its stored conf and options with the installed pg_casbin, adds missing
+/// materialized tables, re-creates the indexes and statistics derived from it and rebuilds its role
+/// closures. Rules are kept.
 #[pg_extern(volatile, security_definer)]
 fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
@@ -536,10 +537,36 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
             .select(c.drop_index_sql().as_str(), None, &[])?
             .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
             .collect::<Result<Vec<_>, _>>()?;
-        for sql in drops.iter().cloned().chain(c.create_index_sql_iter()) {
+        // An upgrade from 0.1.0 refreshes models before the 0.2.0 script adds pgcasbin.role_node.
+        let nodes = client
+            .select(
+                &format!("SELECT pg_catalog.to_regclass('{EXTSCHEMA}.role_node') IS NOT NULL"),
+                Some(1),
+                &[],
+            )?
+            .first()
+            .get_one::<bool>()?
+            .unwrap_or_default();
+        // A model's tables are its own, not members of the extension, also when an upgrade script
+        // refreshes it; Postgres resets these globals itself if the script fails.
+        let (in_script, extension) = unsafe {
+            let saved = (pg_sys::creating_extension, pg_sys::CurrentExtensionObject);
+            pg_sys::creating_extension = false;
+            pg_sys::CurrentExtensionObject = pg_sys::InvalidOid;
+            saved
+        };
+        for sql in c
+            .create_materialized_table_sql_iter(nodes)
+            .chain(drops.iter().cloned())
+            .chain(c.create_index_sql_iter())
+        {
             client.update(sql.as_str(), None, &[])?;
         }
-        crate::rules::refresh(client, model, None)
+        unsafe {
+            pg_sys::creating_extension = in_script;
+            pg_sys::CurrentExtensionObject = extension;
+        }
+        crate::ivm::refresh(client, model, None)
     })?;
     invalidate_model_relcache();
     Ok(())
