@@ -1,0 +1,16 @@
+alice, /docs/a, true
+alice, /docs/secret, false
+alice, /x, false
+alice, doc1, false
+bob, /docs/a, true
+bob, /docs/secret, true
+bob, /x, true
+bob, doc1, false
+carol, /docs/a, false
+carol, /docs/secret, false
+carol, /x, false
+carol, doc1, false
+reader, /docs/a, true
+reader, /docs/secret, true
+reader, /x, false
+reader, doc1, false

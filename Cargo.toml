@@ -17,6 +17,7 @@ pg_bench = ["dep:pgrx-bench", "dep:pastey", "casbin/incremental"]
 
 [dependencies]
 casbin = { version = "2.20.0", default-features = false, features = ["runtime-tokio", "glob", "ip"] }
+itertools = "0.13"
 pgrx = "=0.18.1"
 pgrx-bench = { version = "=0.18.1", optional = true }
 pastey = { version = "0.2", optional = true }

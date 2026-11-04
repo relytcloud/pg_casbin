@@ -27,6 +27,6 @@ select p from pgcasbin.get_policy('p', 'acl') p;
 select p->>'obj' as obj from pgcasbin.get_policy('p', 'acl') p where p->>'sub' = 'alice';
 
 -- The compiled form is readable for debugging.
-select compiled ->> 'check_sql' from pgcasbin.model where name = 'acl';
+select c ->> 2 from pgcasbin.model, jsonb_array_elements(compiled #> '{matchers,0,checks}') c where name = 'acl';
 
 select pgcasbin.drop_model('acl');

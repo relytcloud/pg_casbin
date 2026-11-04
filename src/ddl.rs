@@ -3,9 +3,10 @@
 //! is in `ivm`.
 
 use crate::EXTSCHEMA;
-use crate::matcher::{self, Operand, equality};
-use crate::model::{Model, RULE_COLUMNS};
+use crate::matcher::{self, Bound, Operand, equality};
+use crate::model::{Matcher, Model, RULE_COLUMNS, key};
 use crate::pg::Quote;
+use itertools::Itertools;
 use rhai::Expr;
 
 impl Model {
@@ -111,65 +112,47 @@ impl Model {
     }
 
     /// Creates optional indexes and extended statistics that make enforcement fast.
-    pub fn create_index_sql_iter(&self) -> impl Iterator<Item = String> {
-        gen move {
-            let policy_leaf = self.rule_leaf_name("p");
-            // Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
-            // the rule side of a role call whose other side is a request field or literal.
-            let bound_columns: Vec<String> = {
-                let root = matcher::parse(&self.matcher).expect("compiled matcher parses");
-                let mut cols: Vec<usize> = vec![];
-                let mut add = |o: Option<Operand>| {
-                    if let Some(Operand::P(i)) = o
-                        && !cols.contains(&i)
-                    {
-                        cols.push(i);
-                    }
-                };
-                let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
-                matcher::walk(&root, &mut |e| {
-                    if let Some((l, r)) = equality(e) {
-                        let (l, r) = (self.resolve(l), self.resolve(r));
-                        if request(&r) {
-                            add(l.clone());
-                        }
-                        if request(&l) {
-                            add(r);
-                        }
-                    }
-                    if let Expr::Or(xs, _) = e
-                        && let Some((col, values)) = self.any_of(xs)
-                        && values.iter().any(|v| matches!(v, Operand::R(_)))
-                    {
-                        add(Some(col));
-                    }
-                    let role_args = match e {
-                        Expr::FnCall(f, _)
-                            if f.op_token.is_none() && self.role(f.name.as_str()).is_some() =>
-                        {
-                            Some(&f.args)
-                        }
-                        _ => None,
-                    };
-                    if let Some(args) = role_args {
-                        let ops: Vec<Option<Operand>> =
-                            args.iter().take(2).map(|a| self.resolve(a)).collect();
-                        let fixed = |o: &Option<Operand>| {
-                            matches!(o, Some(Operand::R(_) | Operand::Lit(_)))
-                        };
-                        if fixed(&ops[0]) {
-                            add(ops[1].clone());
-                        }
-                        if fixed(&ops[1]) {
-                            add(ops[0].clone());
-                        }
-                    }
-                });
-                cols.iter().map(|i| format!("v{i}")).collect()
-            };
-            // One index led by each bound column: whichever request field varies per row of the
-            // enclosing query, the others narrow the rules, and either side of the join can drive.
-            for i in 0..bound_columns.len() {
+    pub fn create_suggested_index_sql_iter(&self) -> impl Iterator<Item = String> {
+        // Matchers comparing the same fields need the same indexes.
+        let policy_indexes = self
+            .matchers
+            .iter()
+            .filter(|m| !m.checks.is_empty())
+            .flat_map(|m| self.policy_index_sql(m))
+            .unique();
+        // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.
+        let role_indexes = self.role_types().flat_map(|(gtype, _)| {
+            let role_leaf = self.rule_leaf_name(&gtype);
+            let closure_leaf = self.closure_leaf_name(&gtype);
+            [
+                // Closure maintenance looks links up by member.
+                format!("CREATE INDEX ON {role_leaf} (v0, v1, v2)"),
+                format!("CREATE INDEX ON {closure_leaf} (member, dom, role)"),
+                format!("CREATE INDEX ON {closure_leaf} (role, dom, member)"),
+                format!("CREATE STATISTICS ON dom, member, role FROM {closure_leaf}"),
+            ]
+        });
+        policy_indexes.chain(role_indexes)
+    }
+
+    /// Indexes and statistics on the rules of the policy definition `m` reads, over the columns it
+    /// compares with the request.
+    fn policy_index_sql(&self, m: &Matcher) -> Vec<String> {
+        let Some(p) = m.p else {
+            return vec![];
+        };
+        let policy_leaf = self.rule_leaf_name(&key("p", p));
+        let root = matcher::parse(&m.expr).expect("compiled matcher parses");
+        let bound_columns = Bound {
+            model: self,
+            r: m.r,
+            p: m.p,
+        }
+        .bound_columns(&root);
+        // One index led by each bound column: whichever request field varies per row of the
+        // enclosing query, the others narrow the rules, and either side of the join can drive.
+        let mut statements: Vec<String> = (0..bound_columns.len())
+            .map(|i| {
                 let rest = bound_columns
                     .iter()
                     .enumerate()
@@ -177,29 +160,21 @@ impl Model {
                     .map(|(_, c)| c.as_str());
                 let index_columns = std::iter::once(bound_columns[i].as_str())
                     .chain(rest)
-                    .collect::<Vec<_>>()
                     .join(", ");
-                yield format!("CREATE INDEX ON {policy_leaf} ({index_columns})");
-            }
-            if bound_columns.len() > 1 {
-                let statistics_columns = bound_columns.join(", ");
-                yield format!("CREATE STATISTICS ON {statistics_columns} FROM {policy_leaf}");
-            }
-            // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.
-            for (gtype, _) in self.role_types() {
-                // Closure maintenance looks links up by member.
-                let role_leaf = self.rule_leaf_name(&gtype);
-                yield format!("CREATE INDEX ON {role_leaf} (v0, v1, v2)");
-                let closure_leaf = self.closure_leaf_name(&gtype);
-                yield format!("CREATE INDEX ON {closure_leaf} (member, dom, role)");
-                yield format!("CREATE INDEX ON {closure_leaf} (role, dom, member)");
-                yield format!("CREATE STATISTICS ON dom, member, role FROM {closure_leaf}");
-            }
+                format!("CREATE INDEX ON {policy_leaf} ({index_columns})")
+            })
+            .collect();
+        if bound_columns.len() > 1 {
+            let statistics_columns = bound_columns.join(", ");
+            statements.push(format!(
+                "CREATE STATISTICS ON {statistics_columns} FROM {policy_leaf}"
+            ));
         }
+        statements
     }
 
     /// A query listing the statements that drop the indexes and extended statistics
-    /// `create_index_sql_iter` made on the model's partitions; those inherited from
+    /// `create_suggested_index_sql_iter` made on the model's partitions; those inherited from
     /// pgcasbin.rule and pgcasbin.role_closure stay.
     pub fn drop_index_sql(&self) -> String {
         let leaves = format!(
@@ -239,5 +214,59 @@ impl Model {
                 WHERE member = $1 AND role = $2 AND dom IN ($3, $4)
             )"
         )
+    }
+}
+
+impl Bound<'_> {
+    /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
+    /// the rule side of a role call whose other side is a request field or literal.
+    fn bound_columns(&self, root: &Expr) -> Vec<String> {
+        let mut cols: Vec<usize> = vec![];
+        let mut add = |o: Option<Operand>| {
+            if let Some(Operand::P(i)) = o
+                && !cols.contains(&i)
+            {
+                cols.push(i);
+            }
+        };
+        let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
+        matcher::walk(root, &mut |e| {
+            if let Some((l, r)) = equality(e) {
+                let (l, r) = (self.resolve(l), self.resolve(r));
+                if request(&r) {
+                    add(l.clone());
+                }
+                if request(&l) {
+                    add(r);
+                }
+            }
+            if let Expr::Or(xs, _) = e
+                && let Some((col, values)) = self.any_of(xs)
+                && values.iter().any(|v| matches!(v, Operand::R(_)))
+            {
+                add(Some(col));
+            }
+            let role_args = match e {
+                Expr::FnCall(f, _)
+                    if f.op_token.is_none() && self.model.role(f.name.as_str()).is_some() =>
+                {
+                    Some(&f.args)
+                }
+                _ => None,
+            };
+            if let Some(args) = role_args {
+                let ops: Vec<Option<Operand>> =
+                    args.iter().take(2).map(|a| self.resolve(a)).collect();
+                let fixed =
+                    |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
+                if fixed(&ops[0]) {
+                    add(ops[1].clone());
+                }
+                if fixed(&ops[1]) {
+                    add(ops[0].clone());
+                }
+            }
+        });
+        cols.iter().map(|i| format!("v{i}")).collect()
     }
 }

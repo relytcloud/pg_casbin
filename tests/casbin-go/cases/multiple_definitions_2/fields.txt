@@ -1,0 +1,2 @@
+alice, bob, carol, reader
+/docs/a, /docs/secret, /x, doc1

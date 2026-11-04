@@ -1,6 +1,7 @@
 // Command casbin-go writes expected.csv for each case directory by enforcing every combination
 // of the values in fields.txt with casbin-go. An empty file named `wildcard` registers keyMatch
-// as the domain matching function of g, so role links in domain '*' apply in every domain.
+// as the domain matching function of g, so role links in domain '*' apply in every domain. A file
+// named `context` holding `r2, p2, e2, m2` enforces with that EnforceContext.
 package main
 
 import (
@@ -10,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/casbin/casbin/v2"
-	"github.com/casbin/casbin/v2/util"
+	"github.com/casbin/casbin/v3"
+	"github.com/casbin/casbin/v3/util"
 )
 
 func main() {
@@ -34,6 +35,11 @@ func run(dir string) error {
 			return err
 		}
 	}
+	var ctx []interface{}
+	if b, err := os.ReadFile(filepath.Join(dir, "context")); err == nil {
+		t := strings.Split(strings.TrimSpace(string(b)), ", ")
+		ctx = append(ctx, casbin.EnforceContext{RType: t[0], PType: t[1], EType: t[2], MType: t[3]})
+	}
 	fields, err := readFields(filepath.Join(dir, "fields.txt"))
 	if err != nil {
 		return err
@@ -44,9 +50,9 @@ func run(dir string) error {
 	}
 	defer out.Close()
 	for _, req := range product(fields) {
-		args := make([]interface{}, len(req))
-		for i, v := range req {
-			args[i] = v
+		args := append([]interface{}{}, ctx...)
+		for _, v := range req {
+			args = append(args, v)
 		}
 		ok, err := e.Enforce(args...)
 		if err != nil {

@@ -42,11 +42,9 @@ More examples are in `tests/pg_regress/sql/`.
 
 ## Known limitations
 
-`create_model` rejects models that use anything below with an error naming it.
+`create_model` rejects models that use anything below with an error naming it, except where noted.
 
-- **One request, policy, effect and matcher per model.** pg_casbin implements Casbin's default
-  enforce context (`r`, `p`, `e`, `m`). `r2`/`p2`/`e2`/`m2` and further policy types (`p2`,
-  `p3`, ...) would need enforce contexts and are rejected, even when no matcher uses them.
+- **At most 256 definitions per section** (`p` .. `p256`); Casbin has no limit.
 - **At most 6 fields per policy definition**, the `v0`..`v5` columns of Casbin's SQL adapters.
 - **Role definitions are `g = _, _` or `g = _, _, _`.** Conditional role links
   (`g = _, _, (_, _)`) and role-name matching functions (`AddNamedMatchingFunc`) are not
@@ -63,6 +61,11 @@ More examples are in `tests/pg_regress/sql/`.
 - **Request and rule values are text.** `pgcasbin.enforce` takes a `text[]`; comparing a field with
   a number literal is rejected.
 - **Effects** are Casbin's five built-ins; custom effectors are not supported.
+- **Priorities must be integers** to match casbin-go. casbin-go's priority sort treats a
+  non-integer `priority` (including empty) as less than every rule and every rule as less than
+  it, so where such a rule lands depends on load order and on `LoadPolicy` vs `AddPolicy`.
+  pg_casbin sorts an empty `priority` last, and a non-integer one makes `pgcasbin.enforce` fail
+  with an error.
 - **Rules are unique.** Adding a rule that already exists returns false (`add_policy`) instead
   of storing a duplicate.
 
@@ -75,9 +78,9 @@ where casbin-go leaves the result unspecified, pg_casbin behaves as follows.
   casbin-go. casbin-rs stops one link earlier on simple chains. The limit is applied when the
   role closure is built, so changing it requires dropping and re-creating the model.
 - **`priority(p.eft) || deny`:** the matching rule with the lowest integer `priority` decides,
-  as casbin-go orders rules. Ties keep insertion order. An empty `priority` sorts last, and a
-  non-integer one makes `pgcasbin.enforce` fail with an error; casbin-go's ordering is undefined in
-  both cases. casbin-rs ignores the priority field and uses load order.
+  as casbin-go orders rules; ties keep insertion order, as casbin-go keeps load order. Empty and
+  non-integer priorities are a known limitation (above). casbin-rs 2.20 ignores the priority field
+  and uses load order.
 - **`subjectPriority(p.eft) || deny`:** subjects are ordered by their level in role definition
   `g`, as in casbin-go (the domain comes from a policy field named `dom`). When a subject is
   reachable along several paths, the deepest level wins; casbin-go's result depends on map
@@ -87,6 +90,14 @@ where casbin-go leaves the result unspecified, pg_casbin behaves as follows.
   evaluated by casbin-rs's implementations; edge cases follow casbin-rs rather than casbin-go.
   Invalid patterns (a bad regular expression or network) raise an SQL error.
 - **`<`, `<=`, `>`, `>=` on text** compare bytes (`collate "C"`), like Go string comparison.
+- **Enforce contexts** (`r2`, `p2`, `e2`, `m2`, ...) follow casbin-go: a context names one
+  definition per section, the matcher reads only the context's `r` and `p`, and the effect takes
+  `eft` from the context's policy definition. casbin-rs only reads a field named `eft` of `p`,
+  so it treats every matching `p2` rule as allow. A context naming a missing definition, or one
+  whose `r` and `p` the matcher does not read, is an error; casbin-go reports a recovered panic.
+- **A matcher that does not mention the context's policy definition** (no `p.`, or `p2.` for
+  `p2`) is evaluated once against an empty rule, as in casbin-go, so the rules' `eft` values do
+  not count. casbin-rs evaluates it once per rule.
 - **NULL request fields:** `pgcasbin.enforce` returns false when any request field is NULL.
 - **Consistency:** rules are ordinary rows, so a check sees exactly the rules visible to its
   transaction, including that transaction's own changes. There is no in-memory policy that must

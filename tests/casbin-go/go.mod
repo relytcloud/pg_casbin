@@ -2,7 +2,7 @@ module pgcasbin/casbin-go
 
 go 1.26.5
 
-require github.com/casbin/casbin/v2 v2.135.0
+require github.com/casbin/casbin/v3 v3.10.0
 
 require (
 	github.com/bmatcuk/doublestar/v4 v4.6.1 // indirect

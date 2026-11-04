@@ -33,15 +33,16 @@ e = some(where (p.eft == permit))
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
 
--- One policy type per model, like Casbin's default enforce context.
+-- Effects are compared as written, like Casbin's effectors: e2 still reads p.eft.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
 p = sub, obj, act
-p2 = sub, obj
+p2 = sub, obj, eft
 [policy_effect]
 e = some(where (p.eft == allow))
+e2 = some(where (p2.eft == allow))
 [matchers]
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');

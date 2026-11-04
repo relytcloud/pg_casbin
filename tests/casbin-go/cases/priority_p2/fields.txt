@@ -1,0 +1,4 @@
+alice, bob, carol
+t1, t2
+/data/a, /data/secret
+read, write

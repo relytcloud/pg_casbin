@@ -61,7 +61,7 @@ A model is Casbin `.conf` text registered under a name (up to 32 lowercase lette
 
 Supported model features:
 
-- One request, policy, effect and matcher (`r`, `p`, `e`, `m`), at most 6 policy fields.
+- Several requests, policies, effects and matchers (`r`, `r2`, ..., `m`, `m2`, ...), chosen per `enforce` call (see Enforce contexts); at most 6 fields per policy.
 - Role definitions `g = _, _`, and `g = _, _, _` with a domain; several of them (`g`, `g2`, ...).
 - Matchers in casbin-rs syntax: `&&`, `||`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `x in ["a", "b"]`, role calls, and the matching functions below.
 - Casbin's five built-in effects, including `priority(p.eft) || deny` and `subjectPriority(p.eft) || deny`.
@@ -72,7 +72,6 @@ Supported model features:
 | Not supported                                | Instead                                            |
 |----------------------------------------------|----------------------------------------------------|
 | `r.act in ("read", "write")`, `=~`           | `r.act in ["read", "write"]`, `regexMatch(a, b)`   |
-| `r2`, `p2`, `e2`, `m2`                       | one model per request shape                        |
 | ABAC (`r.sub.Owner`), `eval()`               | store attributes as rule fields, or filter in SQL  |
 | custom functions, conditional role links     | filter in SQL next to `enforce`                    |
 | comparing a field with a number (`p.n > 3`)  | all values are text; compare text                  |
@@ -82,7 +81,7 @@ Supported model features:
 `enforce(request, model)` returns whether the model allows the request.
 
 - Use it in `WHERE` or `JOIN ... ON` with request fields taken from columns, to filter rows by permission in the same query (top-k vector search, pagination, joins with other tables).
-- With a literal model name, the planner inlines it into joins with the rule tables. A model name passed as a bind parameter or variable still gives correct results, but runs per row and raises a NOTICE saying so. Check with `explain`: no `Filter: pgcasbin.enforce(...)` should remain.
+- With a literal model name (and literal context arguments), the planner inlines it into joins with the rule tables. A model name passed as a bind parameter or variable still gives correct results, but runs per row and raises a NOTICE saying so. Check with `explain`: no `Filter: pgcasbin.enforce(...)` should remain.
 - A NULL request field gives false.
 - No privileges are needed.
 
@@ -92,6 +91,22 @@ select id from documents d
 where pgcasbin.enforce(array[$1, d.id, 'read'], model => 'my_model')
 order by d.embedding <=> $2
 limit 10;
+```
+
+## Enforce contexts
+
+A model may define several of each section, numbered as in Casbin: `r`, `r2`, `r3`, ... (no `r1`). Like Casbin's `EnforceContext`, `enforce(request, model, context, r, p, e, m)` checks a request with one definition of each:
+
+- `context => '2'` uses `r2`, `p2`, `e2` and `m2`, as `NewEnforceContext("2")` does. The default `''` uses `r`, `p`, `e`, `m`.
+- `r`, `p`, `e`, `m` name one definition instead: `enforce(req, 'my_model', '2', e => 'e')` uses `r2`, `p2`, `e`, `m2`.
+- A matcher reads only the fields of the context's `r` and `p`; using it in another context is an error, as in Casbin. Role definitions (`g`, `g2`, ...) can be called from any matcher.
+- Effects are written with `p.eft` whatever the policy definition, and take `eft` from the context's policy definition.
+- A matcher that does not mention the context's policy definition is evaluated once, against an empty rule, as in Casbin.
+- Rules of `p2`, `p3`, ... are added with `ptype => 'p2'`.
+
+```sql
+select pgcasbin.add_policy(array['reader', '/docs/*'], 'p2', 'my_model');
+select pgcasbin.enforce(array['alice', '/docs/a'], 'my_model', '2');
 ```
 
 ## Policy management
@@ -136,7 +151,7 @@ Rules are rows in `pgcasbin.rule`, partitioned per model as `pgcasbin.rule_<mode
 - Direct `insert`, `update`, `delete` and `copy` on `pgcasbin.rule_<model>` are allowed (for bulk loads or a Casbin adapter); triggers keep role hierarchies current.
 - Rule changes are transactional: a check sees exactly the rules visible to its transaction. There is no cache to reload.
 - Every change sends `NOTIFY casbin_policy, '<model>'`, for applications that also run Casbin enforcers and need to reload them.
-- Answers match casbin-go except: roles are followed at most `max_hierarchy_level` links deep (default 10); `priority` ties keep insertion order and a non-integer priority is an error; matching functions follow casbin-rs on edge cases; `<`, `<=`, `>`, `>=` compare bytes.
+- Answers match casbin-go except: roles are followed at most `max_hierarchy_level` links deep (default 10); `priority` must be an integer (empty sorts last, other text is an error; casbin-go's order is then undefined); matching functions follow casbin-rs on edge cases; `<`, `<=`, `>`, `>=` compare bytes.
 
 ## Common mistakes
 

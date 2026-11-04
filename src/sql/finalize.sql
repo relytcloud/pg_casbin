@@ -63,8 +63,8 @@ comment on function @extschema@.drop_model(text) is
 comment on function @extschema@.refresh_model(text) is
 'refresh_model(model): recompiles a model from its stored conf with the installed pg_casbin, re-creates its indexes and rebuilds its role closures; rules are kept. Run by extension upgrades. Superuser or granted.';
 
-comment on function @extschema@.enforce(text[], text) is
-'enforce(request text[], model => ''default'') returns bool: true if the model allows the request, given in request_definition order: enforce(array[''alice'', d.id, ''read''], ''docs''). False if any request field is NULL; an error if the field count differs from r = .... With a literal model name, the planner inlines it into joins with the rule tables; otherwise it runs per row and a NOTICE says so.';
+comment on function @extschema@.enforce(text[], text, text, text, text, text, text) is
+'enforce(request text[], model => ''default'', context => '''', r, p, e, m => '''') returns bool: true if the model allows the request, given in request_definition order: enforce(array[''alice'', d.id, ''read''], ''docs''). Like Casbin''s enforce contexts, the request is checked with definitions r<context>, p<context>, e<context> and m<context>; r, p, e or m name one of them instead: enforce(req, ''docs'', ''2'', e => ''e''). False if any argument is NULL; an error if the field count differs from the request definition, a definition does not exist, or the matcher reads fields of definitions outside the context. With literal model and context arguments, the planner inlines it into joins with the rule tables; otherwise it runs per row and a NOTICE says so.';
 
 comment on function @extschema@.add_policy(text[], text, text) is
 'add_policy(rule text[], ptype => ''p'', model => ''default''): Casbin AddPolicy. Fields in policy_definition order; missing trailing fields are ''''. False if the rule already exists. Superuser or granted.';

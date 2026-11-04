@@ -1,0 +1,152 @@
+-- Several request, policy, effect and matcher definitions; an enforce context picks one of each,
+-- as Casbin's EnforceContext does.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+r2 = sub, obj
+[policy_definition]
+p = sub, obj, act
+p2 = sub, obj, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+e2 = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+m2 = g(r2.sub, p2.sub) && keyMatch(r2.obj, p2.obj)
+$$, 'ctx');
+ create_model 
+--------------
+ 
+(1 row)
+
+select pgcasbin.add_policies(array[
+  array['reader', 'doc1', 'read'],
+  array['writer', 'doc1', 'write']], model => 'ctx');
+ add_policies 
+--------------
+ t
+(1 row)
+
+-- p2 rules: the rule type is the second argument.
+select pgcasbin.add_policies(array[
+  array['reader', '/docs/*', 'allow'],
+  array['alice', '/docs/secret', 'deny']], 'p2', 'ctx');
+ add_policies 
+--------------
+ t
+(1 row)
+
+select pgcasbin.add_roles(array[
+  array['alice', 'reader'],
+  array['bob', 'reader']], model => 'ctx');
+ add_roles 
+-----------
+ t
+(1 row)
+
+-- The default context r, p, e, m.
+select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'ctx');
+ enforce 
+---------
+ t
+(1 row)
+
+-- Context '2' is r2, p2, e2, m2: alice's deny rule overrides the role's allow.
+select s.sub, pgcasbin.enforce(array[s.sub, '/docs/secret'], 'ctx', '2')
+from (values ('alice'), ('bob')) s(sub);
+  sub  | enforce 
+-------+---------
+ alice | f
+ bob   | t
+(2 rows)
+
+-- r, p, e, m name single definitions: with e, any allow wins.
+select pgcasbin.enforce(array['alice', '/docs/secret'], 'ctx', '2', e => 'e');
+ enforce 
+---------
+ t
+(1 row)
+
+select pgcasbin.enforce(array['alice', '/docs/secret'], 'ctx', r => 'r2', p => 'p2', m => 'm2');
+ enforce 
+---------
+ t
+(1 row)
+
+-- Inlined like the default context, over the p2 rules.
+create table ctx_docs (path text primary key);
+insert into ctx_docs values ('/docs/a'), ('/docs/secret'), ('/x');
+explain (costs off)
+select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
+                                                                                          QUERY PLAN                                                                                          
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop Anti Join
+   Join Filter: ((d.path = rule_ctx__p2_1.v1) OR ((strpos(rule_ctx__p2_1.v1, '*'::text) > 0) AND starts_with(d.path, "left"(rule_ctx__p2_1.v1, (strpos(rule_ctx__p2_1.v1, '*'::text) - 1)))))
+   InitPlan 1
+     ->  Append
+           ->  Result
+           ->  Index Only Scan using role_closure_ctx__g_member_dom_role_idx on role_closure_ctx__g c
+                 Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
+   InitPlan 2
+     ->  Append
+           ->  Result
+           ->  Index Only Scan using role_closure_ctx__g_member_dom_role_idx on role_closure_ctx__g c_1
+                 Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
+   ->  Nested Loop Semi Join
+         Join Filter: ((d.path = rule_ctx__p2.v1) OR ((strpos(rule_ctx__p2.v1, '*'::text) > 0) AND starts_with(d.path, "left"(rule_ctx__p2.v1, (strpos(rule_ctx__p2.v1, '*'::text) - 1)))))
+         ->  Seq Scan on ctx_docs d
+         ->  Materialize
+               ->  Append
+                     ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2
+                           Index Cond: ((v0 = ANY ((InitPlan 1).col1)) AND (v2 = 'allow'::text))
+                     ->  Subquery Scan on "*SELECT* 2"
+                           ->  Result
+                                 One-Time Filter: ((NOT (InitPlan 3).col1) AND (''::text = ANY ((InitPlan 1).col1)))
+                                 InitPlan 3
+                                   ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_2
+   ->  Materialize
+         ->  Append
+               ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 rule_ctx__p2_1
+                     Index Cond: ((v0 = ANY ((InitPlan 2).col1)) AND (v2 = 'deny'::text))
+               ->  Subquery Scan on "*SELECT* 2_1"
+                     ->  Result
+                           One-Time Filter: false
+(31 rows)
+
+select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
+  path   
+---------
+ /docs/a
+(1 row)
+
+-- A context argument that is not a constant runs per row.
+set client_min_messages = notice;
+select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '' || '2');
+NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the context arguments are not text constants
+  path   
+---------
+ /docs/a
+(1 row)
+
+reset client_min_messages;
+-- Definitions must exist, and the matcher may read only the context's r and p.
+select pgcasbin.enforce(array['alice', '/docs/a'], 'ctx', '3');
+ERROR:  model "ctx" has no definition "r3"
+select pgcasbin.enforce(array['alice', '/docs/a'], 'ctx', e => 'e1');
+ERROR:  model "ctx" has no definition "e1"
+select pgcasbin.enforce(array['alice', '/docs/a'], 'ctx', '2', m => 'm');
+ERROR:  matcher of model "ctx" reads r.sub, which enforce context (r2, p2, e2, m) does not bind
+select pgcasbin.enforce(array['alice', '/docs/a', 'read'], 'ctx', p => 'p2');
+ERROR:  matcher of model "ctx" reads p.sub, which enforce context (r, p2, e, m) does not bind
+-- The request has the fields of the context's request definition.
+select pgcasbin.enforce(array['alice', '/docs/a', 'read'], 'ctx', '2');
+ERROR:  model "ctx" expects 2 request fields, got 3
+drop table ctx_docs;
+select pgcasbin.drop_model('ctx');
+ drop_model 
+------------
+ 
+(1 row)
+

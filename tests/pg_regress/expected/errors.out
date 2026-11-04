@@ -33,19 +33,20 @@ e = some(where (p.eft == permit))
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
 ERROR:  cannot compile model "bad": policy effect some(where (p.eft == permit)) is not supported
--- One policy type per model, like Casbin's default enforce context.
+-- Effects are compared as written, like Casbin's effectors: e2 still reads p.eft.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
 [policy_definition]
 p = sub, obj, act
-p2 = sub, obj
+p2 = sub, obj, eft
 [policy_effect]
 e = some(where (p.eft == allow))
+e2 = some(where (p2.eft == allow))
 [matchers]
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
-ERROR:  cannot compile model "bad": only a single "p" definition is supported
+ERROR:  cannot compile model "bad": policy effect some(where (p2.eft == allow)) is not supported
 -- Model names become part of table names.
 select pgcasbin.create_model('', 'Bad-Name');
 ERROR:  invalid model name "Bad-Name": use at most 32 lowercase letters, digits and single underscores, starting with a letter

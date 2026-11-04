@@ -6,7 +6,7 @@ use pgrx::prelude::*;
 #[pg_schema]
 mod tests {
     use casbin::function_map::key_match;
-    use casbin::{CoreApi, DefaultModel, Enforcer, StringAdapter};
+    use casbin::{CoreApi, DefaultModel, EnforceContext, Enforcer, StringAdapter};
     use pgrx::prelude::*;
 
     const ACL: &str = "
@@ -96,9 +96,14 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
     /// pgcasbin.enforce both inlined by the planner hook (constant model) and run as the C function
     /// (non-constant model); the two must agree.
     fn pg_enforce(model: &str, req: &[&str]) -> bool {
+        pg_enforce_in(model, "", req)
+    }
+
+    /// `pg_enforce` in enforce context `ctx`, given as SQL arguments: `, '2'` or `, r => 'r2'`.
+    fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
         let req: Vec<Option<&str>> = req.iter().map(|v| Some(*v)).collect();
         let (inlined, called) = Spi::get_two::<bool, bool>(&format!(
-            "select pgcasbin.enforce({a}, '{model}'), pgcasbin.enforce({a}, '{model}' || '')",
+            "select pgcasbin.enforce({a}, '{model}'{ctx}), pgcasbin.enforce({a}, '{model}' || ''{ctx})",
             a = array(&req)
         ))
         .unwrap();
@@ -280,10 +285,17 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
             let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
             let wildcard = dir.join("wildcard").exists().then_some("*");
             setup_with(&name, &read("model.conf"), &read("policy.csv"), wildcard);
+            let ctx = std::fs::read_to_string(dir.join("context")).map_or(String::new(), |c| {
+                let names: Vec<&str> = c.trim().split(", ").collect();
+                format!(
+                    ", r => '{}', p => '{}', e => '{}', m => '{}'",
+                    names[0], names[1], names[2], names[3]
+                )
+            });
             for line in read("expected.csv").lines() {
                 let mut req: Vec<&str> = line.split(", ").collect();
                 let want = req.pop() == Some("true");
-                if pg_enforce(&name, &req) != want {
+                if pg_enforce_in(&name, &ctx, &req) != want {
                     failures.push(format!("{case}: {line}"));
                 }
             }
@@ -292,6 +304,116 @@ m = r.sub == p.sub && (keyMatch3(r.obj, p.obj) || keyMatch4(r.obj, p.obj) || key
             failures.is_empty(),
             "casbin-go disagrees on:\n{}",
             failures.join("\n")
+        );
+    }
+
+    const MULTIPLE: &str = "
+[request_definition]
+r = sub, obj, act
+r2 = sub, obj
+[policy_definition]
+p = sub, obj, act
+p2 = sub, obj
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+e2 = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+m2 = g(r2.sub, p2.sub) && keyMatch(r2.obj, p2.obj)
+m3 = r.sub == \"root\" || r.act == \"list\"
+";
+
+    /// Each enforce context, named by pgcasbin.enforce's arguments and by casbin-rs's
+    /// EnforceContext, answers like casbin-rs.
+    #[pg_test]
+    fn enforce_contexts_match_casbin_rs() {
+        let policy = "p, reader, doc1, read\np, alice, doc2, write\n\
+                      p2, reader, /docs/*\np2, bob, /x\n\
+                      g, alice, reader\ng, bob, reader";
+        setup("multi", MULTIPLE, policy);
+        let e = casbin(MULTIPLE, policy, false);
+        let subs: &[&str] = &["alice", "bob", "root", "reader"];
+        let objs: &[&str] = &["doc1", "doc2", "/docs/a", "/x"];
+        let acts: &[&str] = &["read", "write", "list"];
+        for (args, [r, p, ef, m]) in [
+            ("", ["r", "p", "e", "m"]),
+            (", '2'", ["r2", "p2", "e2", "m2"]),
+            (", context => '2', e => 'e'", ["r2", "p2", "e", "m2"]),
+            (", m => 'm3'", ["r", "p", "e", "m3"]),
+            (", p => 'p2', m => 'm3'", ["r", "p2", "e", "m3"]),
+            (", e => 'e2', m => 'm3'", ["r", "p", "e2", "m3"]),
+        ] {
+            let domains: &[&[&str]] = if r == "r2" {
+                &[subs, objs]
+            } else {
+                &[subs, objs, acts]
+            };
+            for req in cartesian(domains) {
+                let ctx = EnforceContext {
+                    r_type: r.into(),
+                    p_type: p.into(),
+                    e_type: ef.into(),
+                    m_type: m.into(),
+                };
+                let want = e
+                    .enforce_with_context(
+                        ctx,
+                        req.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                assert_eq!(pg_enforce_in("multi", args, &req), want, "{args}: {req:?}");
+            }
+        }
+    }
+
+    /// casbin-go takes the effect of a rule from the eft field of the context's policy definition;
+    /// casbin-rs only reads a field named eft of policy definition p.
+    #[pg_test]
+    fn eft_of_the_context_policy_definition_decides() {
+        let conf = MULTIPLE.replace("p2 = sub, obj", "p2 = sub, obj, eft");
+        setup("multi_eft", &conf, "p2, bob, /x, deny\np2, bob, /*, allow");
+        let pg = |obj: &str| pg_enforce_in("multi_eft", ", '2'", &["bob", obj]);
+        assert!(!pg("/x"));
+        assert!(pg("/y"));
+    }
+
+    #[pg_test]
+    fn enforce_context_errors() {
+        setup("ctx_err", MULTIPLE, "");
+        let err = |args: &str| {
+            let sql = format!("select pgcasbin.enforce(array['a', 'b'], 'ctx_err'{args})");
+            PgTryBuilder::new(|| {
+                Spi::get_one::<bool>(&sql).unwrap();
+                String::new()
+            })
+            .catch_others(|e| match e {
+                pg_sys::panic::CaughtError::PostgresError(e) => e.message().to_owned(),
+                _ => "other".into(),
+            })
+            .execute()
+        };
+        assert_eq!(err(", '3'"), "model \"ctx_err\" has no definition \"r3\"");
+        assert_eq!(
+            err(", r => 'p2'"),
+            "model \"ctx_err\" has no definition \"p2\""
+        );
+        assert_eq!(
+            err(", r => 'r2'"),
+            "matcher of model \"ctx_err\" reads r.sub, which enforce context (r2, p, e, m) does not bind"
+        );
+        assert_eq!(err(""), "model \"ctx_err\" expects 3 request fields, got 2");
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "select pgcasbin.enforce(array['a', 'b'], 'ctx_err', null), \
+                 pgcasbin.enforce(array['a', 'b'], 'ctx_err', m => null)"
+            ),
+            Ok(Some(false))
+        );
+        assert!(
+            Spi::get_one::<bool>("select pgcasbin.enforce(array['root', 'b'], 'ctx_err', '2')")
+                .is_ok()
         );
     }
 
@@ -976,7 +1098,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         Spi::run(
             "alter extension pg_casbin drop function pgcasbin.enforce; \
              drop function pgcasbin.enforce; \
-             create function pgcasbin.enforce(text[], text default 'default') returns bool \
+             create function pgcasbin.enforce(text[], text default 'default', text default '', \
+             text default '', text default '', text default '', text default '') returns bool \
              stable language c as '$libdir/pg_casbin', 'enforce_wrapper'",
         )
         .unwrap();
@@ -1103,26 +1226,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         }
     }
 
-    fn is_extra_ptype(name: &str) -> bool {
-        name.trim()
-            .strip_prefix('p')
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-    }
-
     fn replay_sample(name: &str, conf: &str, dump: &str) {
-        // pg_casbin enforces Casbin's default context only: drop p2, p3, ... definitions and rules.
-        let conf: String = conf
-            .lines()
-            .filter(|l| !is_extra_ptype(l.split('=').next().unwrap_or("")))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let conf = conf.as_str();
-        let rows: Vec<Vec<String>> = dump
-            .lines()
-            .skip(1)
-            .filter_map(parse_csv_line)
-            .filter(|r| !is_extra_ptype(&r[1]))
-            .collect();
+        let rows: Vec<Vec<String>> = dump.lines().skip(1).filter_map(parse_csv_line).collect();
         Spi::run(&format!(
             "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')"
         ))

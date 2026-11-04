@@ -2,22 +2,32 @@
 //! one rule row `p`, combined over the p rules by the policy effect.
 
 use crate::EXTSCHEMA;
-use crate::model::{Effect, Model, rule_columns};
+use crate::model::{Context, Effect, Matcher, Model, key, rule_columns};
 use crate::pg::Quote;
 use pgrx::FromDatum;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
-/// `pgcasbin.enforce(request text[], model text default 'default') returns bool`.
+/// `pgcasbin.enforce(request text[], model text default 'default', context text default '',
+/// r text default '', p text default '', e text default '', m text default '') returns bool`.
+/// Like Casbin's `NewEnforceContext(context)`, the request is checked with definitions
+/// `r{context}`, `p{context}`, `e{context}`, `m{context}`; `r` .. `m` name one of them instead.
 ///
 /// Planner hook should rewrite this UDF to inline SQL. But we leave this per-row implementation as fallback.
 #[pg_extern(stable, parallel_safe, cost = 1000)]
 fn enforce(
     request: Option<Array<&str>>,
     model: default!(Option<&str>, "'default'"),
+    context: default!(Option<&str>, "''"),
+    r: default!(Option<&str>, "''"),
+    p: default!(Option<&str>, "''"),
+    e: default!(Option<&str>, "''"),
+    m: default!(Option<&str>, "''"),
 ) -> Result<bool, crate::Error> {
-    let (Some(request), Some(model)) = (request, model) else {
+    let (Some(request), Some(model), Some(context), Some(r), Some(p), Some(e), Some(m)) =
+        (request, model, context, r, p, e, m)
+    else {
         return Ok(false);
     };
     let array = request.into_array_type();
@@ -35,14 +45,16 @@ fn enforce(
     };
     let vals: Vec<&str> = values.iter().map(String::as_str).collect();
     crate::pg::privileged(|| {
-        let m = Model::new_from_cached(model)?
+        let c = Model::new_from_cached(model)?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        (vals.len() == m.request.len()).ok_or_else(|| crate::Error::RequestFields {
+        let ctx = c.context(context, [r, p, e, m])?;
+        let expected = c.requests[usize::from(ctx.r)].len();
+        (vals.len() == expected).ok_or_else(|| crate::Error::RequestFields {
             model: model.to_owned(),
-            expected: m.request.len(),
+            expected,
             got: vals.len(),
         })?;
-        m.enforce(&vals)
+        c.enforce(ctx, &vals)
     })
 }
 
@@ -163,24 +175,26 @@ impl Sql {
 
 /// Matcher syntax that deparses to SQL over one rule row `p`, with request fields bound to $1..$n.
 trait Deparse {
-    fn deparse(&self, m: &Model) -> Result<Sql, Error>;
+    fn deparse(&self, m: &Bound) -> Result<Sql, Error>;
 }
 
-impl Model {
+/// A model with the r and p definitions whose fields a matcher reads.
+pub(crate) struct Bound<'a> {
+    pub model: &'a Model,
+    pub r: Option<u8>,
+    pub p: Option<u8>,
+}
+
+impl Bound<'_> {
     /// Resolves `e` to the request field, rule field or literal it names, if any.
     pub(crate) fn resolve(&self, e: &Expr) -> Option<Operand> {
-        let field = |prefix: &str, name: &str, fields: &[String]| {
-            name.strip_prefix(prefix)
-                .and_then(|f| fields.iter().position(|x| x == f))
-        };
         match e {
             Expr::StringConstant(s, _) => Some(Operand::Lit(s.to_string())),
-            Expr::Variable(v, _, _) => {
-                let name = v.1.as_str();
-                field("r_", name, &self.request)
-                    .map(Operand::R)
-                    .or_else(|| field("p_", name, &self.policy).map(Operand::P))
-            }
+            Expr::Variable(v, _, _) => match self.model.field_of(v.1.as_str())? {
+                ('r', i, j) if Some(i) == self.r => Some(Operand::R(j)),
+                ('p', i, j) if Some(i) == self.p => Some(Operand::P(j)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -212,7 +226,7 @@ impl Model {
 }
 
 impl Deparse for Operand {
-    fn deparse(&self, _: &Model) -> Result<Sql, Error> {
+    fn deparse(&self, _: &Bound) -> Result<Sql, Error> {
         let sql = match self {
             Operand::R(i) => format!("${}", i + 1),
             Operand::P(i) => format!("p.v{i}"),
@@ -223,7 +237,7 @@ impl Deparse for Operand {
 }
 
 impl Deparse for Expr {
-    fn deparse(&self, m: &Model) -> Result<Sql, Error> {
+    fn deparse(&self, m: &Bound) -> Result<Sql, Error> {
         match self {
             Expr::Or(xs, _) if let Some((col, values)) = m.any_of(xs) => {
                 let values = values
@@ -263,7 +277,7 @@ impl Deparse for Expr {
 }
 
 impl Deparse for FnCallExpr {
-    fn deparse(&self, m: &Model) -> Result<Sql, Error> {
+    fn deparse(&self, m: &Bound) -> Result<Sql, Error> {
         let (name, args) = (self.name.as_str(), &self.args[..]);
         let text = |i: usize| args[i].deparse(m).and_then(Sql::into_text);
 
@@ -299,7 +313,7 @@ impl Deparse for FnCallExpr {
         }
 
         // g(member, role) through the role closure
-        if let Some(arity) = m.role(name).map(|r| r.fields().len()) {
+        if let Some(arity) = m.model.role(name).map(|r| r.fields().len()) {
             let g = name;
             if args.len() != arity {
                 return Err(Error::RoleArity {
@@ -310,9 +324,9 @@ impl Deparse for FnCallExpr {
             }
             let (member, role) = (text(0)?, text(1)?);
             let dom = if arity == 3 { Some(text(2)?) } else { None };
-            let closure = m.closure_leaf_name(g);
+            let closure = m.model.closure_leaf_name(g);
             let d = dom.as_deref().unwrap_or("''");
-            let dom = match m.wildcard(g) {
+            let dom = match m.model.wildcard(g) {
                 Some(w) => format!("c.dom in ({d}, {})", w.quoted()),
                 None => format!("c.dom = {d}"),
             };
@@ -435,41 +449,68 @@ impl Unescape for str {
 }
 
 impl Model {
-    /// Decides a request (fields $1..$n, none NULL) with the prepared `check_sql`.
-    fn enforce(&self, request: &[&str]) -> Result<bool, crate::Error> {
+    /// Decides a request (fields $1..$n, none NULL) with the prepared check of `ctx`.
+    fn enforce(&self, ctx: Context, request: &[&str]) -> Result<bool, crate::Error> {
         Spi::connect(|client| {
-            let statement = self.prepared_check.get_or_try_init(|| {
-                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); self.request.len()];
-                Ok::<_, pgrx::spi::Error>(client.prepare(self.check_sql.as_str(), &types)?.keep())
-            })?;
+            let prepared = self.prepared_checks.borrow().get(&ctx).cloned();
+            let statement = if let Some(s) = prepared {
+                s
+            } else {
+                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
+                let sql = self.check(ctx);
+                let s = std::rc::Rc::new(client.prepare(sql, &types)?.keep());
+                self.prepared_checks.borrow_mut().insert(ctx, s.clone());
+                s
+            };
             let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
             let allowed = client
-                .select(statement, Some(1), &args)?
+                .select(&*statement, Some(1), &args)?
                 .first()
                 .get_one::<bool>()?;
             Ok(allowed.unwrap_or(false))
         })
     }
 
-    /// `select <decision>` for request fields $1..$n: what pgcasbin.enforce() runs, and what the
-    /// planner hook inlines in its place.
-    pub(crate) fn compile_check_sql(&self) -> Result<String, Error> {
-        let matched = parse(&self.matcher)?.deparse(self)?.into_bool()?;
-        // The p rules, or a single all-empty allow rule when there are none: with no p rules
-        // casbin-rs evaluates the matcher once against an empty rule.
-        let p = self.rule_leaf_name("p");
-        let eft = self.policy.iter().position(|f| f == "eft");
-        let rows = format!(
-            "(select id, {} from {p} union all select null::bigint, {} where not exists (select 1 from {p})) p",
-            rule_columns(", ", |i| format!("v{i}")),
+    /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
+    /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
+    /// the planner hook inlines in its place.
+    pub(crate) fn compile_check_sql(
+        &self,
+        m: &Matcher,
+        effect: Effect,
+        rules: Option<u8>,
+    ) -> Result<String, Error> {
+        let bound = Bound {
+            model: self,
+            r: m.r,
+            p: m.p,
+        };
+        let matched = parse(&m.expr)?.deparse(&bound)?.into_bool()?;
+        // Without rules, casbin-go evaluates the matcher once against an empty rule, as it does
+        // when there are no rules: a single all-empty allow rule.
+        let no_fields = vec![];
+        let policy = rules.map_or(&no_fields, |p| &self.policies[usize::from(p)]);
+        let eft = policy.iter().position(|f| f == "eft");
+        let empty = format!(
+            "select null::bigint, {}",
             rule_columns(", ", |i| if Some(i) == eft {
                 "'allow'".into()
             } else {
                 "''".into()
-            }),
+            })
         );
+        let columns = rule_columns(", ", |i| format!("v{i}"));
+        let rows = match rules {
+            Some(rules) => {
+                let p = self.rule_leaf_name(&key("p", rules));
+                format!(
+                    "(select id, {columns} from {p} union all {empty} where not exists (select 1 from {p})) p"
+                )
+            }
+            None => format!("({empty}) p(id, {columns})"),
+        };
         let field = |name: &str| {
-            self.policy
+            policy
                 .iter()
                 .position(|f| f == name)
                 .map(|i| format!("p.v{i}"))
@@ -481,7 +522,7 @@ impl Model {
             ),
             None => format!("exists (select 1 from {rows} where {matched})"),
         };
-        let decision = match (self.effect, field("eft")) {
+        let decision = match (effect, field("eft")) {
             (Effect::DenyOverride, Some(_)) => format!("not {}", matching("deny")),
             (Effect::DenyOverride, None) => "true".into(),
             (Effect::AllowAndNotDeny, Some(_)) => {
@@ -492,7 +533,7 @@ impl Model {
                 if let Some(pr) = field("priority") {
                     keys.push(format!("nullif({pr}, '')::int nulls last"));
                 }
-                if self.effect == Effect::SubjectPriority {
+                if effect == Effect::SubjectPriority {
                     let dom = field("dom").unwrap_or_else(|| "''".into());
                     keys.push(format!(
                         "coalesce((select l.level from {EXTSCHEMA}.subject_level l \

@@ -1,0 +1,3 @@
+p, root, x, deny
+p, alice, x, allow
+p2, root, public, deny

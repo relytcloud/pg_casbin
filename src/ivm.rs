@@ -116,7 +116,7 @@ pub(crate) fn refresh(
             }
         }
     }
-    if g_changed && c.effect == Effect::SubjectPriority {
+    if g_changed && c.effects.contains(&Effect::SubjectPriority) {
         for sql in c.subject_levels_sql_iter() {
             client.update(sql.as_str(), None, &[])?;
         }
@@ -202,7 +202,7 @@ fn lock_closure(
             return Ok(true);
         }
     }
-    if gtype == "g" && c.effect == Effect::SubjectPriority {
+    if gtype == "g" && c.effects.contains(&Effect::SubjectPriority) {
         whole_table();
         return Ok(false);
     }

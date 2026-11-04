@@ -6,7 +6,6 @@
 //! literal, not a setting, so cached plans compiled against it cannot go stale.
 
 #![feature(gen_blocks)]
-#![feature(once_cell_try)]
 // Unsafe fns are thin FFI wrappers; their bodies stay unsafe as in edition 2021.
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -74,6 +73,16 @@ enum Error {
         model: String,
         expected: usize,
         got: usize,
+    },
+    #[error("model \"{model}\" has no definition \"{name}\"")]
+    UnknownDefinition { model: String, name: String },
+    #[error(
+        "matcher of model \"{model}\" reads {field}, which enforce context ({context}) does not bind"
+    )]
+    UnboundMatcherField {
+        model: String,
+        context: String,
+        field: String,
     },
     #[error("model \"{model}\" has no rule type \"{ptype}\"")]
     UnknownRuleType { model: String, ptype: String },

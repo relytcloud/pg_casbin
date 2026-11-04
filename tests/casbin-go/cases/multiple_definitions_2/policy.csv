@@ -1,0 +1,9 @@
+p, reader, doc1, read
+p, writer, doc1, write
+p, alice, doc2, read
+p2, reader, /docs/*, allow
+p2, alice, /docs/secret, deny
+p2, bob, /x, allow
+g, alice, reader
+g, bob, writer
+g, bob, reader

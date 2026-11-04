@@ -1,0 +1,3 @@
+alice, bob, carol, reader
+doc1, doc2, /docs/a
+read, write

@@ -1,0 +1,9 @@
+root, x, true
+root, public, true
+root, y, true
+alice, x, false
+alice, public, true
+alice, y, false
+bob, x, false
+bob, public, true
+bob, y, false

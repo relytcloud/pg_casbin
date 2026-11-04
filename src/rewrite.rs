@@ -1,12 +1,12 @@
 //! Planner hook to rewrite pgcasbin functions into plain SQL that the planner can optimize.
 //!
 //! Current rewrite passes:
-//! - `pgcasbin.enforce(request, model)`
+//! - `pgcasbin.enforce(request, model, context, r, p, e, m)`
 //! - `pgcasbin.get_policy`/`pgcasbin.get_role`
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::model::Model;
+use crate::model::{Context, Model};
 use crate::pg::{OkOrPgError, Quote, UnwrapOrPgError, is_node, text_const};
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
@@ -81,7 +81,10 @@ unsafe fn functions() -> Functions {
     };
     let text = pg_sys::TEXTOID;
     let functions = Functions {
-        enforce: lookup("enforce", &[pg_sys::TEXTARRAYOID, text]),
+        enforce: lookup(
+            "enforce",
+            &[pg_sys::TEXTARRAYOID, text, text, text, text, text, text],
+        ),
         get_policy: lookup("get_policy", &[text, text]),
         get_role: lookup("get_role", &[text, text]),
     };
@@ -182,8 +185,12 @@ unsafe fn is_enforce(call: *mut pg_sys::FuncExpr) -> bool {
 enum NotInlined {
     #[error("the model argument is not a text constant")]
     ModelNotConstant,
+    #[error("the context arguments are not text constants")]
+    ContextNotConstant,
     #[error("model \"{0}\" does not exist")]
     ModelNotFound(String),
+    #[error("{0}")]
+    Context(Error),
     #[error("model \"{model}\" expects {expected} request fields, got {got}")]
     RequestFields {
         model: String,
@@ -215,11 +222,12 @@ unsafe fn positional_args(call: *mut pg_sys::FuncExpr) -> PgList<pg_sys::Node> {
     PgList::from_pg(args)
 }
 
-/// An inlinable pgcasbin.enforce() call: its model, an expression per request field, and for a
-/// request that is neither ARRAY[...] nor a constant array, a guard sending arrays of another
-/// shape (or NULL) to the function itself.
+/// An inlinable pgcasbin.enforce() call: its model and context, an expression per request field,
+/// and for a request that is neither ARRAY[...] nor a constant array, a guard sending arrays of
+/// another shape (or NULL) to the function itself.
 struct Inlinable {
     model: Rc<Model>,
+    ctx: Context,
     fields: Vec<*mut pg_sys::Node>,
     guard: Option<*mut pg_sys::Node>,
 }
@@ -233,7 +241,15 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     let model = Model::new_from_cached(&name)
         .unwrap_or_pg_error()
         .ok_or_else(|| NotInlined::ModelNotFound(name.clone()))?;
-    let arity = model.request.len();
+    let context: Vec<String> = (2..7)
+        .map(|i| args.get_ptr(i).and_then(|node| text_const(node)))
+        .collect::<Option<_>>()
+        .ok_or(NotInlined::ContextNotConstant)?;
+    let [context, r, p, e, m] = [0, 1, 2, 3, 4].map(|i| context[i].as_str());
+    let ctx = model
+        .context(context, [r, p, e, m])
+        .map_err(NotInlined::Context)?;
+    let arity = model.requests[usize::from(ctx.r)].len();
     let request = args.get_ptr(0).expect("enforce takes a request");
     let (fields, guard): (Vec<*mut pg_sys::Node>, _) = if is_node(request, NodeTag::T_ArrayExpr)
         && !(*request.cast::<pg_sys::ArrayExpr>()).multidims
@@ -262,13 +278,15 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
             .map(|k| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]"))
             .collect::<Vec<_>>()
             .join(", ");
-        let model_name = model.name.quoted();
+        let call_args = [model.name.as_str(), context, r, p, e, m]
+            .map(Quote::quoted)
+            .join(", ");
         let sql = format!(
             "SELECT {fields}, CASE
                 WHEN pg_catalog.array_ndims($1) OPERATOR(pg_catalog.=) 1
                 AND pg_catalog.cardinality($1) OPERATOR(pg_catalog.=) {arity}
                 THEN true
-                ELSE {EXTSCHEMA}.enforce($1, {model_name})
+                ELSE {EXTSCHEMA}.enforce($1, {call_args})
             END"
         );
         let mut substitution = Substitution {
@@ -298,32 +316,38 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     }
     Ok(Inlinable {
         model,
+        ctx,
         fields,
         guard,
     })
 }
 
-/// Replaces pgcasbin.enforce(request, 'model') by the model's decision expression, so the planner
+/// Replaces pgcasbin.enforce(request, 'model', ...) by the context's decision expression, so the planner
 /// can join it with the rest of the query. A call that cannot be inlined is left as is and runs as
 /// a function call per row, with a NOTICE saying why.
 unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
     let Inlinable {
         model,
+        ctx,
         fields,
         guard,
     } = inlinable(call)
         .inspect_err(|reason| {
-            // The fallback reports a missing model or wrong request as an error itself.
+            // The fallback reports a missing model, wrong context or wrong request as an error
+            // itself.
             if !matches!(
                 reason,
-                NotInlined::ModelNotFound(_) | NotInlined::RequestFields { .. }
+                NotInlined::ModelNotFound(_)
+                    | NotInlined::Context(_)
+                    | NotInlined::RequestFields { .. }
             ) {
                 notice!("{EXTSCHEMA}.enforce() is not inlined, so it runs per row: {reason}");
             }
         })
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
-    let expr = parse_select(&model.check_sql, &types)[0];
+    let sql = model.check(ctx);
+    let expr = parse_select(sql, &types)[0];
     let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, (&raw mut owner).cast());
     let mut substitution = Substitution {

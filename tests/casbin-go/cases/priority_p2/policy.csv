@@ -1,0 +1,10 @@
+p, alice, doc
+p2, admin, t1, /data/*, *, allow, 10
+p2, intern, t1, /data/secret, read, deny, 5
+p2, alice, t1, /data/secret, read, allow, 1
+p2, bob, t2, /data/*, read, allow, 3
+g, alice, admin, t1
+g, alice, intern, t1
+g, carol, intern, t1
+g, carol, admin, t1
+g, bob, admin, t2
