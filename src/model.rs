@@ -827,37 +827,41 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
             .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
             .collect::<Result<Vec<_>, _>>()?;
         // A model's tables are its own, not members of the extension, also when an upgrade script
-        // refreshes it; Postgres resets these globals itself if the script fails.
-        let (in_script, extension) = unsafe {
-            let saved = (pg_sys::creating_extension, pg_sys::CurrentExtensionObject);
-            pg_sys::creating_extension = false;
-            pg_sys::CurrentExtensionObject = pg_sys::InvalidOid;
-            saved
-        };
-        // Upgrade scripts refresh models before later ones partition the tables these go into.
-        let partitioned =
-            "SELECT relkind = 'p' FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($1)";
-        for (parent, sql) in c.create_materialized_table_sql_iter() {
-            let ready = client
-                .select(partitioned, Some(1), &[parent.as_str().into()])?
-                .first()
-                .get_one::<bool>()?
-                .unwrap_or_default();
-            if ready {
-                client.update(sql.as_str(), None, &[])?;
-            }
-        }
-        for sql in drops
-            .iter()
-            .cloned()
-            .chain(c.create_suggested_index_sql_iter())
-        {
-            client.update(sql.as_str(), None, &[])?;
-        }
+        // refreshes it.
+        // SAFETY: Postgres globals, used by this backend's thread only.
         unsafe {
-            pg_sys::creating_extension = in_script;
-            pg_sys::CurrentExtensionObject = extension;
-        }
+            crate::pg::scope(
+                (
+                    &raw mut pg_sys::creating_extension,
+                    &raw mut pg_sys::CurrentExtensionObject,
+                ),
+                (false, pg_sys::InvalidOid),
+                || {
+                    // Upgrade scripts refresh models before later ones partition the tables
+                    // these go into.
+                    let partitioned = "SELECT relkind = 'p' FROM pg_catalog.pg_class
+                        WHERE oid = pg_catalog.to_regclass($1)";
+                    for (parent, sql) in c.create_materialized_table_sql_iter() {
+                        let ready = client
+                            .select(partitioned, Some(1), &[parent.as_str().into()])?
+                            .first()
+                            .get_one::<bool>()?
+                            .unwrap_or_default();
+                        if ready {
+                            client.update(sql.as_str(), None, &[])?;
+                        }
+                    }
+                    for sql in drops
+                        .iter()
+                        .cloned()
+                        .chain(c.create_suggested_index_sql_iter())
+                    {
+                        client.update(sql.as_str(), None, &[])?;
+                    }
+                    Ok::<_, crate::Error>(())
+                },
+            )
+        }?;
         crate::ivm::refresh(client, model, None)
     })?;
     invalidate_model_relcache();
