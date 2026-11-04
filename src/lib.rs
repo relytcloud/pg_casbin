@@ -15,7 +15,7 @@ use pgrx::prelude::*;
 mod bench;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
-mod differential;
+mod differential_test;
 mod ivm;
 mod matcher;
 mod model;
