@@ -120,7 +120,8 @@ unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, cx: *mut c_v
 struct ListRte {
     depth: u32,
     rti: u32,
-    fields: Vec<String>,
+    /// Shared with the queries nested in it.
+    fields: Rc<[String]>,
 }
 
 struct Rewrite {
@@ -142,7 +143,7 @@ unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[ListRte]) -> bool {
             rewrite_list_rte(rte).map(|fields| ListRte {
                 depth: 0,
                 rti: i as u32 + 1,
-                fields,
+                fields: fields.into(),
             })
         })
         .collect::<Vec<_>>();
@@ -520,7 +521,7 @@ unsafe fn rewrite_list_op(
             .position(|f| *f == key)
             .ok_or_pg_error(|| Error::UnknownRuleField {
                 key: key.clone(),
-                fields: rte.fields.clone(),
+                fields: rte.fields.to_vec(),
             });
         return Some(field_var(var, i));
     }

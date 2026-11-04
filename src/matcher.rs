@@ -61,11 +61,11 @@ fn enforce(
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
 /// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
 /// column `p.v1`), or a string literal.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Operand {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Operand<'e> {
     R(usize),
     P(usize),
-    Lit(String),
+    Lit(&'e str),
 }
 
 /// Parses an escaped matcher (`r.sub` already rewritten to `r_sub`) the way casbin-rs does, into
@@ -187,9 +187,9 @@ pub(crate) struct Bound<'a> {
 
 impl Bound<'_> {
     /// Resolves `e` to the request field, rule field or literal it names, if any.
-    pub(crate) fn resolve(&self, e: &Expr) -> Option<Operand> {
+    pub(crate) fn resolve<'e>(&self, e: &'e Expr) -> Option<Operand<'e>> {
         match e {
-            Expr::StringConstant(s, _) => Some(Operand::Lit(s.to_string())),
+            Expr::StringConstant(s, _) => Some(Operand::Lit(s.as_str())),
             Expr::Variable(v, _, _) => match self.model.field_of(v.1.as_str())? {
                 ('r', i, j) if Some(i) == self.r => Some(Operand::R(j)),
                 ('p', i, j) if Some(i) == self.p => Some(Operand::P(j)),
@@ -203,7 +203,10 @@ impl Bound<'_> {
     /// `p.x == a || p.x == b || c == p.x` can be transformed to `p.x = any(array[a, b, c])` when
     /// every alternative compares the same rule field with a request field or string literal.
     /// Returns the rule field and the values.
-    pub(crate) fn any_of(&self, alternatives: &[Expr]) -> Option<(Operand, Vec<Operand>)> {
+    pub(crate) fn any_of<'e>(
+        &self,
+        alternatives: &'e [Expr],
+    ) -> Option<(Operand<'e>, Vec<Operand<'e>>)> {
         let (col, values) = alternatives.iter().try_fold(
             (None, Vec::with_capacity(alternatives.len())),
             |(col, mut values), alt| {
@@ -225,7 +228,7 @@ impl Bound<'_> {
     }
 }
 
-impl Deparse for Operand {
+impl Deparse for Operand<'_> {
     fn deparse(&self, _: &Bound) -> Result<Sql, Error> {
         let sql = match self {
             Operand::R(i) => format!("${}", i + 1),
@@ -279,7 +282,7 @@ impl Deparse for Expr {
 impl Deparse for FnCallExpr {
     fn deparse(&self, m: &Bound) -> Result<Sql, Error> {
         let (name, args) = (self.name.as_str(), &self.args[..]);
-        let text = |i: usize| args[i].deparse(m).and_then(Sql::into_text);
+        let text_arg = |i: usize| args[i].deparse(m).and_then(Sql::into_text);
 
         // unary, binary ops
         if self.op_token.is_some() {
@@ -322,8 +325,8 @@ impl Deparse for FnCallExpr {
                     got: args.len(),
                 });
             }
-            let (member, role) = (text(0)?, text(1)?);
-            let dom = if arity == 3 { Some(text(2)?) } else { None };
+            let (member, role) = (text_arg(0)?, text_arg(1)?);
+            let dom = if arity == 3 { Some(text_arg(2)?) } else { None };
             let closure = m.model.closure_leaf_name(g);
             let d = dom.as_deref().unwrap_or("''");
             let dom = match m.model.wildcard(g) {
@@ -353,7 +356,7 @@ impl Deparse for FnCallExpr {
             // rhai parses `x in [a, b, ...]` as `contains([a, b, ...], x)`
             ("contains", 2) => match &args[0] {
                 Expr::Array(items, _) => {
-                    let x = text(1)?;
+                    let x = text_arg(1)?;
                     let items = items
                         .iter()
                         .map(|i| i.deparse(m).and_then(Sql::into_text))
@@ -367,7 +370,7 @@ impl Deparse for FnCallExpr {
             },
             // `keyMatch(key, pattern)`: a `*` in pattern matches the rest of key
             ("keyMatch", 2) => {
-                let (k, p) = (text(0)?, text(1)?);
+                let (k, p) = (text_arg(0)?, text_arg(1)?);
                 Ok(Sql::new(
                     format!(
                         "({k} = {p} or (strpos({p}, '*') > 0 and starts_with({k}, left({p}, strpos({p}, '*') - 1))))"
@@ -390,7 +393,7 @@ impl Deparse for FnCallExpr {
                     function
                 });
                 Ok(Sql::new(
-                    format!("{function}({}, {})", text(0)?, text(1)?),
+                    format!("{function}({}, {})", text_arg(0)?, text_arg(1)?),
                     Ty::Bool,
                 ))
             }
@@ -511,32 +514,36 @@ impl Model {
         };
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
-        let field = |name: &str| {
+        let column = |name: &str| {
             policy
                 .iter()
                 .position(|f| f == name)
                 .map(|i| format!("p.v{i}"))
         };
-        let matching = |eft_value: &str| match field("eft") {
+        let exists_matching = |eft_value: &str| match column("eft") {
             Some(e) => format!(
                 "exists (select 1 from {rows} where {e} = {} and {matched})",
                 eft_value.quoted()
             ),
             None => format!("exists (select 1 from {rows} where {matched})"),
         };
-        let decision = match (effect, field("eft")) {
-            (Effect::DenyOverride, Some(_)) => format!("not {}", matching("deny")),
+        let decision = match (effect, column("eft")) {
+            (Effect::DenyOverride, Some(_)) => format!("not {}", exists_matching("deny")),
             (Effect::DenyOverride, None) => "true".into(),
             (Effect::AllowAndNotDeny, Some(_)) => {
-                format!("{} and not {}", matching("allow"), matching("deny"))
+                format!(
+                    "{} and not {}",
+                    exists_matching("allow"),
+                    exists_matching("deny")
+                )
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 let mut keys = vec![];
-                if let Some(pr) = field("priority") {
+                if let Some(pr) = column("priority") {
                     keys.push(format!("nullif({pr}, '')::int nulls last"));
                 }
                 if effect == Effect::SubjectPriority {
-                    let dom = field("dom").unwrap_or_else(|| "''".into());
+                    let dom = column("dom").unwrap_or_else(|| "''".into());
                     keys.push(format!(
                         "coalesce((select l.level from {EXTSCHEMA}.subject_level l \
                          where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
@@ -550,7 +557,7 @@ impl Model {
                     keys.join(", ")
                 )
             }
-            _ => matching("allow"),
+            _ => exists_matching("allow"),
         };
         Ok(format!("select {decision}"))
     }

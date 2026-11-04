@@ -69,9 +69,9 @@ fn rule_changed<'a>(
             })
             .collect::<Result<Vec<_>, pgrx::spi::Error>>()?;
         for model_changes in changes.chunk_by(|a, b| a.0 == b.0) {
-            let ptypes: Vec<String> = model_changes
+            let ptypes: Vec<&str> = model_changes
                 .iter()
-                .map(|(_, ptype)| ptype.clone())
+                .map(|(_, ptype)| ptype.as_str())
                 .collect();
             refresh(client, &model_changes[0].0, Some((&ptypes, &tables)))?;
         }
@@ -86,7 +86,7 @@ fn rule_changed<'a>(
 pub(crate) fn refresh(
     client: &mut SpiClient,
     model: &str,
-    changed: Option<(&[String], &[&str])>,
+    changed: Option<(&[&str], &[&str])>,
 ) -> Result<(), Error> {
     let Some(c) = Model::new_from_cached(model)? else {
         return Ok(());
@@ -95,7 +95,7 @@ pub(crate) fn refresh(
     for gtype in c
         .role_types()
         .map(|(gtype, _)| gtype)
-        .filter(|gtype| changed.is_none_or(|(ptypes, _)| ptypes.contains(gtype)))
+        .filter(|gtype| changed.is_none_or(|(ptypes, _)| ptypes.contains(&gtype.as_str())))
         .inspect(|gtype| {
             g_changed |= gtype == "g";
         })
@@ -152,7 +152,7 @@ fn lock_closure(
     tables: Option<&[&str]>,
 ) -> Result<bool, Error> {
     let fixed_snapshot = unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
-    let conflict = || -> ! {
+    let raise_conflict = || -> ! {
         crate::pg::raise_serialization_failure(Error::ConcurrentRoleChange(c.name.clone()))
     };
     let closure = client
@@ -168,15 +168,15 @@ fn lock_closure(
         let mode = mode as pg_sys::LOCKMODE;
         if fixed_snapshot {
             if !pg_sys::ConditionalLockRelationOid(closure, mode) {
-                conflict();
+                raise_conflict();
             }
         } else {
             pg_sys::LockRelationOid(closure, mode);
         }
     };
-    let whole_table = || lock_table(pg_sys::ShareRowExclusiveLock);
+    let lock_whole_table = || lock_table(pg_sys::ShareRowExclusiveLock);
     let Some(tables) = tables else {
-        whole_table();
+        lock_whole_table();
         return Ok(true);
     };
     if let Some(wildcard) = c.wildcard(gtype) {
@@ -198,12 +198,12 @@ fn lock_closure(
             .get_one::<bool>()?
             .unwrap_or_default();
         if wildcard_changed {
-            whole_table();
+            lock_whole_table();
             return Ok(true);
         }
     }
     if gtype == "g" && c.effects.contains(&Effect::SubjectPriority) {
-        whole_table();
+        lock_whole_table();
         return Ok(false);
     }
     // A round lists the nodes and, if there are at most `limit`, locks them; it returns their
@@ -226,7 +226,7 @@ fn lock_closure(
         let (nodes, digest, locked) = row.first().get_three::<i64, String, i64>()?;
         let nodes = nodes.unwrap_or_default();
         if fixed_snapshot && nodes <= limit && locked.unwrap_or_default() < nodes {
-            conflict();
+            raise_conflict();
         }
         Ok((nodes, digest))
     };
@@ -234,7 +234,7 @@ fn lock_closure(
     // without holding a weaker one it would have to upgrade.
     let (nodes, mut digest) = lock_round(NODE_LOCK_LIMIT)?;
     if nodes > NODE_LOCK_LIMIT {
-        whole_table();
+        lock_whole_table();
         return Ok(false);
     }
     lock_table(pg_sys::RowExclusiveLock);
@@ -353,7 +353,7 @@ impl Model {
         let affected = self.affected_sql(gtype, transition_tables);
         let wildcard = self.wildcard(gtype).map(Quote::quoted);
         // Domains a path for `target` may step through, and its domain after a step into `next`.
-        let within = |target: &str| match &wildcard {
+        let dom_within = |target: &str| match &wildcard {
             Some(w) => format!("IN ({target}, {w})"),
             None => format!("= {target}"),
         };
@@ -367,7 +367,7 @@ impl Model {
                     SELECT v1, v2 FROM {role_leaf} l
                     WHERE l.v0 = {member} AND l.v0 <> l.v1 AND l.v2 {} OFFSET 0
                 ) links",
-                within(target)
+                dom_within(target)
             )
         };
         let (start_links, walk_links) = (
@@ -379,7 +379,7 @@ impl Model {
             next_dom("paths.dom", "links.v2"),
             next_dom("paths.dom", "c.dom"),
         );
-        let reused = within("paths.target");
+        let reused = dom_within("paths.target");
         // Not top-level IN, which the planner would turn into joins on estimates that are poor for
         // transition tables; these stay hashed subplans.
         let in_affected = "((paths.role, paths.target) IN (SELECT member, dom FROM affected))";
@@ -471,7 +471,7 @@ impl Model {
             Some(w) => format!("IN (affected.dom, {})", w.quoted()),
             None => "= affected.dom".to_owned(),
         };
-        let locked = |rewritten: &str, strength: &str| {
+        let lock_nodes = |rewritten: &str, strength: &str| {
             format!(
                 "SELECT 1 FROM {node_leaf}
                 WHERE model = {model} AND gtype = {quoted_gtype} AND (SELECT small FROM size)
@@ -479,7 +479,10 @@ impl Model {
                 ORDER BY dom, member FOR {strength}{wait}"
             )
         };
-        let (rewrite, reuse) = (locked("true", "UPDATE"), locked("false", "KEY SHARE"));
+        let (rewrite, reuse) = (
+            lock_nodes("true", "UPDATE"),
+            lock_nodes("false", "KEY SHARE"),
+        );
         format!(
             "WITH {affected}, nodes(dom, member, rewritten) AS MATERIALIZED (
                 SELECT dom, member, true FROM affected

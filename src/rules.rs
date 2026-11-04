@@ -8,6 +8,7 @@
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Model, RULE_COLUMNS, rule_columns};
+use itertools::Itertools;
 use pgrx::FromDatum;
 use pgrx::array::RawArray;
 use pgrx::callconv::{Arg, ArgAbi};
@@ -27,15 +28,15 @@ pub enum Kind {
     Role,
 }
 
-fn to_rule(values: &[Option<String>], ptype: &str, arity: usize) -> Result<Rule, Error> {
+fn to_rule(values: Vec<Option<String>>, ptype: &str, arity: usize) -> Result<Rule, Error> {
     (!values.is_empty() && values.len() <= arity).ok_or_else(|| Error::RuleFields {
         ptype: ptype.to_owned(),
         arity,
         got: values.len(),
     })?;
     let mut r: Rule = Default::default();
-    for (i, v) in values.iter().enumerate() {
-        r[i] = v.clone().ok_or(Error::NullRuleField)?;
+    for (i, v) in values.into_iter().enumerate() {
+        r[i] = v.ok_or(Error::NullRuleField)?;
     }
     Ok(r)
 }
@@ -87,21 +88,26 @@ fn unnest_rules(name: &str) -> String {
 }
 
 /// $1 model, $2 ptype, $3.. one text[] per rule column.
-fn rule_args<'a>(model: &'a str, ptype: &'a str, rules: &[Rule]) -> Vec<DatumWithOid<'a>> {
+fn rule_args<'a>(model: &'a str, ptype: &'a str, rules: &'a [Rule]) -> Vec<DatumWithOid<'a>> {
     let mut a: Vec<DatumWithOid> = vec![model.into(), ptype.into()];
     a.extend(
         (0..RULE_COLUMNS)
-            .map(|i| DatumWithOid::from(rules.iter().map(|r| r[i].clone()).collect::<Vec<_>>())),
+            .map(|i| DatumWithOid::from(rules.iter().map(|r| r[i].as_str()).collect::<Vec<_>>())),
     );
     a
 }
 
 /// Adds all rules, or none if any already exists or the batch repeats one (Casbin's
 /// AddPolicies).
-fn add(model: &str, ptype: &str, kind: Kind, rules: &[Vec<Option<String>>]) -> Result<bool, Error> {
+fn add(
+    model: &str,
+    ptype: &str,
+    kind: Kind,
+    rules: Vec<Vec<Option<String>>>,
+) -> Result<bool, Error> {
     let n = arity(model, ptype, kind)?;
     let rules: Vec<Rule> = rules
-        .iter()
+        .into_iter()
         .map(|r| to_rule(r, ptype, n))
         .collect::<Result<_, _>>()?;
     let columns = rule_columns(", ", |i| format!("v{i}"));
@@ -137,11 +143,11 @@ fn remove(
     model: &str,
     ptype: &str,
     kind: Kind,
-    rules: &[Vec<Option<String>>],
+    rules: Vec<Vec<Option<String>>>,
 ) -> Result<bool, Error> {
     let n = arity(model, ptype, kind)?;
     let mut rules: Vec<Rule> = rules
-        .iter()
+        .into_iter()
         .map(|r| to_rule(r, ptype, n))
         .collect::<Result<_, _>>()?;
     rules.sort();
@@ -217,8 +223,8 @@ fn update(
     model: &str,
     ptype: &str,
     kind: Kind,
-    old: &[Option<String>],
-    new: &[Option<String>],
+    old: Vec<Option<String>>,
+    new: Vec<Option<String>>,
 ) -> Result<bool, Error> {
     let n = arity(model, ptype, kind)?;
     let (old, new) = (to_rule(old, ptype, n)?, to_rule(new, ptype, n)?);
@@ -246,7 +252,7 @@ fn update(
 }
 
 /// Whether the rule is stored; runs with the caller's privileges.
-fn has(model: &str, ptype: &str, kind: Kind, rule: &[Option<String>]) -> Result<bool, Error> {
+fn has(model: &str, ptype: &str, kind: Kind, rule: Vec<Option<String>>) -> Result<bool, Error> {
     let n = arity(model, ptype, kind)?;
     let rule = to_rule(rule, ptype, n)?;
     Spi::connect(|client| {
@@ -280,7 +286,12 @@ impl FromDatum for Rules {
         Some(Rules(match dims[..] {
             [] => vec![],
             [_] => vec![flat],
-            [_, width] => flat.chunks(width as usize).map(<[_]>::to_vec).collect(),
+            [_, width] => flat
+                .into_iter()
+                .chunks(width as usize)
+                .into_iter()
+                .map(Iterator::collect)
+                .collect(),
             _ => crate::pg::raise(Error::RulesArrayDimensions),
         }))
     }
@@ -315,7 +326,7 @@ fn add_policy(
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    add(model, ptype, Kind::Policy, &[values(rule)])
+    add(model, ptype, Kind::Policy, vec![values(rule)])
 }
 
 /// AddPolicies: false, and nothing added, if any rule already exists.
@@ -325,7 +336,7 @@ fn add_policies(
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    add(model, ptype, Kind::Policy, &rules.0)
+    add(model, ptype, Kind::Policy, rules.0)
 }
 
 /// RemovePolicy: false if the rule does not exist.
@@ -335,7 +346,7 @@ fn remove_policy(
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    remove(model, ptype, Kind::Policy, &[values(rule)])
+    remove(model, ptype, Kind::Policy, vec![values(rule)])
 }
 
 /// RemovePolicies: false, and nothing removed, if any rule does not exist.
@@ -345,7 +356,7 @@ fn remove_policies(
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    remove(model, ptype, Kind::Policy, &rules.0)
+    remove(model, ptype, Kind::Policy, rules.0)
 }
 
 /// RemoveFilteredPolicy: removes rules whose fields from field_index (0-based) on equal
@@ -378,8 +389,8 @@ fn update_policy(
         model,
         ptype,
         Kind::Policy,
-        &values(old_rule),
-        &values(new_rule),
+        values(old_rule),
+        values(new_rule),
     )
 }
 
@@ -390,7 +401,7 @@ fn has_policy(
     ptype: default!(&str, "'p'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    has(model, ptype, Kind::Policy, &values(rule))
+    has(model, ptype, Kind::Policy, values(rule))
 }
 
 /// AddGroupingPolicy.
@@ -400,7 +411,7 @@ fn add_role(
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    add(model, gtype, Kind::Role, &[values(rule)])
+    add(model, gtype, Kind::Role, vec![values(rule)])
 }
 
 /// AddGroupingPolicies.
@@ -410,7 +421,7 @@ fn add_roles(
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    add(model, gtype, Kind::Role, &rules.0)
+    add(model, gtype, Kind::Role, rules.0)
 }
 
 /// RemoveGroupingPolicy.
@@ -420,7 +431,7 @@ fn remove_role(
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    remove(model, gtype, Kind::Role, &[values(rule)])
+    remove(model, gtype, Kind::Role, vec![values(rule)])
 }
 
 /// RemoveGroupingPolicies.
@@ -430,7 +441,7 @@ fn remove_roles(
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    remove(model, gtype, Kind::Role, &rules.0)
+    remove(model, gtype, Kind::Role, rules.0)
 }
 
 /// RemoveFilteredGroupingPolicy.
@@ -452,13 +463,7 @@ fn update_role(
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    update(
-        model,
-        gtype,
-        Kind::Role,
-        &values(old_rule),
-        &values(new_rule),
-    )
+    update(model, gtype, Kind::Role, values(old_rule), values(new_rule))
 }
 
 /// HasGroupingPolicy.
@@ -468,7 +473,7 @@ fn has_role(
     gtype: default!(&str, "'g'"),
     model: default!(&str, "'default'"),
 ) -> Result<bool, Error> {
-    has(model, gtype, Kind::Role, &values(rule))
+    has(model, gtype, Kind::Role, values(rule))
 }
 
 /// Field names of a rule type in column order: `p`'s from the model's policy definition,

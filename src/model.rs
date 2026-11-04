@@ -422,7 +422,7 @@ impl Model {
     /// The context an enforce() call names: definitions `r{context}`, `p{context}`, ... unless
     /// named by `r`, `p`, `e` or `m` themselves.
     pub fn context(&self, context: &str, [r, p, e, m]: [&str; 4]) -> Result<Context, crate::Error> {
-        let pick = |sec: &str, name: &str, n: usize| {
+        let definition = |sec: &str, name: &str, n: usize| {
             let name = if name.is_empty() {
                 format!("{sec}{context}")
             } else {
@@ -437,10 +437,10 @@ impl Model {
                 })
         };
         let ctx = Context {
-            r: pick("r", r, self.requests.len())?,
-            p: pick("p", p, self.policies.len())?,
-            e: pick("e", e, self.effects.len())?,
-            m: pick("m", m, self.matchers.len())?,
+            r: definition("r", r, self.requests.len())?,
+            p: definition("p", p, self.policies.len())?,
+            e: definition("e", e, self.effects.len())?,
+            m: definition("m", m, self.matchers.len())?,
         };
         let matcher = &self.matchers[usize::from(ctx.m)];
         if !matcher.bindable
@@ -570,14 +570,14 @@ impl Model {
 /// Prints the model as Casbin model config text.
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let fields = |fs: &Vec<String>| fs.join(", ");
+        let joined = |fields: &[String]| fields.join(", ");
         writeln!(f, "[request_definition]")?;
         for (i, r) in self.requests.iter().enumerate() {
-            writeln!(f, "{} = {}", key("r", i), fields(r))?;
+            writeln!(f, "{} = {}", key("r", i), joined(r))?;
         }
         writeln!(f, "\n[policy_definition]")?;
         for (i, p) in self.policies.iter().enumerate() {
-            writeln!(f, "{} = {}", key("p", i), fields(p))?;
+            writeln!(f, "{} = {}", key("p", i), joined(p))?;
         }
         if !self.roles.is_empty() {
             writeln!(f, "\n[role_definition]")?;
@@ -851,11 +851,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                             client.update(sql.as_str(), None, &[])?;
                         }
                     }
-                    for sql in drops
-                        .iter()
-                        .cloned()
-                        .chain(c.create_suggested_index_sql_iter())
-                    {
+                    for sql in drops.into_iter().chain(c.create_suggested_index_sql_iter()) {
                         client.update(sql.as_str(), None, &[])?;
                     }
                     Ok::<_, crate::Error>(())

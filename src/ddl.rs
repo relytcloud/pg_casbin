@@ -222,29 +222,29 @@ impl Bound<'_> {
     /// the rule side of a role call whose other side is a request field or literal.
     fn bound_columns(&self, root: &Expr) -> Vec<String> {
         let mut cols: Vec<usize> = vec![];
-        let mut add = |o: Option<Operand>| {
+        let mut add_column = |o: Option<Operand>| {
             if let Some(Operand::P(i)) = o
                 && !cols.contains(&i)
             {
                 cols.push(i);
             }
         };
-        let request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
+        let is_request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
         matcher::walk(root, &mut |e| {
             if let Some((l, r)) = equality(e) {
                 let (l, r) = (self.resolve(l), self.resolve(r));
-                if request(&r) {
-                    add(l.clone());
+                if is_request(&r) {
+                    add_column(l);
                 }
-                if request(&l) {
-                    add(r);
+                if is_request(&l) {
+                    add_column(r);
                 }
             }
             if let Expr::Or(xs, _) = e
                 && let Some((col, values)) = self.any_of(xs)
                 && values.iter().any(|v| matches!(v, Operand::R(_)))
             {
-                add(Some(col));
+                add_column(Some(col));
             }
             let role_args = match e {
                 Expr::FnCall(f, _)
@@ -260,13 +260,13 @@ impl Bound<'_> {
                 let fixed =
                     |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
                 if fixed(&ops[0]) {
-                    add(ops[1].clone());
+                    add_column(ops[1]);
                 }
                 if fixed(&ops[1]) {
-                    add(ops[0].clone());
+                    add_column(ops[0]);
                 }
             }
         });
-        cols.iter().map(|i| format!("v{i}")).collect()
+        cols.into_iter().map(|i| format!("v{i}")).collect()
     }
 }
