@@ -584,11 +584,10 @@ impl Model {
                     FROM walk JOIN links ON links.dom = walk.dom AND links.parent = walk.name
                     WHERE walk.level < 64
                 )
-                SELECT {model}, nodes.dom, nodes.name, coalesce(
-                    (SELECT max(walk.level) FROM walk WHERE walk.dom = nodes.dom AND walk.name = nodes.name),
-                    1
-                )
-                FROM nodes"
+                SELECT {model}, nodes.dom, nodes.name, coalesce(levels.level, 1)
+                FROM nodes LEFT JOIN (
+                    SELECT dom, name, max(level) AS level FROM walk GROUP BY dom, name
+                ) levels USING (dom, name)"
             );
         }
     }
