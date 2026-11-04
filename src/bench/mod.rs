@@ -18,6 +18,7 @@
 //!     cargo pgrx bench --group-name memory --postgresql-conf shared_buffers=4GB
 //!     cargo pgrx bench --group-name disk --postgresql-conf shared_buffers=8MB
 
+mod bulk;
 mod drive;
 mod rbac;
 
