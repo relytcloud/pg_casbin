@@ -7,16 +7,28 @@ use crate::EXTSCHEMA;
 use crate::matcher::{self, Unescape};
 use crate::pg::UnwrapOrPgError;
 use casbin::Model as _;
-use itertools::Itertools;
-use pgrx::JsonB;
 use pgrx::prelude::*;
-use serde::{Deserialize, Serialize};
+use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-const COMPILER_VERSION: i32 = 15;
+/// `pgcasbin.model_cache_size`: compiled models each backend keeps.
+static MODEL_CACHE_SIZE: GucSetting<i32> = GucSetting::<i32>::new(64);
+
+pub fn register_gucs() {
+    GucRegistry::define_int_guc(
+        c"pgcasbin.model_cache_size",
+        c"Compiled models each session keeps.",
+        c"Beyond this many, the least recently used model is dropped and compiled again on its next use.",
+        &MODEL_CACHE_SIZE,
+        1,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+}
 
 /// Fields stored per rule, in columns v0..v5 of pgcasbin.rule, as in Casbin's SQL adapters.
 pub const RULE_COLUMNS: usize = 6;
@@ -71,7 +83,6 @@ pub(crate) enum Error {
 ///
 /// Every section may hold several definitions, numbered consecutively as Casbin loads them (`p`,
 /// `p2`, `p3`, ...); an enforce `Context` picks one r, p, e and m.
-#[derive(Serialize, Deserialize)]
 pub struct Model {
     // Config sections, in order r, p, g, e, m.
     /// `r`, `r2`, ...: request field names.
@@ -101,17 +112,14 @@ pub struct Model {
 
     // Per-backend state, not stored in pgcasbin.model.
     /// `checks`, each prepared on first `enforce()` in its context.
-    #[serde(skip)]
     pub prepared_checks: RefCell<HashMap<Context, Rc<spi::OwnedPreparedStatement>>>,
     /// Statements of closure maintenance, prepared on first use; see `ivm`.
-    #[serde(skip)]
     pub ivm_plans: RefCell<HashMap<String, Rc<spi::OwnedPreparedStatement>>>,
 }
 
 /// A role definition: `g = _, _` links a member to a role; `g = _, _, _` scopes the link to a
 /// domain. Stored like a rule with fields member, role[, dom].
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoleDefinition {
     Grouping,
     GroupingWithDomain,
@@ -119,19 +127,7 @@ pub enum RoleDefinition {
 
 /// The policy effects Casbin defines (casbin-go has all five, casbin-rs the first four), parsed
 /// from and printed as written in a model config.
-#[derive(
-    Serialize,
-    Deserialize,
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    strum::EnumString,
-    strum::Display,
-)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::EnumString, strum::Display)]
 pub enum Effect {
     #[strum(to_string = "some(where (p.eft == allow))")]
     Allow,
@@ -181,8 +177,7 @@ impl fmt::Display for RoleDefinition {
 /// A matcher and the checks compiled for it.
 ///
 /// `m = g(r.sub, p.sub) && r.obj == p.obj` get `Matcher { expr: "g(r_sub, p_sub) && r_obj ==
-/// p_obj", r: Some(0), p: Some(0), checks: [..] }`
-#[derive(Serialize, Deserialize)]
+/// p_obj", r: Some(0), p: Some(0), bindable: true, .. }`
 pub struct Matcher {
     /// As escaped by casbin-rs; see `matcher::parse`.
     pub expr: String,
@@ -190,11 +185,16 @@ pub struct Matcher {
     pub r: Option<u8>,
     /// The policy definition whose fields it reads.
     pub p: Option<u8>,
-    /// `compile_check_sql()` per effect and the policy definition whose rules it evaluates (see
-    /// `rules`), run by `enforce()` and inlined by the planner hook. Empty when the matcher reads
-    /// fields of two request or two policy definitions, which no context binds.
-    pub checks: Vec<(Effect, Option<u8>, String)>,
+    /// False when it reads fields of two request or two policy definitions, which no context
+    /// binds.
+    pub bindable: bool,
+    /// `compile_check_sql()` by effect and the policy definition whose rules it evaluates (see
+    /// `rules`), compiled on first use; run by `enforce()` and inlined by the planner hook.
+    pub checks: RefCell<Checks>,
 }
+
+/// Compiled checks by effect and the policy definition whose rules they evaluate.
+type Checks = HashMap<(Effect, Option<u8>), Rc<str>>;
 
 impl Matcher {
     /// The policy definition whose rules the matcher is evaluated against in a context with
@@ -209,7 +209,7 @@ impl Matcher {
 
 /// The definitions one enforce() call uses, by index (`r2` is `r: 1`), like Casbin's
 /// EnforceContext.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Context {
     pub r: u8,
     pub p: u8,
@@ -247,11 +247,6 @@ fn index(suffix: &str) -> Option<u8> {
             .filter(|&i| i >= 2 && i.to_string() == n)
             .and_then(|i| u8::try_from(i - 1).ok()),
     }
-}
-
-/// The indexes of `n` definitions, at most `MAX_DEFINITIONS`.
-fn indexes(n: usize) -> impl Iterator<Item = u8> {
-    (0..=u8::MAX).take(n)
 }
 
 /// Definitions per section: a `Context` holds their indexes as u8.
@@ -342,7 +337,8 @@ impl Model {
                 expr: value.to_owned(),
                 r: None,
                 p: None,
-                checks: vec![],
+                bindable: false,
+                checks: RefCell::default(),
             })
             .collect();
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
@@ -361,50 +357,36 @@ impl Model {
             ivm_plans: RefCell::default(),
         };
         for i in 0..m.matchers.len() {
-            let (r, p, checks) = m.compile_matcher(&m.matchers[i])?;
-            m.matchers[i].r = r;
-            m.matchers[i].p = p;
-            m.matchers[i].checks = checks;
+            let (rs, ps) = m.definitions_read(&matcher::parse(&m.matchers[i].expr)?);
+            if let ([] | [_], [] | [_]) = (&rs[..], &ps[..]) {
+                let matcher = &mut m.matchers[i];
+                (matcher.r, matcher.p) = (rs.first().copied(), ps.first().copied());
+                matcher.bindable = true;
+                // Validates the matcher: its other checks differ only in effect and rules.
+                let matcher = &m.matchers[i];
+                m.compiled_check(matcher, m.effects[0], matcher.p)?;
+            }
         }
         Ok(m)
     }
 
-    /// The r and p definitions a matcher reads, and its checks for every effect and policy
-    /// definition it may be evaluated against.
-    #[allow(clippy::type_complexity)]
-    fn compile_matcher(
+    /// The check of `matcher` with `effect` over the rules of policy definition `rules`, compiled
+    /// on first use.
+    fn compiled_check(
         &self,
-        m: &Matcher,
-    ) -> Result<(Option<u8>, Option<u8>, Vec<(Effect, Option<u8>, String)>), Error> {
-        let (rs, ps) = self.definitions_read(&matcher::parse(&m.expr)?);
-        let (r, p) = match (&rs[..], &ps[..]) {
-            ([] | [_], [] | [_]) => (rs.first().copied(), ps.first().copied()),
-            _ => return Ok((None, None, vec![])),
-        };
-        let m = Matcher {
-            expr: m.expr.clone(),
-            r,
-            p,
-            checks: vec![],
-        };
-        // Reading p's fields mentions p; otherwise any policy definition may be chosen.
-        let rules: Vec<Option<u8>> = match p {
-            Some(p) => vec![Some(p)],
-            None => std::iter::once(None)
-                .chain(
-                    indexes(self.policies.len())
-                        .filter(|&p| m.rules(p).is_some())
-                        .map(Some),
-                )
-                .collect(),
-        };
-        let mut checks = vec![];
-        for effect in self.effects.iter().copied().unique() {
-            for &rules in &rules {
-                checks.push((effect, rules, self.compile_check_sql(&m, effect, rules)?));
-            }
+        matcher: &Matcher,
+        effect: Effect,
+        rules: Option<u8>,
+    ) -> Result<Rc<str>, Error> {
+        if let Some(sql) = matcher.checks.borrow().get(&(effect, rules)) {
+            return Ok(sql.clone());
         }
-        Ok((r, p, checks))
+        let sql: Rc<str> = self.compile_check_sql(matcher, effect, rules)?.into();
+        matcher
+            .checks
+            .borrow_mut()
+            .insert((effect, rules), sql.clone());
+        Ok(sql)
     }
 
     /// The r and p definitions (by index) whose fields matcher `root` reads.
@@ -461,7 +443,7 @@ impl Model {
             m: pick("m", m, self.matchers.len())?,
         };
         let matcher = &self.matchers[usize::from(ctx.m)];
-        if matcher.checks.is_empty()
+        if !matcher.bindable
             || matcher.r.is_some_and(|r| r != ctx.r)
             || matcher.p.is_some_and(|p| p != ctx.p)
         {
@@ -485,49 +467,47 @@ impl Model {
         Ok(ctx)
     }
 
-    /// The compiled check of context `ctx`, which `context()` returned.
-    pub fn check(&self, ctx: Context) -> &str {
+    /// The check of context `ctx`, which `context()` returned.
+    pub fn check(&self, ctx: Context) -> Rc<str> {
         let m = &self.matchers[usize::from(ctx.m)];
-        let key = (self.effects[usize::from(ctx.e)], m.rules(ctx.p));
-        m.checks
-            .iter()
-            .find(|(effect, rules, _)| (*effect, *rules) == key)
-            .map(|(_, _, sql)| sql.as_str())
-            .expect("a context's matcher has a check for each effect and rules")
+        self.compiled_check(m, self.effects[usize::from(ctx.e)], m.rules(ctx.p))
+            .expect("a bindable matcher compiles with every effect and rules")
     }
 
-    /// The model `name` from this backend's cache, read from pgcasbin.model on first use; None if
-    /// there is no such model.
+    /// The model `name` from this backend's cache, compiled from pgcasbin.model on first use; None
+    /// if there is no such model.
     pub fn new_from_cached(name: &str) -> Result<Option<Rc<Self>>, crate::Error> {
-        // clear models cache if stale
         // Drops the cached models if pgcasbin.model changed.
         let _ = model_relid_and_owner();
-        if let Some(m) = MODELS.with(|m| m.borrow().get(name).cloned()) {
+        if let Some(m) = MODELS.with(|m| m.borrow_mut().get(name)) {
             return Ok(Some(m));
         }
         let m = Spi::connect(|client| -> Result<Option<Model>, crate::Error> {
-            let t = client.select(
-                &format!(
-                    "select compiled, compiler_version from {EXTSCHEMA}.model where name = $1"
-                ),
-                Some(1),
-                &[name.into()],
-            )?;
+            #[allow(deprecated)]
+            let t = client.select(&stored_model_sql(""), Some(1), &[name.into()])?;
             if t.is_empty() {
                 return Ok(None);
             }
-            let (json, version) = t.first().get_two::<JsonB, i32>()?;
-            (version == Some(COMPILER_VERSION))
-                .ok_or_else(|| crate::Error::OutdatedModel(name.to_owned()))?;
-            Ok(Some(serde_json::from_value(
-                json.expect("compiled is not null").0,
-            )?))
+            let row = t.first();
+            let (conf, level, wildcard) = row.get_three::<String, i32, String>()?;
+            let m = Model::new(
+                name,
+                &conf.unwrap_or_default(),
+                level.unwrap_or(10),
+                wildcard.as_deref(),
+            )
+            .map_err(|source| crate::Error::Config {
+                name: name.to_owned(),
+                source,
+            })?;
+            Ok(Some(m))
         })?;
         let Some(m) = m else {
             return Ok(None);
         };
         let m = Rc::new(m);
-        MODELS.with(|ms| ms.borrow_mut().insert(name.to_owned(), m.clone()));
+        let capacity = usize::try_from(MODEL_CACHE_SIZE.get()).unwrap_or(1);
+        MODELS.with(|ms| ms.borrow_mut().insert(name, m.clone(), capacity));
         Ok(Some(m))
     }
 
@@ -617,6 +597,24 @@ impl fmt::Display for Model {
     }
 }
 
+/// Selects model $1's conf, max_hierarchy_level and role_domain_wildcard, NULL where `options`
+/// leaves them unset. Upgrade scripts before 0.4.0 refresh models while `options` is still named
+/// `compiled`.
+#[deprecated(
+    since = "0.4.0",
+    note = "remove in 1.0.0 with upgrades from before 0.4.0; read `options` directly"
+)]
+fn stored_model_sql(locking: &str) -> String {
+    let option = |key: &str| {
+        format!("(coalesce(to_jsonb(m)->'options', to_jsonb(m)->'compiled')->>'{key}')")
+    };
+    format!(
+        "SELECT m.conf, {}::int, {} FROM {EXTSCHEMA}.model m WHERE m.name = $1 {locking}",
+        option("max_hierarchy_level"),
+        option("role_domain_wildcard"),
+    )
+}
+
 /// Model names: at most 32 lowercase letters, digits and single underscores, starting with a
 /// letter, so they can be part of table names.
 fn check_name(name: &str) -> Result<(), crate::Error> {
@@ -635,7 +633,46 @@ thread_local! {
     /// when `MODELS` is dropped at the next access as well.
     static CATALOG: Cell<(pg_sys::Oid, pg_sys::Oid)> =
         const { Cell::new((pg_sys::InvalidOid, pg_sys::InvalidOid)) };
-    static MODELS: RefCell<HashMap<String, Rc<Model>>> = RefCell::new(HashMap::new());
+    static MODELS: RefCell<ModelCache> = RefCell::default();
+}
+
+/// Compiled models by name, dropping the least recently used beyond a capacity.
+#[derive(Default)]
+struct ModelCache {
+    /// Each model with the `clock` of its last use.
+    models: HashMap<String, (Rc<Model>, u64)>,
+    clock: u64,
+}
+
+impl ModelCache {
+    fn get(&mut self, name: &str) -> Option<Rc<Model>> {
+        self.clock += 1;
+        let (m, used) = self.models.get_mut(name)?;
+        *used = self.clock;
+        Some(m.clone())
+    }
+
+    fn insert(&mut self, name: &str, m: Rc<Model>, capacity: usize) {
+        while self.models.len() >= capacity
+            && let Some(lru) = self
+                .models
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(name, _)| name.clone())
+        {
+            self.models.remove(&lru);
+        }
+        self.clock += 1;
+        self.models.insert(name.to_owned(), (m, self.clock));
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.models.remove(name);
+    }
+
+    fn clear(&mut self) {
+        self.models.clear();
+    }
 }
 
 unsafe extern "C-unwind" fn on_relcache(_arg: pg_sys::Datum, relid: pg_sys::Oid) {
@@ -708,16 +745,22 @@ fn create_model(
             }
         })?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        let compiled = JsonB(serde_json::to_value(&c)?);
         let inserted = client
             .update(
                 &format!(
-                    "INSERT INTO {EXTSCHEMA}.model (name, conf, compiled, compiler_version) VALUES ($1, $2, $3, $4)
+                    "INSERT INTO {EXTSCHEMA}.model (name, conf, options)
+                    VALUES ($1, $2, pg_catalog.jsonb_strip_nulls(pg_catalog.jsonb_build_object(
+                        'max_hierarchy_level', $3::int, 'role_domain_wildcard', $4::text)))
                     ON CONFLICT (name) DO NOTHING
                     RETURNING 1"
                 ),
                 None,
-                &[model.into(), conf.into(), compiled.into(), COMPILER_VERSION.into()],
+                &[
+                    model.into(),
+                    conf.into(),
+                    max_hierarchy_level.into(),
+                    role_domain_wildcard.into(),
+                ],
             )?
             .len();
         (inserted > 0).ok_or_else(|| crate::Error::ModelExists(model.to_owned()))?;
@@ -755,21 +798,15 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
-/// Recompiles a model from its stored conf and options with the installed pg_casbin, adds missing
+/// Compiles a model from its stored conf and options with the installed pg_casbin, adds missing
 /// materialized tables, re-creates the indexes and statistics derived from it and rebuilds its role
 /// closures. Rules are kept.
 #[pg_extern(volatile, security_definer)]
 fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        let stored = client.update(
-            &format!(
-                "SELECT conf, (compiled->>'max_hierarchy_level')::int, compiled->>'role_domain_wildcard'
-                FROM {EXTSCHEMA}.model WHERE name = $1 FOR UPDATE"
-            ),
-            Some(1),
-            &[model.into()],
-        )?;
+        #[allow(deprecated)]
+        let stored = client.update(&stored_model_sql("FOR UPDATE"), Some(1), &[model.into()])?;
         if stored.is_empty() {
             return Err(crate::Error::ModelNotFound(model.to_owned()));
         }
@@ -784,15 +821,6 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
             name: model.to_owned(),
             source,
         })?;
-        let compiled = JsonB(serde_json::to_value(&c)?);
-        client.update(
-            &format!(
-                "UPDATE {EXTSCHEMA}.model SET compiled = $2, compiler_version = $3, updated_at = now()
-                WHERE name = $1"
-            ),
-            None,
-            &[model.into(), compiled.into(), COMPILER_VERSION.into()],
-        )?;
         MODELS.with(|ms| ms.borrow_mut().remove(model));
         let drops = client
             .select(c.drop_index_sql().as_str(), None, &[])?
@@ -1111,9 +1139,15 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         {
             let conf = std::fs::read_to_string(dir.unwrap().path().join("model.conf")).unwrap();
             let m = compile(&conf, 10, None).unwrap();
-            let json = |m: &Model| serde_json::to_value(m).unwrap();
             let reparsed = compile(&m.to_string(), 10, None).unwrap();
-            assert_eq!(json(&reparsed), json(&m), "{conf}");
+            let checks = |m: &Model| {
+                m.matchers
+                    .iter()
+                    .map(|m| m.checks.borrow().clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(reparsed.to_string(), m.to_string(), "{conf}");
+            assert_eq!(checks(&reparsed), checks(&m), "{conf}");
         }
     }
 
@@ -1190,50 +1224,35 @@ m5 = r.sub == \"p3_admin\"
         assert_eq!(m.arity("p3"), Some(2));
         assert_eq!(m.arity("p1"), None);
         assert_eq!(m.arity("p4"), None);
-        let compiled: Vec<_> = m
-            .matchers
-            .iter()
-            .map(|m| {
-                let checks: Vec<_> = m.checks.iter().map(|(e, rules, _)| (*e, *rules)).collect();
-                (m.r, m.p, checks)
-            })
-            .collect();
+        let compiled = || {
+            m.matchers
+                .iter()
+                .map(|m| {
+                    let mut checks: Vec<_> = m.checks.borrow().keys().copied().collect();
+                    checks.sort_by_key(|(e, rules)| (format!("{e:?}"), *rules));
+                    (m.r, m.p, m.bindable, checks)
+                })
+                .collect::<Vec<_>>()
+        };
         use Effect::{Allow, DenyOverride};
+        // Creating the model compiles one check per matcher, which validates it.
         assert_eq!(
-            compiled,
+            compiled(),
             [
-                (
-                    Some(0),
-                    Some(0),
-                    vec![(Allow, Some(0)), (DenyOverride, Some(0))]
-                ),
-                (
-                    Some(1),
-                    Some(1),
-                    vec![(Allow, Some(1)), (DenyOverride, Some(1))]
-                ),
+                (Some(0), Some(0), true, vec![(Allow, Some(0))]),
+                (Some(1), Some(1), true, vec![(Allow, Some(1))]),
                 // m3 reads no p field: evaluated once against an empty rule, whatever the p.
-                (Some(0), None, vec![(Allow, None), (DenyOverride, None)]),
+                (Some(0), None, true, vec![(Allow, None)]),
                 // m4 reads both p and p2, so no context can evaluate it.
-                (None, None, vec![]),
-                // m5 mentions p3_ in a literal: casbin-go then evaluates it against p3's rules.
-                (
-                    Some(0),
-                    None,
-                    vec![
-                        (Allow, None),
-                        (Allow, Some(2)),
-                        (DenyOverride, None),
-                        (DenyOverride, Some(2))
-                    ]
-                ),
+                (None, None, false, vec![]),
+                (Some(0), None, true, vec![(Allow, None)]),
             ]
         );
         let check = |ctx: &str| {
             let ctx = m
                 .context("", ["r", "p", "e", "m"].map(|s| ctx_part(ctx, s)))
                 .unwrap();
-            m.check(ctx).to_owned()
+            m.check(ctx).to_string()
         };
         assert_eq!(check("r p2 e m3"), check("r p3 e m3"));
         assert!(!check("r p e m3").contains("rule_test"));
@@ -1244,6 +1263,14 @@ m5 = r.sub == \"p3_admin\"
         assert!(check("r2 p2 e m2").contains("($1 = p.v0)"));
         // The eft field of the context's policy definition decides.
         assert!(check("r2 p2 e2 m2").contains("p.v2 = 'deny'"));
+        // Others are compiled on first use; contexts differing in an unread p share one.
+        let m5 = &compiled()[4].3;
+        assert_eq!(m5, &[(Allow, None), (Allow, Some(2))]);
+        assert_eq!(
+            compiled()[2].3,
+            [(Allow, None), (DenyOverride, None)],
+            "m3 in contexts with p, p2, p3 and e, e2"
+        );
         let ddl: Vec<String> = m.create_suggested_index_sql_iter().collect();
         for stmt in [
             "CREATE INDEX ON pgcasbin.rule_test__p (v1, v0, v2)",
@@ -1295,6 +1322,24 @@ m5 = r.sub == \"p3_admin\"
             ctx("", ["", "", "", "m4"]).unwrap_err(),
             "matcher of model \"test\" reads p2.obj, which enforce context (r, p, e, m4) does not bind"
         );
+    }
+
+    #[test]
+    fn model_cache_drops_the_least_recently_used() {
+        let model = || Rc::new(compile(RBAC, 10, None).unwrap());
+        let mut cache = ModelCache::default();
+        for i in 0..3 {
+            cache.insert(&format!("m{i}"), model(), 3);
+        }
+        assert!(cache.get("m0").is_some());
+        cache.insert("new", model(), 3);
+        assert_eq!(cache.models.len(), 3);
+        assert!(cache.get("m0").is_some(), "used recently");
+        assert!(cache.get("m1").is_none(), "least recently used");
+        assert!(cache.get("new").is_some());
+        // A lowered capacity drops models down to it at the next insert.
+        cache.insert("newer", model(), 2);
+        assert_eq!(cache.models.len(), 2);
     }
 
     #[test]

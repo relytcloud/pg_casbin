@@ -62,13 +62,36 @@ select p->>'obj' as obj from pgcasbin.get_policy('p', 'acl') p where p->>'sub' =
  data1
 (1 row)
 
--- The compiled form is readable for debugging.
-select c ->> 2 from pgcasbin.model, jsonb_array_elements(compiled #> '{matchers,0,checks}') c where name = 'acl';
-                                                                                                                           ?column?                                                                                                                            
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- select exists (select 1 from (select id, v0, v1, v2, v3, v4, v5 from pgcasbin.rule_acl__p union all select null::bigint, '', '', '', '', '', '' where not exists (select 1 from pgcasbin.rule_acl__p)) p where (($1 = p.v0) and ($2 = p.v1) and ($3 = p.v2)))
+-- The query an inlined call becomes is logged at DEBUG1.
+set client_min_messages = debug1;
+select pgcasbin.enforce(array['alice', 'data1', 'read'], 'acl');
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT (EXISTS ( SELECT 1
+           FROM ( SELECT rule_acl__p.id,
+                    rule_acl__p.v0,
+                    rule_acl__p.v1,
+                    rule_acl__p.v2,
+                    rule_acl__p.v3,
+                    rule_acl__p.v4,
+                    rule_acl__p.v5
+                   FROM pgcasbin.rule_acl__p
+                UNION ALL
+                 SELECT NULL::bigint AS int8,
+                    ''::text,
+                    ''::text,
+                    ''::text,
+                    ''::text,
+                    ''::text,
+                    ''::text
+                  WHERE NOT (EXISTS ( SELECT 1
+                           FROM pgcasbin.rule_acl__p))) p
+          WHERE 'alice'::text = p.v0 AND 'data1'::text = p.v1 AND 'read'::text = p.v2)) AS enforce
+ enforce 
+---------
+ t
 (1 row)
 
+reset client_min_messages;
 select pgcasbin.drop_model('acl');
  drop_model 
 ------------

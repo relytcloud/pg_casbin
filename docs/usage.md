@@ -49,8 +49,8 @@ A model is Casbin `.conf` text registered under a name of up to 32 lowercase let
 
 - `create_model(conf, model, max_hierarchy_level, role_domain_wildcard)`: register a model.
 - `drop_model(model)`: drop a model and its rules. To change a model, drop and re-create it.
-- `refresh_model(model)`: recompile a model and rebuild its indexes and role closures, keeping its rules.
-- Table `pgcasbin.model`: registered models and their `.conf` text.
+- `refresh_model(model)`: rebuild a model's indexes and role closures, keeping its rules.
+- Table `pgcasbin.model`: registered models, their `.conf` text and options. Each session compiles a model on first use and keeps up to `pgcasbin.model_cache_size` (default 64) compiled models.
 
 Supported:
 
@@ -74,7 +74,7 @@ Supported:
 `enforce(request, model, context, r, p, e, m)` returns whether the model allows the request.
 
 - Use it in `WHERE` or `JOIN ... ON` with request fields from columns to filter rows by permission (top-k search, pagination, joins).
-- With literal model and context arguments, the planner inlines it into joins with the rule tables. Otherwise it runs per row and raises a NOTICE. Check with `explain`: no `Filter: pgcasbin.enforce(...)` should remain.
+- With literal model and context arguments, the planner inlines it into joins with the rule tables. Otherwise it runs per row and raises a NOTICE. Check with `explain`: no `Filter: pgcasbin.enforce(...)` should remain. `set client_min_messages = debug1` logs the SQL a query was rewritten to.
 - A NULL request field gives false. No privileges are needed.
 
 ```sql

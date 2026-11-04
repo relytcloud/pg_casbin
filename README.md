@@ -86,6 +86,11 @@ where casbin-go leaves the result unspecified, pg_casbin behaves as follows.
   reachable along several paths, the deepest level wins; casbin-go's result depends on map
   iteration order. Levels are capped at 64, and members of cycles that no root reaches get
   level 1. casbin-rs does not support this effect.
+- **`subjectPriority` with several effects:** pg_casbin orders by subject level in every context
+  whose effect is `subjectPriority`, and only there. casbin-go sorts rules by subject level only
+  when `e` itself is `subjectPriority`, and then for every policy definition: an `e2 =
+  subjectPriority(...)` decides by priority and load order, and with `e = subjectPriority(...)`,
+  contexts using a `priority` effect also break priority ties by subject level.
 - **Built-in functions** (`keyMatch2`..`keyMatch5`, `regexMatch`, `globMatch`, `ipMatch`) are
   evaluated by casbin-rs's implementations; edge cases follow casbin-rs rather than casbin-go.
   Invalid patterns (a bad regular expression or network) raise an SQL error.

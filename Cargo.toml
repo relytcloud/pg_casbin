@@ -1,6 +1,6 @@
 [package]
 name = "pg_casbin"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [lib]
@@ -23,8 +23,6 @@ pgrx-bench = { version = "=0.18.1", optional = true }
 pastey = { version = "0.2", optional = true }
 pollster = "1.0.1"
 rhai = { version = "1", features = ["internals"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
 

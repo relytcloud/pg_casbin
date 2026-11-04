@@ -458,7 +458,7 @@ impl Model {
             } else {
                 let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
                 let sql = self.check(ctx);
-                let s = std::rc::Rc::new(client.prepare(sql, &types)?.keep());
+                let s = std::rc::Rc::new(client.prepare(&*sql, &types)?.keep());
                 self.prepared_checks.borrow_mut().insert(ctx, s.clone());
                 s
             };
@@ -509,6 +509,8 @@ impl Model {
             }
             None => format!("({empty}) p(id, {columns})"),
         };
+        // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
+        // SetFieldIndex; they are found by name only.
         let field = |name: &str| {
             policy
                 .iter()

@@ -1,11 +1,10 @@
 -- Catalog and rule storage, created before pg_casbin's functions.
 
 create table @extschema@.model (
-  name             text primary key check (name ~ '^[a-z][a-z0-9]*(_[a-z0-9]+)*$' and length(name) <= 32),
-  conf             text not null,          -- verbatim Casbin model text (source of truth)
-  compiled         jsonb not null,         -- derived from conf; rebuilt on extension upgrade
-  compiler_version int not null,
-  updated_at       timestamptz not null default now()
+  name       text primary key check (name ~ '^[a-z][a-z0-9]*(_[a-z0-9]+)*$' and length(name) <= 32),
+  conf       text not null,                -- verbatim Casbin model text, compiled on first use
+  options    jsonb not null default '{}',  -- create_model's options; unset ones take defaults
+  updated_at timestamptz not null default now()
 );
 select pg_catalog.pg_extension_config_dump('@extschema@.model', '');
 

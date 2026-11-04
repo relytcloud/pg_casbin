@@ -117,7 +117,7 @@ impl Model {
         let policy_indexes = self
             .matchers
             .iter()
-            .filter(|m| !m.checks.is_empty())
+            .filter(|m| m.bindable)
             .flat_map(|m| self.policy_index_sql(m))
             .unique();
         // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.

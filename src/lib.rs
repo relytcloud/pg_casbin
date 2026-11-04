@@ -29,6 +29,7 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    model::register_gucs();
     model::register_relcache_callback();
     rewrite::register_syscache_callback();
     rewrite::register_planner_hook();
@@ -56,8 +57,6 @@ enum Error {
     ModelExists(String),
     #[error("model \"{0}\" does not exist")]
     ModelNotFound(String),
-    #[error("model \"{0}\" was compiled by an older pg_casbin; run pgcasbin.refresh_model('{0}')")]
-    OutdatedModel(String),
     #[error(
         "could not serialize access: a concurrent transaction is changing role links of model \"{0}\""
     )]
@@ -116,13 +115,11 @@ enum Error {
     #[error("rule has no field \"{key}\"; its fields are: {}", fields.join(", "))]
     UnknownRuleField { key: String, fields: Vec<String> },
 
-    // From pgrx and serde.
+    // From pgrx.
     #[error(transparent)]
     Spi(#[from] pgrx::spi::Error),
     #[error(transparent)]
     Trigger(#[from] pgrx::PgTriggerError),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
 }
 
 /// Postgres helpers.

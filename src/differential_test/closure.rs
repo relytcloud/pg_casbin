@@ -154,10 +154,9 @@ mod tests {
         }
     }
 
-    /// A model left by an older pg_casbin errors until refresh_model recompiles it; the refresh
-    /// keeps its rules, indexes and closure.
+    /// refresh_model rebuilds a lost role closure, keeping the model's rules and indexes.
     #[pg_test]
-    fn refresh_model_recompiles_an_outdated_model() {
+    fn refresh_model_rebuilds_what_is_derived() {
         setup(
             "refresh",
             RBAC,
@@ -171,19 +170,8 @@ mod tests {
             )
         };
         let before = (indexes(), closure_rows("refresh"));
-        Spi::run(
-            "update pgcasbin.model set compiler_version = 0, compiled = '{}' where name = 'refresh';
-             delete from pgcasbin.role_closure where model = 'refresh'",
-        )
-        .unwrap();
-        unsafe {
-            pg_sys::CacheInvalidateRelcacheByRelid(crate::model::model_relid_and_owner().0);
-            pg_sys::CommandCounterIncrement();
-        }
-        assert!(matches!(
-            crate::model::Model::new_from_cached("refresh"),
-            Err(crate::Error::OutdatedModel(_))
-        ));
+        Spi::run("delete from pgcasbin.role_closure where model = 'refresh'").unwrap();
+        assert!(!pg_enforce("refresh", &["bob", "data", "read"]));
         Spi::run("select pgcasbin.refresh_model('refresh')").unwrap();
         assert!(pg_enforce("refresh", &["bob", "data", "read"]));
         assert_eq!((indexes(), closure_rows("refresh")), before);

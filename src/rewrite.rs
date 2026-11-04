@@ -12,7 +12,7 @@ use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
 use std::cell::Cell;
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
@@ -33,7 +33,14 @@ unsafe extern "C-unwind" fn planner_hook(
     bound_params: pg_sys::ParamListInfo,
 ) -> *mut pg_sys::PlannedStmt {
     if should_rewrite(parse.cast(), null_mut()) {
-        rewrite_query(parse, &[]);
+        let rewritten = rewrite_query(parse, &[]);
+        if rewritten && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
+            let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
+            debug1!(
+                "{EXTSCHEMA} rewrote the query as:\n{}",
+                sql.to_string_lossy()
+            );
+        }
     }
     match PREV_PLANNER_HOOK {
         Some(prev) => prev(parse, query_string, cursor_options, bound_params),
@@ -120,30 +127,36 @@ struct Rewrite {
     list_rtes: Vec<ListRte>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
+    /// Set when a call was replaced at this level or in its subqueries.
+    rewritten: bool,
 }
 
-/// Rewrites query `q`, given the rewritten FROM items of the queries enclosing it.
-unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[ListRte]) {
-    let mut list_rtes: Vec<ListRte> = outer
-        .iter()
-        .map(|rte| ListRte {
-            depth: rte.depth + 1,
-            ..rte.clone()
-        })
-        .collect();
+/// Rewrites query `q`, given the rewritten FROM items of the queries enclosing it; whether it
+/// replaced a call.
+unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[ListRte]) -> bool {
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable);
-    for (i, rte) in rtable.iter_ptr().enumerate() {
-        if let Some(fields) = rewrite_list_rte(rte) {
-            list_rtes.push(ListRte {
+    let mut list_rtes = rtable
+        .iter_ptr()
+        .enumerate()
+        .filter_map(|(i, rte)| {
+            rewrite_list_rte(rte).map(|fields| ListRte {
                 depth: 0,
                 rti: i as u32 + 1,
                 fields,
-            });
-        }
-    }
+            })
+        })
+        .collect::<Vec<_>>();
+    let rewritten = !list_rtes.is_empty();
+
+    list_rtes.extend(outer.iter().map(|rte| ListRte {
+        depth: rte.depth + 1,
+        ..rte.clone()
+    }));
+
     let mut rewrite = Rewrite {
         list_rtes,
         sublinks: false,
+        rewritten,
     };
     pg_sys::query_tree_mutator_impl(
         q,
@@ -154,6 +167,7 @@ unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[ListRte]) {
     if rewrite.sublinks {
         (*q).hasSubLinks = true;
     }
+    rewrite.rewritten
 }
 
 #[pg_guard]
@@ -164,11 +178,14 @@ unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> 
     let rewrite = &mut *cx.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
-            rewrite_query(node.cast(), &rewrite.list_rtes);
+            rewrite.rewritten |= rewrite_query(node.cast(), &rewrite.list_rtes);
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => {
-            rewrite_enforce(node.cast()).inspect(|_| rewrite.sublinks = true)
+            rewrite_enforce(node.cast()).inspect(|_| {
+                rewrite.sublinks = true;
+                rewrite.rewritten = true;
+            })
         }
         NodeTag::T_OpExpr => rewrite_list_op(node.cast(), &rewrite.list_rtes),
         _ => None,
@@ -347,7 +364,7 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
     let sql = model.check(ctx);
-    let expr = parse_select(sql, &types)[0];
+    let expr = parse_select(&sql, &types)[0];
     let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, (&raw mut owner).cast());
     let mut substitution = Substitution {

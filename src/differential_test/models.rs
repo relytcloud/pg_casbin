@@ -6,6 +6,23 @@ use pgrx::prelude::*;
 mod tests {
     use super::super::*;
 
+    /// With room for one compiled model, sessions recompile models as they alternate.
+    #[pg_test]
+    fn model_cache_size_bounds_compiled_models() {
+        assert_eq!(
+            Spi::get_one::<String>("show pgcasbin.model_cache_size").unwrap(),
+            Some("64".into())
+        );
+        setup("cache_a", ACL, "p, alice, data, read");
+        setup("cache_b", ACL, "p, bob, data, read");
+        Spi::run("set pgcasbin.model_cache_size = 1").unwrap();
+        for _ in 0..2 {
+            assert!(pg_enforce("cache_a", &["alice", "data", "read"]));
+            assert!(pg_enforce("cache_b", &["bob", "data", "read"]));
+            assert!(!pg_enforce("cache_b", &["alice", "data", "read"]));
+        }
+    }
+
     #[pg_test]
     #[should_panic(expected = "myFunc() is not supported")]
     fn unsupported_matcher_is_rejected() {

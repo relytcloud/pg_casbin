@@ -26,7 +26,9 @@ select pgcasbin.enforce(array['alice', null, 'read'], 'acl');
 select p from pgcasbin.get_policy('p', 'acl') p;
 select p->>'obj' as obj from pgcasbin.get_policy('p', 'acl') p where p->>'sub' = 'alice';
 
--- The compiled form is readable for debugging.
-select c ->> 2 from pgcasbin.model, jsonb_array_elements(compiled #> '{matchers,0,checks}') c where name = 'acl';
+-- The query an inlined call becomes is logged at DEBUG1.
+set client_min_messages = debug1;
+select pgcasbin.enforce(array['alice', 'data1', 'read'], 'acl');
+reset client_min_messages;
 
 select pgcasbin.drop_model('acl');
