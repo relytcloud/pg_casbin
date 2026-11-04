@@ -142,14 +142,21 @@ pub enum Effect {
 }
 
 impl RoleDefinition {
-    pub fn has_domain(self) -> bool {
-        self == RoleDefinition::GroupingWithDomain
+    pub const fn has_domain(self) -> bool {
+        matches!(self, RoleDefinition::GroupingWithDomain)
     }
 
-    pub fn fields(self) -> &'static [&'static str] {
+    pub const fn fields(self) -> &'static [&'static str] {
         match self {
             RoleDefinition::Grouping => &["member", "role"],
             RoleDefinition::GroupingWithDomain => &["member", "role", "dom"],
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            RoleDefinition::Grouping => "_, _",
+            RoleDefinition::GroupingWithDomain => "_, _, _",
         }
     }
 }
@@ -159,9 +166,11 @@ impl std::str::FromStr for RoleDefinition {
     type Err = ();
 
     fn from_str(value: &str) -> Result<RoleDefinition, ()> {
-        match value.split(',').map(str::trim).collect::<Vec<_>>()[..] {
-            ["_", "_"] => Ok(RoleDefinition::Grouping),
-            ["_", "_", "_"] => Ok(RoleDefinition::GroupingWithDomain),
+        // At most three `_`s, so four parts are enough.
+        let parts = value.split(',').map(str::trim).take(4);
+        match parts.clone().all(|p| p == "_").then(|| parts.count()) {
+            Some(2) => Ok(RoleDefinition::Grouping),
+            Some(3) => Ok(RoleDefinition::GroupingWithDomain),
             _ => Err(()),
         }
     }
@@ -170,7 +179,7 @@ impl std::str::FromStr for RoleDefinition {
 /// Prints the role definition's value, e.g. `_, _`.
 impl fmt::Display for RoleDefinition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(vec!["_"; self.fields().len()].join(", ").as_str())
+        f.write_str(self.as_str())
     }
 }
 

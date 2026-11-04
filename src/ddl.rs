@@ -70,11 +70,8 @@ impl Model {
                 let unused_fields = if arity < RULE_COLUMNS {
                     let empty = (arity..RULE_COLUMNS)
                         .map(|i| format!("v{i} = ''"))
-                        .collect::<Vec<_>>();
-                    format!(
-                        "(CONSTRAINT unused_fields_empty CHECK ({}))",
-                        empty.join(" AND ")
-                    )
+                        .join(" AND ");
+                    format!("(CONSTRAINT unused_fields_empty CHECK ({empty}))")
                 } else {
                     String::new()
                 };
@@ -118,7 +115,7 @@ impl Model {
             .matchers
             .iter()
             .filter(|m| m.bindable)
-            .flat_map(|m| self.policy_index_sql(m))
+            .flat_map(|m| self.policy_index_sql_iter(m))
             .unique();
         // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.
         let role_indexes = self.role_types().flat_map(|(gtype, _)| {
@@ -137,22 +134,22 @@ impl Model {
 
     /// Indexes and statistics on the rules of the policy definition `m` reads, over the columns it
     /// compares with the request.
-    fn policy_index_sql(&self, m: &Matcher) -> Vec<String> {
-        let Some(p) = m.p else {
-            return vec![];
-        };
-        let policy_leaf = self.rule_leaf_name(&key("p", p));
-        let root = matcher::parse(&m.expr).expect("compiled matcher parses");
-        let bound_columns = Bound {
-            model: self,
-            r: m.r,
-            p: m.p,
-        }
-        .bound_columns(&root);
-        // One index led by each bound column: whichever request field varies per row of the
-        // enclosing query, the others narrow the rules, and either side of the join can drive.
-        let mut statements: Vec<String> = (0..bound_columns.len())
-            .map(|i| {
+    fn policy_index_sql_iter(&self, m: &Matcher) -> impl Iterator<Item = String> {
+        gen move {
+            let Some(p) = m.p else {
+                return;
+            };
+            let policy_leaf = self.rule_leaf_name(&key("p", p));
+            let root = matcher::parse(&m.expr).expect("compiled matcher parses");
+            let bound_columns = Bound {
+                model: self,
+                r: m.r,
+                p: m.p,
+            }
+            .bound_columns(&root);
+            // One index led by each bound column: whichever request field varies per row of the
+            // enclosing query, the others narrow the rules, and either side of the join can drive.
+            for i in 0..bound_columns.len() {
                 let rest = bound_columns
                     .iter()
                     .enumerate()
@@ -161,16 +158,13 @@ impl Model {
                 let index_columns = std::iter::once(bound_columns[i].as_str())
                     .chain(rest)
                     .join(", ");
-                format!("CREATE INDEX ON {policy_leaf} ({index_columns})")
-            })
-            .collect();
-        if bound_columns.len() > 1 {
-            let statistics_columns = bound_columns.join(", ");
-            statements.push(format!(
-                "CREATE STATISTICS ON {statistics_columns} FROM {policy_leaf}"
-            ));
+                yield format!("CREATE INDEX ON {policy_leaf} ({index_columns})");
+            }
+            if bound_columns.len() > 1 {
+                let statistics_columns = bound_columns.join(", ");
+                yield format!("CREATE STATISTICS ON {statistics_columns} FROM {policy_leaf}");
+            }
         }
-        statements
     }
 
     /// A query listing the statements that drop the indexes and extended statistics

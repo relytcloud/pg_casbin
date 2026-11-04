@@ -9,8 +9,15 @@ use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
-/// `pgcasbin.enforce(request text[], model text default 'default', context text default '',
-/// r text default '', p text default '', e text default '', m text default '') returns bool`.
+/// ```sql
+/// pgcasbin.enforce(
+///   request text[],
+///   model text default 'default',
+///   context text default '',
+///   r text default '', p text default '', e text default '', m text default ''
+/// ) returns bool
+/// ```
+///
 /// Like Casbin's `NewEnforceContext(context)`, the request is checked with definitions
 /// `r{context}`, `p{context}`, `e{context}`, `m{context}`; `r` .. `m` name one of them instead.
 ///
