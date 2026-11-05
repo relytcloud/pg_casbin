@@ -1,0 +1,83 @@
+//! Top-k search over the items a user may read: 10000 items in 100 folders (g2), ranked by a
+//! btree-indexed score standing in for a vector or BM25 index, for users reading 50%, 10%, 1% and
+//! 0.1% of the items.
+
+use pgrx::prelude::*;
+
+#[pg_schema]
+mod benches {
+    use super::super::*;
+
+    const MODEL: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+";
+
+    /// u50, u10 and u1 read 50, 10 and 1 folders; u01 reads 10 items.
+    fn items() {
+        Spi::run(&format!(
+            "select pgcasbin.create_model($m${MODEL}$m$, 'topk');
+             select setseed(0.5);
+             create temp table item (id text primary key, folder int, score float8);
+             insert into item select 'i' || i, i % 100, random() from generate_series(1, 10000) i;
+             create index on item (score);
+             select pgcasbin.add_roles(array(select array[id, 'f' || folder] from item), 'g2', 'topk');
+             select pgcasbin.add_policies(array(
+               select array['u50', 'f' || f, 'read'] from generate_series(0, 49) f union all
+               select array['u10', 'f' || f, 'read'] from generate_series(0, 9) f union all
+               select array['u1', 'f7', 'read'] union all
+               select array['u01', 'i' || i, 'read'] from generate_series(1001, 1010) i
+             ), model => 'topk');
+             analyze item;
+             analyze pgcasbin.rule;
+             analyze pgcasbin.role_closure;"
+        ))
+        .unwrap();
+    }
+
+    /// The 10 best-scored items `user` may read.
+    fn topk(b: &mut Bencher, user: &str) {
+        items();
+        let stmt = prepare(
+            &format!(
+                "select id from item
+                 where pgcasbin.enforce(array['{user}', item.id, 'read'], 'topk')
+                 order by score limit 10"
+            ),
+            &[],
+        );
+        b.iter(move || {
+            let n = Spi::connect(|client| client.select(&stmt, None, &[]).map(|t| t.len()));
+            assert_eq!(n.unwrap(), 10);
+        });
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn topk_50pct_10k_items(b: &mut Bencher) {
+        topk(b, "u50");
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn topk_10pct_10k_items(b: &mut Bencher) {
+        topk(b, "u10");
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn topk_1pct_10k_items(b: &mut Bencher) {
+        topk(b, "u1");
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn topk_01pct_10k_items(b: &mut Bencher) {
+        topk(b, "u01");
+    }
+}

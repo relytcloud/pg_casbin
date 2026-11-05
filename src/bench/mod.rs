@@ -13,6 +13,9 @@
 //! 20-level tree into a new model in one statement. The `drives_*` benches do the same writes on
 //! 100 drives in one model, as domains of g2.
 //!
+//! The `topk_*` benches time a top-k search filtered by enforce at 50%, 10%, 1% and 0.1% of
+//! the items readable.
+//!
 //! Compare fitting in memory with spilling out of shared_buffers:
 //!
 //!     cargo pgrx bench --group-name memory --postgresql-conf shared_buffers=4GB
@@ -21,6 +24,7 @@
 mod bulk;
 mod drive;
 mod rbac;
+mod topk;
 
 use casbin::{CoreApi, DefaultModel, Enforcer, MgmtApi, StringAdapter};
 use pgrx::prelude::*;
