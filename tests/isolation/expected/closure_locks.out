@@ -2,19 +2,9 @@ Parsed test spec with 3 sessions
 
 starting permutation: s1_begin s1_file s2_begin s2_file s1_commit s2_commit s3_check
 step s1_begin: begin;
-step s1_file: select pgcasbin.add_role(array['f1', 'd'], model => 'iso');
-add_role
---------
-t       
-(1 row)
-
+step s1_file: insert into pgcasbin.rule_iso__g (member, role) values ('f1', 'd');
 step s2_begin: begin;
-step s2_file: select pgcasbin.add_role(array['f2', 'd'], model => 'iso');
-add_role
---------
-t       
-(1 row)
-
+step s2_file: insert into pgcasbin.rule_iso__g (member, role) values ('f2', 'd');
 step s1_commit: commit;
 step s2_commit: commit;
 step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root;
@@ -26,19 +16,9 @@ t         |f
 
 starting permutation: s1_begin s1_file s2_begin s2_policy s2_commit s1_commit s3_check
 step s1_begin: begin;
-step s1_file: select pgcasbin.add_role(array['f1', 'd'], model => 'iso');
-add_role
---------
-t       
-(1 row)
-
+step s1_file: insert into pgcasbin.rule_iso__g (member, role) values ('f1', 'd');
 step s2_begin: begin;
-step s2_policy: select pgcasbin.add_policy(array['root', 'doc'], model => 'iso');
-add_policy
-----------
-t         
-(1 row)
-
+step s2_policy: insert into pgcasbin.rule_iso__p (sub, obj) values ('root', 'doc');
 step s2_commit: commit;
 step s1_commit: commit;
 step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root;
@@ -50,19 +30,9 @@ t         |f
 
 starting permutation: s1_begin s1_move s2_begin s2_file_at_target s1_commit s2_commit s3_check
 step s1_begin: begin;
-step s1_move: select pgcasbin.update_role(array['d', 'root'], array['d', 'e'], model => 'iso');
-update_role
------------
-t          
-(1 row)
-
+step s1_move: update pgcasbin.rule_iso__g set role = 'e' where (member, role) = ('d', 'root');
 step s2_begin: begin;
-step s2_file_at_target: select pgcasbin.add_role(array['f4', 'e'], model => 'iso');
-add_role
---------
-t       
-(1 row)
-
+step s2_file_at_target: insert into pgcasbin.rule_iso__g (member, role) values ('f4', 'e');
 step s1_commit: commit;
 step s2_commit: commit;
 step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root;
@@ -74,21 +44,11 @@ t         |f
 
 starting permutation: s1_begin s1_move s2_begin s2_file_in_moved s1_commit s2_commit s3_check
 step s1_begin: begin;
-step s1_move: select pgcasbin.update_role(array['d', 'root'], array['d', 'e'], model => 'iso');
-update_role
------------
-t          
-(1 row)
-
+step s1_move: update pgcasbin.rule_iso__g set role = 'e' where (member, role) = ('d', 'root');
 step s2_begin: begin;
-step s2_file_in_moved: select pgcasbin.add_role(array['f3', 'f'], model => 'iso'); <waiting ...>
+step s2_file_in_moved: insert into pgcasbin.rule_iso__g (member, role) values ('f3', 'f'); <waiting ...>
 step s1_commit: commit;
 step s2_file_in_moved: <... completed>
-add_role
---------
-t       
-(1 row)
-
 step s2_commit: commit;
 step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root;
 closure_ok|a_reaches_root
@@ -99,21 +59,11 @@ t         |f
 
 starting permutation: s1_begin s1_link s2_begin s2_link s1_commit s2_commit s3_check
 step s1_begin: begin;
-step s1_link: select pgcasbin.add_role(array['a', 'b'], model => 'iso');
-add_role
---------
-t       
-(1 row)
-
+step s1_link: insert into pgcasbin.rule_iso__g (member, role) values ('a', 'b');
 step s2_begin: begin;
-step s2_link: select pgcasbin.add_role(array['b', 'root'], model => 'iso'); <waiting ...>
+step s2_link: insert into pgcasbin.rule_iso__g (member, role) values ('b', 'root'); <waiting ...>
 step s1_commit: commit;
 step s2_link: <... completed>
-add_role
---------
-t       
-(1 row)
-
 step s2_commit: commit;
 step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root;
 closure_ok|a_reaches_root
@@ -124,14 +74,9 @@ t         |t
 
 starting permutation: s1_begin s1_move s2_rr s2_file_in_moved s1_commit s2_commit s3_check
 step s1_begin: begin;
-step s1_move: select pgcasbin.update_role(array['d', 'root'], array['d', 'e'], model => 'iso');
-update_role
------------
-t          
-(1 row)
-
+step s1_move: update pgcasbin.rule_iso__g set role = 'e' where (member, role) = ('d', 'root');
 step s2_rr: begin isolation level repeatable read;
-step s2_file_in_moved: select pgcasbin.add_role(array['f3', 'f'], model => 'iso');
+step s2_file_in_moved: insert into pgcasbin.rule_iso__g (member, role) values ('f3', 'f');
 ERROR:  could not serialize access: a concurrent transaction is changing role links of model "iso"
 step s1_commit: commit;
 step s2_commit: commit;
@@ -144,14 +89,9 @@ t         |f
 
 starting permutation: s1_begin s1_link s2_rr s2_link s1_commit s2_commit s3_check
 step s1_begin: begin;
-step s1_link: select pgcasbin.add_role(array['a', 'b'], model => 'iso');
-add_role
---------
-t       
-(1 row)
-
+step s1_link: insert into pgcasbin.rule_iso__g (member, role) values ('a', 'b');
 step s2_rr: begin isolation level repeatable read;
-step s2_link: select pgcasbin.add_role(array['b', 'root'], model => 'iso'); <waiting ...>
+step s2_link: insert into pgcasbin.rule_iso__g (member, role) values ('b', 'root'); <waiting ...>
 step s1_commit: commit;
 step s2_link: <... completed>
 ERROR:  could not serialize access due to concurrent update

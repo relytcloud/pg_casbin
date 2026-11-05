@@ -2,21 +2,11 @@ Parsed test spec with 3 sessions
 
 starting permutation: s1_begin s1_remove s2_begin s2_add s1_commit s2_commit s3_check
 step s1_begin: begin;
-step s1_remove: select pgcasbin.remove_policy(array['bob', 'doc', 'read'], model => 'refl');
-remove_policy
--------------
-t            
-(1 row)
-
+step s1_remove: delete from pgcasbin.rule_refl__p where (sub, obj, act) = ('bob', 'doc', 'read');
 step s2_begin: begin;
-step s2_add: select pgcasbin.add_policy(array['bob', 'doc', 'write'], model => 'refl'); <waiting ...>
+step s2_add: insert into pgcasbin.rule_refl__p (sub, obj, act) values ('bob', 'doc', 'write'); <waiting ...>
 step s1_commit: commit;
 step s2_add: <... completed>
-add_policy
-----------
-t         
-(1 row)
-
 step s2_commit: commit;
 step s3_check: select reflexive_ok(), pgcasbin.enforce(array[u.name, 'doc', 'write'], 'refl') as bob_writes from (select 'bob' as name) u;
 reflexive_ok|bob_writes
@@ -27,21 +17,11 @@ t           |t
 
 starting permutation: s2_begin s2_add s1_begin s1_remove s2_commit s1_commit s3_check
 step s2_begin: begin;
-step s2_add: select pgcasbin.add_policy(array['bob', 'doc', 'write'], model => 'refl');
-add_policy
-----------
-t         
-(1 row)
-
+step s2_add: insert into pgcasbin.rule_refl__p (sub, obj, act) values ('bob', 'doc', 'write');
 step s1_begin: begin;
-step s1_remove: select pgcasbin.remove_policy(array['bob', 'doc', 'read'], model => 'refl'); <waiting ...>
+step s1_remove: delete from pgcasbin.rule_refl__p where (sub, obj, act) = ('bob', 'doc', 'read'); <waiting ...>
 step s2_commit: commit;
 step s1_remove: <... completed>
-remove_policy
--------------
-t            
-(1 row)
-
 step s1_commit: commit;
 step s3_check: select reflexive_ok(), pgcasbin.enforce(array[u.name, 'doc', 'write'], 'refl') as bob_writes from (select 'bob' as name) u;
 reflexive_ok|bob_writes
@@ -52,19 +32,9 @@ t           |t
 
 starting permutation: s2_begin s2_add s1_rr s1_remove s2_commit s1_commit s3_check
 step s2_begin: begin;
-step s2_add: select pgcasbin.add_policy(array['bob', 'doc', 'write'], model => 'refl');
-add_policy
-----------
-t         
-(1 row)
-
+step s2_add: insert into pgcasbin.rule_refl__p (sub, obj, act) values ('bob', 'doc', 'write');
 step s1_rr: begin isolation level repeatable read;
-step s1_remove: select pgcasbin.remove_policy(array['bob', 'doc', 'read'], model => 'refl');
-remove_policy
--------------
-t            
-(1 row)
-
+step s1_remove: delete from pgcasbin.rule_refl__p where (sub, obj, act) = ('bob', 'doc', 'read');
 step s2_commit: commit;
 step s1_commit: commit;
 step s3_check: select reflexive_ok(), pgcasbin.enforce(array[u.name, 'doc', 'write'], 'refl') as bob_writes from (select 'bob' as name) u;

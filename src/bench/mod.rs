@@ -1,6 +1,6 @@
 //! `cargo pgrx bench`: pg_casbin against casbin-rs over a [#rules, #roles] matrix, for enforce and
 //! for adding a rule (`add_policy`), a user to a role (`add_member`) and a parent to a role
-//! (`add_inherit`). Each write adds a new rule; casbin-rs only updates its in-memory model.
+//! (`add_inherit`), which pg_casbin inserts into the rule tables. Each write adds a new rule; casbin-rs only updates its in-memory model.
 //!
 //! Rule i grants role r(i % roles) read on object o(i); roles form a 4-ary hierarchy and each of
 //! USERS users has one role. Both engines answer the same requests: half for an object of the

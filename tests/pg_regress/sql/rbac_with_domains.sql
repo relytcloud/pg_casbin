@@ -14,21 +14,21 @@ e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
 m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.act
 $$, 'kb');
 
-select pgcasbin.add_policies(array[
-  array['admin', 't1', 'ds_all', 'read', 'allow'],
-  array['team_ml', 't1', 'ds_sales', 'read', 'allow'],
-  array['bob', 't1', 'src2', 'read', 'deny'],
-  array['carol', 't2', 'ds_hr', 'read', 'allow']], model => 'kb');
-select pgcasbin.add_roles(array[
-  array['alice', 'admin', 't1'],
-  array['bob', 'team_ml', 't1'],
-  array['carol', 'admin', 't2']], model => 'kb');
-select pgcasbin.add_roles(array[
-  array['src1', 'ds_sales'],
-  array['src2', 'ds_sales'],
-  array['src3', 'ds_hr'],
-  array['ds_sales', 'ds_all'],
-  array['ds_hr', 'ds_all']], 'g2', 'kb');
+insert into pgcasbin.rule_kb__p (sub, dom, obj, act, eft) values
+  ('admin', 't1', 'ds_all', 'read', 'allow'),
+  ('team_ml', 't1', 'ds_sales', 'read', 'allow'),
+  ('bob', 't1', 'src2', 'read', 'deny'),
+  ('carol', 't2', 'ds_hr', 'read', 'allow');
+insert into pgcasbin.rule_kb__g (member, role, dom) values
+  ('alice', 'admin', 't1'),
+  ('bob', 'team_ml', 't1'),
+  ('carol', 'admin', 't2');
+insert into pgcasbin.rule_kb__g2 (member, role) values
+  ('src1', 'ds_sales'),
+  ('src2', 'ds_sales'),
+  ('src3', 'ds_hr'),
+  ('ds_sales', 'ds_all'),
+  ('ds_hr', 'ds_all');
 
 create table datasource (id text primary key, emb float8);
 insert into datasource values ('src1', 0.1), ('src2', 0.2), ('src3', 0.3), ('src4', 0.4);
@@ -50,8 +50,9 @@ order by abs(ds.emb - 0.25)
 limit 2;
 
 -- Rules in t1 that apply to bob through his roles, including the deny.
-select p from pgcasbin.get_policy('p', 'kb') p
-where p @> '{"dom": "t1"}' and pgcasbin.has_link('bob', p->>'sub', 't1', model => 'kb');
+select sub, obj, act, eft from pgcasbin.rule_kb__p p
+where dom = 't1' and pgcasbin.has_link('bob', p.sub, 't1', model => 'kb')
+order by id;
 
 -- Datasources inside a dataset, via the g2 role links.
 select ds.id from datasource ds where pgcasbin.has_link(ds.id, 'ds_all', gtype => 'g2', model => 'kb') order by 1;

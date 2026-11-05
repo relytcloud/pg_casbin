@@ -1,6 +1,6 @@
-//! SQL for a model's objects: table names, and the statements that create and drop its rule and
-//! closure partitions (with indexes, statistics and change triggers). Keeping the closures current
-//! is in `ivm`.
+//! SQL for a model's objects: table names, and the statements that create and drop its rule
+//! tables, read-only adapter views and closure partitions (with indexes, statistics and change
+//! triggers). Keeping the closures current is in `ivm`.
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Bound, Operand, equality};
@@ -8,15 +8,20 @@ use crate::model::{Matcher, Model, RULE_COLUMNS, key};
 use crate::pg::Quote;
 use itertools::Itertools;
 use rhai::Expr;
+use std::collections::HashMap;
+
+/// Suffix of the indexes and statistics that `create_suggested_index_sql_iter` names, numbered:
+/// `rule_docs__p_casbin1`. refresh_model re-creates these and keeps the others.
+const SUGGESTED_SUFFIX: &str = "_casbin";
 
 impl Model {
-    /// `pgcasbin.rule_{name}`, the model's partition of pgcasbin.rule.
+    /// `pgcasbin.rule_{name}`, the view of the model's rules in Casbin's SQL adapter layout.
     #[inline]
-    fn rule_table_name(&self) -> String {
+    fn rule_view_name(&self) -> String {
         format!("{EXTSCHEMA}.rule_{}", self.name)
     }
 
-    /// `pgcasbin.rule_{name}__{ptype}`, the partition of `rule_table_name` for one rule type.
+    /// `pgcasbin.rule_{name}__{ptype}`, the rules of one rule type.
     #[inline]
     pub fn rule_leaf_name(&self, ptype: &str) -> String {
         format!("{EXTSCHEMA}.rule_{}__{ptype}", self.name)
@@ -52,38 +57,37 @@ impl Model {
         format!("{EXTSCHEMA}.subject_level_{}", self.name)
     }
 
-    /// Creates the model's partitions, change triggers and materialized tables, with the reflexive
-    /// closure rows of value ''.
+    /// The columns of rule type `ptype`'s fields, quoted: `"sub", "obj", "act"`.
+    pub fn columns(&self, ptype: &str) -> Vec<String> {
+        self.field_names(ptype)
+            .expect("listed rule type")
+            .iter()
+            .map(|f| f.ident())
+            .collect()
+    }
+
+    /// Creates the model's rule tables, their change triggers, its adapter view and materialized
+    /// tables, with the reflexive closure rows of value ''.
     pub fn create_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
-            let rule_table = self.rule_table_name();
             let model = self.name.quoted();
-            yield format!(
-                "CREATE TABLE {rule_table}
-                PARTITION OF {EXTSCHEMA}.rule FOR VALUES IN ({model})
-                PARTITION BY LIST (ptype)"
-            );
-            yield format!("ALTER TABLE {rule_table} ALTER COLUMN model SET DEFAULT {model}");
             for ptype in self.ptypes() {
                 let rule_leaf = self.rule_leaf_name(&ptype);
-                // Fields the rule type does not define stay '', as Casbin's adapters store them.
-                let arity = self.arity(&ptype).expect("listed rule type");
-                let unused_fields = if arity < RULE_COLUMNS {
-                    let empty = (arity..RULE_COLUMNS)
-                        .map(|i| format!("v{i} = ''"))
-                        .join(" AND ");
-                    format!("(CONSTRAINT unused_fields_empty CHECK ({empty}))")
-                } else {
-                    String::new()
-                };
-                let ptype = ptype.quoted();
+                let columns = self.columns(&ptype);
+                // Fields default to '', as Casbin's adapters store missing ones.
+                let fields = columns
+                    .iter()
+                    .map(|c| format!("{c} text NOT NULL DEFAULT ''"))
+                    .join(", ");
                 yield format!(
-                    "CREATE TABLE {rule_leaf}
-                    PARTITION OF {rule_table} {unused_fields} FOR VALUES IN ({ptype})"
+                    "CREATE TABLE {rule_leaf} (
+                        id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}.rule_id_seq'),
+                        {fields},
+                        PRIMARY KEY ({})
+                    )",
+                    columns.join(", ")
                 );
-            }
-            let rule_leaves = self.ptypes().map(|ptype| self.rule_leaf_name(&ptype));
-            for table in std::iter::once(rule_table).chain(rule_leaves) {
+                let ptype = ptype.quoted();
                 // One trigger per event: Postgres allows transition tables only on such triggers.
                 for (event, transition_tables) in [
                     ("INSERT", "REFERENCING NEW TABLE AS new_rows"),
@@ -97,11 +101,12 @@ impl Model {
                     let trigger = format!("rule_{}", event.to_lowercase());
                     yield format!(
                         "CREATE TRIGGER {trigger}
-                        AFTER {event} ON {table} {transition_tables}
-                        FOR EACH STATEMENT EXECUTE FUNCTION {EXTSCHEMA}._rule_changed({model})"
+                        AFTER {event} ON {rule_leaf} {transition_tables}
+                        FOR EACH STATEMENT EXECUTE FUNCTION {EXTSCHEMA}._rule_changed({model}, {ptype})"
                     );
                 }
             }
+            yield self.create_view_sql();
         }
         .chain(
             self.create_materialized_table_sql_iter()
@@ -113,33 +118,69 @@ impl Model {
         }))
     }
 
-    /// Creates optional indexes and extended statistics that make enforcement fast.
+    /// Creates or replaces view `rule_view_name`: id, ptype and the fields as v0..v5, '' where a
+    /// rule type has fewer.
+    pub fn create_view_sql(&self) -> String {
+        let rules = self
+            .ptypes()
+            .map(|ptype| {
+                let columns = self.columns(&ptype);
+                let fields = (0..RULE_COLUMNS)
+                    .map(|i| {
+                        let column = columns.get(i).map_or("''::text", String::as_str);
+                        format!("{column} AS v{i}")
+                    })
+                    .join(", ");
+                format!(
+                    "SELECT id, {}::text AS ptype, {fields} FROM {}",
+                    ptype.quoted(),
+                    self.rule_leaf_name(&ptype)
+                )
+            })
+            .join(" UNION ALL ");
+        format!("CREATE OR REPLACE VIEW {} AS {rules}", self.rule_view_name())
+    }
+
+    /// Creates optional indexes and extended statistics that make enforcement fast, named
+    /// `<table>_casbin<n>` so that refresh_model can tell them from the user's.
     pub fn create_suggested_index_sql_iter(&self) -> impl Iterator<Item = String> {
-        // Matchers comparing the same fields need the same indexes.
+        // Matchers comparing the same fields need the same indexes. Rule tables of role
+        // definitions need none: closure maintenance looks links up by member, the leading column
+        // of their primary key.
         let policy_indexes = self
             .matchers
             .iter()
             .filter(|m| m.bindable)
-            .flat_map(|m| self.policy_index_sql_iter(m))
-            .unique();
+            .flat_map(|m| self.policy_index_iter(m));
         // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.
-        let role_indexes = self.role_types().flat_map(|(gtype, _)| {
-            let role_leaf = self.rule_leaf_name(&gtype);
+        let closure_indexes = self.role_types().flat_map(|(gtype, _)| {
             let closure_leaf = self.closure_leaf_name(&gtype);
             [
-                // Closure maintenance looks links up by member.
-                format!("CREATE INDEX ON {role_leaf} (v0, v1, v2)"),
-                format!("CREATE INDEX ON {closure_leaf} (member, dom, role)"),
-                format!("CREATE INDEX ON {closure_leaf} (role, dom, member)"),
-                format!("CREATE STATISTICS ON dom, member, role FROM {closure_leaf}"),
+                (closure_leaf.clone(), Suggested::Index, "member, dom, role".to_owned()),
+                (closure_leaf.clone(), Suggested::Index, "role, dom, member".to_owned()),
+                (closure_leaf, Suggested::Statistics, "dom, member, role".to_owned()),
             ]
         });
-        policy_indexes.chain(role_indexes)
+        policy_indexes
+            .chain(closure_indexes)
+            .unique()
+            .scan(HashMap::new(), |counts, (table, kind, columns)| {
+                let n = counts.entry(table.clone()).or_insert(0);
+                *n += 1;
+                let (schema, relation) = table.split_once('.').expect("qualified name");
+                let name = format!("{relation}{SUGGESTED_SUFFIX}{n}");
+                Some(match kind {
+                    Suggested::Index => format!("CREATE INDEX {name} ON {table} ({columns})"),
+                    Suggested::Statistics => {
+                        format!("CREATE STATISTICS {schema}.{name} ON {columns} FROM {table}")
+                    }
+                })
+            })
     }
 
     /// Indexes and statistics on the rules of the policy definition `m` reads, over the columns it
-    /// compares with the request.
-    fn policy_index_sql_iter(&self, m: &Matcher) -> impl Iterator<Item = String> {
+    /// compares with the request, as (table, kind, columns).
+    fn policy_index_iter(&self, m: &Matcher) -> impl Iterator<Item = (String, Suggested, String)> {
         gen move {
             let Some(p) = m.p else {
                 return;
@@ -163,45 +204,78 @@ impl Model {
                 let index_columns = std::iter::once(bound_columns[i].as_str())
                     .chain(rest)
                     .join(", ");
-                yield format!("CREATE INDEX ON {policy_leaf} ({index_columns})");
+                yield (policy_leaf.clone(), Suggested::Index, index_columns);
             }
             if bound_columns.len() > 1 {
-                let statistics_columns = bound_columns.join(", ");
-                yield format!("CREATE STATISTICS ON {statistics_columns} FROM {policy_leaf}");
+                yield (policy_leaf, Suggested::Statistics, bound_columns.join(", "));
             }
         }
     }
 
     /// A query listing the statements that drop the indexes and extended statistics
-    /// `create_suggested_index_sql_iter` made on the model's partitions; those inherited from
-    /// pgcasbin.rule and pgcasbin.role_closure stay.
+    /// `create_suggested_index_sql_iter` made on the model's tables.
     pub fn drop_index_sql(&self) -> String {
-        let leaves = format!(
-            "SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent IN ({}::pg_catalog.regclass, {}::pg_catalog.regclass)",
-            self.rule_table_name().quoted(),
+        let tables = format!(
+            "{} UNION ALL SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = {}::pg_catalog.regclass",
+            Self::rule_leaves_sql(&self.name, "oid"),
             self.closure_table_name().quoted()
         );
+        let suggested = format!("'{SUGGESTED_SUFFIX}[0-9]+$'");
         format!(
             "SELECT pg_catalog.format('DROP INDEX %s', i.indexrelid::pg_catalog.regclass)
-            FROM pg_catalog.pg_index i
-            WHERE i.indrelid IN ({leaves})
-            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = i.indexrelid)
+            FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+            WHERE i.indrelid IN ({tables}) AND c.relname ~ {suggested}
             UNION ALL
             SELECT pg_catalog.format('DROP STATISTICS %s.%I', s.stxnamespace::pg_catalog.regnamespace, s.stxname)
             FROM pg_catalog.pg_statistic_ext s
-            WHERE s.stxrelid IN ({leaves})"
+            WHERE s.stxrelid IN ({tables}) AND s.stxname ~ {suggested}"
         )
     }
 
-    /// Drops a model's partitions. Takes only the name: a model compiled by an older pg_casbin
-    /// cannot be loaded, yet must stay droppable.
+    /// A query selecting `column` of pg_class for the rule tables of model `name`, found by name:
+    /// `rule_{name}__` starts no other model's, as model names have no `__`.
+    pub fn rule_leaves_sql(name: &str, column: &str) -> String {
+        format!(
+            "SELECT {column} FROM pg_catalog.pg_class
+            WHERE relnamespace = {}::pg_catalog.regnamespace AND relkind = 'r'
+            AND pg_catalog.starts_with(relname, {})",
+            EXTSCHEMA.quoted(),
+            format!("rule_{name}__").quoted()
+        )
+    }
+
+    /// Drops a model's view and materialized tables; its rule tables are listed by
+    /// `rule_leaves_sql`. Takes only the name: a model compiled by an older pg_casbin cannot be
+    /// loaded, yet must stay droppable.
     pub fn drop_sql_iter(name: &str) -> impl Iterator<Item = String> {
         gen move {
-            yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.rule_{name}");
+            yield format!("DROP VIEW IF EXISTS {EXTSCHEMA}.rule_{name}");
             for table in ["role_closure", "role_node", "subject_level"] {
                 yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.{table}_{name}");
             }
         }
+    }
+
+    /// Creates or replaces view pgcasbin.rule, every model's rules in Casbin's SQL adapter layout,
+    /// over the views of `models`.
+    pub fn create_rule_view_sql(models: &[String]) -> String {
+        let rules = if models.is_empty() {
+            "SELECT NULL::bigint AS id, NULL::text AS model, NULL::text AS ptype, \
+             NULL::text AS v0, NULL::text AS v1, NULL::text AS v2, \
+             NULL::text AS v3, NULL::text AS v4, NULL::text AS v5 WHERE false"
+                .to_owned()
+        } else {
+            models
+                .iter()
+                .map(|m| {
+                    format!(
+                        "SELECT id, {}::text AS model, ptype, v0, v1, v2, v3, v4, v5 FROM {EXTSCHEMA}.rule_{m}",
+                        m.quoted()
+                    )
+                })
+                .join(" UNION ALL ")
+        };
+        format!("CREATE OR REPLACE VIEW {EXTSCHEMA}.rule AS {rules}")
     }
 
     /// Whether member $1 reaches role $2 through role definition `gtype` in domain $3 or $4.
@@ -266,6 +340,14 @@ impl Bound<'_> {
                 }
             }
         });
-        cols.into_iter().map(|i| format!("v{i}")).collect()
+        let fields = &self.model.policies[usize::from(self.p.expect("reads p fields"))];
+        cols.into_iter().map(|i| fields[i].ident()).collect()
     }
+}
+
+/// What `create_suggested_index_sql_iter` creates.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Suggested {
+    Index,
+    Statistics,
 }

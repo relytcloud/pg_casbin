@@ -22,19 +22,18 @@ create table docs (id text primary key, body text);
 insert into docs select 'doc' || g, repeat('x', 50) from generate_series(1, 20000) g;
 
 -- alice's role grants 5 documents, bob's 15000.
-select pgcasbin.add_policies(array(select array['reader', 'doc' || g, 'read'] from generate_series(1, 5) g), model => 'card');
-select pgcasbin.add_policies(array(select array['staff', 'doc' || g, 'read'] from generate_series(1, 15000) g), model => 'card');
-select pgcasbin.add_roles(array[array['alice', 'reader'], array['bob', 'staff']], model => 'card');
+insert into pgcasbin.rule_card__p (sub, obj, act) select 'reader', 'doc' || g, 'read' from generate_series(1, 5) g;
+insert into pgcasbin.rule_card__p (sub, obj, act) select 'staff', 'doc' || g, 'read' from generate_series(1, 15000) g;
+insert into pgcasbin.rule_card__g (member, role) values ('alice', 'reader'), ('bob', 'staff');
 
 -- carol has one small team, dave 200 teams of 50 documents each.
-select pgcasbin.add_policies(array(
-  select array['team' || t, 'doc' || (t * 50 + d), 'write'] from generate_series(1, 200) t, generate_series(1, 50) d),
-  model => 'card');
-select pgcasbin.add_role(array['carol', 'team1'], model => 'card');
-select pgcasbin.add_roles(array(select array['dave', 'team' || t] from generate_series(1, 200) t), model => 'card');
+insert into pgcasbin.rule_card__p (sub, obj, act)
+  select 'team' || t, 'doc' || (t * 50 + d), 'write' from generate_series(1, 200) t, generate_series(1, 50) d;
+insert into pgcasbin.rule_card__g (member, role) values ('carol', 'team1');
+insert into pgcasbin.rule_card__g (member, role) select 'dave', 'team' || t from generate_series(1, 200) t;
 
 analyze docs;
-analyze pgcasbin.rule;
+analyze pgcasbin.rule_card__p, pgcasbin.rule_card__g;
 analyze pgcasbin.role_closure;
 
 -- alice's role grants 5 documents, which are listed and looked up by key; bob's 15000 are too
@@ -48,7 +47,6 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d
 
 -- A named model argument is inlined like a positional one.
 explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], model => 'card');
-explain (costs off) select p from pgcasbin.get_policy(model => 'card') p where p->>'sub' = 'reader';
 
 -- A prepared statement plans per user the same way.
 prepare readable(text) as select id from docs d where pgcasbin.enforce(array[$1, d.id, 'read'], 'card');

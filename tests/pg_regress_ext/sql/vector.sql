@@ -25,13 +25,12 @@ create table item (id text primary key, folder int, emb vector(8));
 insert into item select 'i' || i, i % 100, array(select random() from generate_series(1, 8) where i > 0)::real[]::vector
 from generate_series(1, 10000) i;
 create index item_emb_idx on item using vectors (emb vector_l2_ops) with (options = $$[indexing.hnsw]$$);
-select pgcasbin.add_roles(array(select array[id, 'f' || folder] from item), gtype => 'g2', model => 'docs');
-select pgcasbin.add_policies(array(
-  select array['u50', 'f' || f, 'read'] from generate_series(0, 49) f union all
-  select array['u10', 'f' || f, 'read'] from generate_series(0, 9) f union all
-  select array['u1', 'f7', 'read'] union all
-  select array['u01', 'i' || i, 'read'] from generate_series(1001, 1010) i
-), model => 'docs');
+insert into pgcasbin.rule_docs__g2 (member, role) select id, 'f' || folder from item;
+insert into pgcasbin.rule_docs__p (sub, obj, act)
+  select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
+  select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
+  select 'u1', 'f7', 'read' union all
+  select 'u01', 'i' || i, 'read' from generate_series(1001, 1010) i;
 analyze;
 
 -- The items each user may read, written out independently of the model.

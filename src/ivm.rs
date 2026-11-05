@@ -16,9 +16,9 @@ use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use std::rc::Rc;
 
-/// Keeps role closures and subject levels current after a statement on rule tables. Changes are
-/// read from the transition tables; TRUNCATE has none and rebuilds the model (the trigger's
-/// argument) or, on pgcasbin.rule itself, every model.
+/// Keeps role closures and subject levels current after a statement on the rule table of the
+/// model and rule type the trigger's arguments name. Changes are read from the transition tables;
+/// TRUNCATE has none and rebuilds the model.
 // Named with a leading underscore like pg_casbin's other internal functions; pg_trigger has no
 // name option.
 #[pg_trigger(
@@ -27,61 +27,40 @@ use std::rc::Rc;
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, Error> {
-    let args = trigger.extra_args()?;
+    let [model, ptype] = &trigger.extra_args()?[..] else {
+        unreachable!("rule triggers name their model and rule type");
+    };
     let new_rows = trigger.new_transition_table_name()?;
     let old_rows = trigger.old_transition_table_name()?;
     let tables: Vec<&str> = [new_rows, old_rows].into_iter().flatten().collect();
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
-            let models = if args.is_empty() {
-                client
-                    .select(&format!("SELECT name FROM {EXTSCHEMA}.model"), None, &[])?
-                    .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                args
-            };
-            for model in &models {
-                refresh(client, model, None)?;
-            }
-            return Ok(());
+            return refresh(client, model, None);
         }
         unsafe {
             pg_sys::SPI_register_trigger_data(
                 trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData
             );
         }
-        let changed_types = tables
+        let changed = tables
             .iter()
-            .map(|t| format!("SELECT model, ptype FROM {t}"))
-            .join(" UNION ");
-        let changes = client
-            .select(
-                format!("{changed_types} ORDER BY model, ptype").as_str(),
-                None,
-                &[],
-            )?
-            .map(|row| {
-                Ok((
-                    row.get::<String>(1)?.unwrap_or_default(),
-                    row.get::<String>(2)?.unwrap_or_default(),
-                ))
-            })
-            .collect::<Result<Vec<_>, pgrx::spi::Error>>()?;
-        for model_changes in changes.chunk_by(|a, b| a.0 == b.0) {
-            let ptypes: Vec<&str> = model_changes
-                .iter()
-                .map(|(_, ptype)| ptype.as_str())
-                .collect();
-            let changes = Changes {
-                ptypes: &ptypes,
-                tables: &tables,
-                new_rows,
-                old_rows,
-            };
-            refresh(client, &model_changes[0].0, Some(changes))?;
+            .map(|t| format!("SELECT 1 FROM {t}"))
+            .join(" UNION ALL ");
+        let changed = client
+            .select(&format!("SELECT EXISTS ({changed})"), Some(1), &[])?
+            .first()
+            .get_one::<bool>()?
+            .unwrap_or_default();
+        if !changed {
+            return Ok(());
         }
-        Ok(())
+        let changes = Changes {
+            ptypes: &[ptype],
+            tables: &tables,
+            new_rows,
+            old_rows,
+        };
+        refresh(client, model, Some(changes))
     })?;
     Ok(None)
 }
@@ -148,11 +127,7 @@ pub(crate) fn refresh(
                 changed_columns
                     .iter()
                     .map(|(ptype, j)| {
-                        format!(
-                            "SELECT v{j} FROM {table} WHERE model = {} AND ptype = {}",
-                            c.name.quoted(),
-                            ptype.quoted()
-                        )
+                        format!("SELECT {} FROM {table}", c.columns(ptype)[*j])
                     })
                     .join(" UNION ")
             };
@@ -244,12 +219,7 @@ fn lock_closure(
         let changed = tables
             .iter()
             .map(|t| {
-                format!(
-                    "SELECT 1 FROM {t} WHERE model = {} AND ptype = {} AND v2 = {}",
-                    c.name.quoted(),
-                    gtype.quoted(),
-                    wildcard.quoted()
-                )
+                format!("SELECT 1 FROM {t} WHERE dom = {}", wildcard.quoted())
             })
             .join(" UNION ALL ");
         let wildcard_changed = client
@@ -309,6 +279,16 @@ fn lock_closure(
 }
 
 impl Model {
+    /// The domain of a link of role definition `gtype` in rule table alias `alias`: '' without
+    /// one.
+    fn dom_sql(&self, gtype: &str, alias: &str) -> String {
+        if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            format!("{alias}.dom")
+        } else {
+            "''::text".to_owned()
+        }
+    }
+
     /// The statement `kind` of closure maintenance for role definition `gtype` and the transition
     /// `tables` a trigger registered, prepared from `sql` on first use and kept with the cached
     /// model, as planning these statements costs more than running them for small changes.
@@ -413,7 +393,11 @@ impl Model {
             std::iter::once("SELECT ''".to_owned())
                 .chain(
                     columns.iter().map(|(ptype, j)| {
-                        format!("SELECT v{j} FROM {}", self.rule_leaf_name(ptype))
+                        format!(
+                            "SELECT {} FROM {}",
+                            self.columns(ptype)[*j],
+                            self.rule_leaf_name(ptype)
+                        )
                     }),
                 )
                 .join(" UNION ")
@@ -453,8 +437,9 @@ impl Model {
             .iter()
             .map(|(ptype, j)| {
                 format!(
-                    " AND NOT EXISTS (SELECT 1 FROM {} p WHERE p.v{j} = c.member)",
-                    self.rule_leaf_name(ptype)
+                    " AND NOT EXISTS (SELECT 1 FROM {} p WHERE p.{} = c.member)",
+                    self.rule_leaf_name(ptype),
+                    self.columns(ptype)[*j]
                 )
             })
             .join("");
@@ -489,11 +474,12 @@ impl Model {
             Some(w) => format!("CASE WHEN {path} = {w} THEN {next} ELSE {path} END"),
             None => path.to_owned(),
         };
+        let dom = self.dom_sql(gtype, "l");
         let links_of = |member: &str, target: &str| {
             format!(
                 "LATERAL (
-                    SELECT v1, v2 FROM {role_leaf} l
-                    WHERE l.v0 = {member} AND l.v0 <> l.v1 AND l.v2 {} OFFSET 0
+                    SELECT l.role, {dom} AS dom FROM {role_leaf} l
+                    WHERE l.member = {member} AND l.member <> l.role AND {dom} {} OFFSET 0
                 ) links",
                 dom_within(target)
             )
@@ -503,8 +489,8 @@ impl Model {
             links_of("paths.role", "paths.target"),
         );
         let (start_dom, walk_dom, jump_dom) = (
-            next_dom("links.v2", "links.v2"),
-            next_dom("paths.dom", "links.v2"),
+            next_dom("links.dom", "links.dom"),
+            next_dom("paths.dom", "links.dom"),
             next_dom("paths.dom", "c.dom"),
         );
         let reused = dom_within("paths.target");
@@ -515,10 +501,10 @@ impl Model {
         // deletes the rows it found by ctid, which no join estimate can turn into a scan.
         format!(
             "WITH RECURSIVE {affected}, paths(member, role, target, dom, depth) AS (
-                SELECT start.member, links.v1, start.dom, {start_dom}, 1
+                SELECT start.member, links.role, start.dom, {start_dom}, 1
                 FROM affected start, {start_links}
                 UNION
-                SELECT paths.member, links.v1, paths.target, {walk_dom}, paths.depth + 1
+                SELECT paths.member, links.role, paths.target, {walk_dom}, paths.depth + 1
                 FROM paths, {walk_links}
                 WHERE paths.depth < {max_depth} AND {in_affected} IS TRUE
             ), fresh AS (
@@ -562,14 +548,10 @@ impl Model {
             Some(w) => format!("IN (changed.dom, {})", w.quoted()),
             None => "= changed.dom".to_owned(),
         };
-        let (model, quoted_gtype) = (self.name.quoted(), gtype.quoted());
+        let dom = self.dom_sql(gtype, "t");
         let changed = transition_tables
             .iter()
-            .map(|table| {
-                format!(
-                    "SELECT v0, v2 FROM {table} WHERE model = {model} AND ptype = {quoted_gtype}"
-                )
-            })
+            .map(|table| format!("SELECT t.member, {dom} FROM {table} t"))
             .join(" UNION ");
         format!(
             "changed(member, dom) AS (
@@ -599,6 +581,7 @@ impl Model {
         let affected = self.affected_sql(gtype, transition_tables);
         let node_leaf = self.node_leaf_name(gtype);
         let wait = if skip_locked { " SKIP LOCKED" } else { "" };
+        let dom = self.dom_sql(gtype, "l");
         let within = match self.wildcard(gtype) {
             Some(w) => format!("IN (affected.dom, {})", w.quoted()),
             None => "= affected.dom".to_owned(),
@@ -619,11 +602,11 @@ impl Model {
             "WITH {affected}, nodes(dom, member, rewritten) AS MATERIALIZED (
                 SELECT dom, member, true FROM affected
                 UNION
-                SELECT affected.dom, l.v1, false FROM affected, LATERAL (
-                    SELECT v1 FROM {role_leaf} l
-                    WHERE l.v0 = affected.member AND l.v0 <> l.v1 AND l.v2 {within} OFFSET 0
+                SELECT affected.dom, l.role, false FROM affected, LATERAL (
+                    SELECT l.role FROM {role_leaf} l
+                    WHERE l.member = affected.member AND l.member <> l.role AND {dom} {within} OFFSET 0
                 ) l
-                WHERE ((affected.dom, l.v1) IN (SELECT dom, member FROM affected)) IS NOT TRUE
+                WHERE ((affected.dom, l.role) IN (SELECT dom, member FROM affected)) IS NOT TRUE
             ), size AS (
                 SELECT count(*) AS nodes, count(*) <= $1 AS small FROM nodes
             ), added AS (
@@ -668,18 +651,17 @@ impl Model {
     fn closure_paths_sql(&self, gtype: &str) -> String {
         let role_leaf = self.rule_leaf_name(gtype);
         let max_depth = self.max_hierarchy_level;
-        let (link_matches, next_dom) = self.path_step_sql(gtype, "links.v2");
-        // By v0 alone: conditions on the leaf's constant model and ptype look selective without
-        // statistics and would let the planner scan its primary key instead of the v0 index.
+        let (link_matches, next_dom) = self.path_step_sql(gtype, "links.dom");
+        let dom = self.dom_sql(gtype, "l");
         format!(
             "paths(member, role, dom, depth) AS (
-                SELECT links.v0, links.v1, links.v2, 1
-                FROM {role_leaf} links WHERE links.v0 <> links.v1
+                SELECT l.member, l.role, {dom}, 1
+                FROM {role_leaf} l WHERE l.member <> l.role
                 UNION
-                SELECT paths.member, links.v1, {next_dom}, paths.depth + 1
+                SELECT paths.member, links.role, {next_dom}, paths.depth + 1
                 FROM paths, LATERAL (
-                    SELECT v1, v2 FROM {role_leaf} l
-                    WHERE l.v0 = paths.role AND l.v0 <> l.v1 OFFSET 0
+                    SELECT l.role, {dom} AS dom FROM {role_leaf} l
+                    WHERE l.member = paths.role AND l.member <> l.role OFFSET 0
                 ) links
                 WHERE paths.depth < {max_depth} AND {link_matches}
             )"
@@ -693,17 +675,13 @@ impl Model {
         gen move {
             let model = self.name.quoted();
             let role_leaf = self.rule_leaf_name("g");
-            let dom = if self.role("g").is_some_and(RoleDefinition::has_domain) {
-                "v2"
-            } else {
-                "''"
-            };
+            let dom = self.dom_sql("g", "l");
             yield format!("DELETE FROM {EXTSCHEMA}.subject_level WHERE model = {model}");
             yield format!(
                 "INSERT INTO {EXTSCHEMA}.subject_level (model, dom, name, level)
                 WITH RECURSIVE links AS (
-                    SELECT DISTINCT v0 AS child, v1 AS parent, {dom} AS dom
-                    FROM {role_leaf}
+                    SELECT DISTINCT l.member AS child, l.role AS parent, {dom} AS dom
+                    FROM {role_leaf} l
                 ), nodes AS (
                     SELECT dom, child AS name FROM links
                     UNION

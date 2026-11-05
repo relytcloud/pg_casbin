@@ -1,5 +1,5 @@
 //! Tests run inside Postgres (`cargo pgrx test`): pgcasbin.enforce against casbin-rs and casbin-go
-//! on the same models and policies, plus the rule management API. Each file holds a
+//! on the same models and policies, plus rule tables and closure maintenance. Each file holds a
 //! `#[pg_schema] mod tests`, the schema pgrx calls tests in; shared helpers are here.
 
 mod casbin_go;
@@ -7,8 +7,8 @@ mod casbin_rs;
 mod closure;
 mod contexts;
 mod inlining;
-mod management;
 mod models;
+mod rule_tables;
 mod samples;
 
 use casbin::function_map::key_match;
@@ -245,44 +245,29 @@ fn parse_csv_line(line: &str) -> Option<Vec<String>> {
     Some(fields)
 }
 
-/// Adds a Casbin policy file through pgcasbin.add_policies / pgcasbin.add_roles, one call per
-/// rule type, keeping file order (it decides priority ties).
+/// Inserts a Casbin policy file into the rule tables, one statement per rule type, keeping file
+/// order (it decides priority ties). Missing trailing fields take their default, ''.
 fn load(name: &str, policy: &str) {
-    let mut groups: Vec<(String, Vec<Vec<String>>)> = vec![];
+    let mut groups: Vec<(String, Vec<String>)> = vec![];
     for fields in policy.lines().filter_map(parse_csv_line) {
         let (ptype, rule) = fields.split_first().unwrap();
+        let row = format!(
+            "(default, {})",
+            rule.iter()
+                .map(|v| format!("'{}'", v.replace('\'', "''")))
+                .join(", ")
+        );
         match groups.iter_mut().find(|g| g.0 == *ptype) {
-            Some(g) => g.1.push(rule.to_vec()),
-            None => groups.push((ptype.clone(), vec![rule.to_vec()])),
+            Some(g) => g.1.push(row),
+            None => groups.push((ptype.clone(), vec![row])),
         }
     }
-    for (ptype, rules) in groups {
-        let width = rules.iter().map(Vec::len).max().unwrap();
-        let rows: Vec<String> = rules
-            .into_iter()
-            .map(|mut r| {
-                r.resize(width, String::new());
-                let vals: Vec<String> = r
-                    .iter()
-                    .map(|v| format!("'{}'", v.replace('\'', "''")))
-                    .collect();
-                format!("array[{}]", vals.join(", "))
-            })
-            .collect();
-        let f = if ptype.starts_with('g') {
-            "add_roles"
-        } else {
-            "add_policies"
-        };
-        let sql = format!(
-            "select pgcasbin.{f}(array[{}]::text[], '{ptype}', '{name}')",
+    for (ptype, rows) in groups {
+        Spi::run(&format!(
+            "insert into pgcasbin.rule_{name}__{ptype} values {}",
             rows.join(", ")
-        );
-        assert_eq!(
-            Spi::get_one::<bool>(&sql).unwrap(),
-            Some(true),
-            "{ptype} rules of {name} were not added"
-        );
+        ))
+        .unwrap();
     }
 }
 

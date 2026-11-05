@@ -17,19 +17,19 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj
 $$, 'isod', role_domain_wildcard => '*');
   -- In drives A and B: root <- d <- f, root <- e; in every drive: root <- x.
-  select pgcasbin.add_roles(array[
-    array['d', 'root', 'A'], array['f', 'd', 'A'], array['e', 'root', 'A'],
-    array['d', 'root', 'B'], array['f', 'd', 'B'], array['e', 'root', 'B'],
-    array['x', 'root', '*']], model => 'isod');
+  insert into pgcasbin.rule_isod__g (member, role, dom) values
+    ('d', 'root', 'A'), ('f', 'd', 'A'), ('e', 'root', 'A'),
+    ('d', 'root', 'B'), ('f', 'd', 'B'), ('e', 'root', 'B'),
+    ('x', 'root', '*');
   -- Whether the maintained closure equals the closure computed from the links: a path takes the
   -- domain of its first concrete link and may use wildcard links anywhere.
   create function closure_ok() returns bool language sql as $$
     with recursive paths(member, role, dom, depth) as (
-      select v0, v1, v2, 1 from pgcasbin.rule_isod__g where v0 <> v1
+      select member, role, dom, 1 from pgcasbin.rule_isod__g where member <> role
       union
-      select p.member, l.v1, case when p.dom = '*' then l.v2 else p.dom end, p.depth + 1
+      select p.member, l.role, case when p.dom = '*' then l.dom else p.dom end, p.depth + 1
       from paths p join pgcasbin.rule_isod__g l
-        on l.v0 = p.role and (l.v2 = p.dom or l.v2 = '*' or p.dom = '*')
+        on l.member = p.role and (l.dom = p.dom or l.dom = '*' or p.dom = '*')
       where p.depth < 10
     )
     select coalesce(array_agg(row(dom, member, role, depth)::text order by dom, member, role), array[]::text[]) =
@@ -47,15 +47,15 @@ teardown
 
 session s1
 step s1_begin { begin; }
-step s1_move_a { select pgcasbin.update_role(array['d', 'root', 'A'], array['d', 'e', 'A'], model => 'isod'); }
+step s1_move_a { update pgcasbin.rule_isod__g set role = 'e' where (member, role, dom) = ('d', 'root', 'A'); }
 step s1_commit { commit; }
 
 session s2
 step s2_begin { begin; }
 step s2_rr { begin isolation level repeatable read; }
-step s2_file_b { select pgcasbin.add_role(array['g', 'f', 'B'], model => 'isod'); }
-step s2_file_a { select pgcasbin.add_role(array['g', 'f', 'A'], model => 'isod'); }
-step s2_wildcard { select pgcasbin.add_role(array['y', 'root', '*'], model => 'isod'); }
+step s2_file_b { insert into pgcasbin.rule_isod__g (member, role, dom) values ('g', 'f', 'B'); }
+step s2_file_a { insert into pgcasbin.rule_isod__g (member, role, dom) values ('g', 'f', 'A'); }
+step s2_wildcard { insert into pgcasbin.rule_isod__g (member, role, dom) values ('y', 'root', '*'); }
 step s2_commit { commit; }
 
 session s3

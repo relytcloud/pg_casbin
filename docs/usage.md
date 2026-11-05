@@ -21,16 +21,16 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 $$, model => 'my_model');
 
 -- Policies: 'reader' may read doc1 and doc2, 'editor' may write doc2.
-select pgcasbin.add_policies(array[
-  array['reader', 'doc1', 'read'],
-  array['reader', 'doc2', 'read'],
-  array['editor', 'doc2', 'write']], model => 'my_model');
+insert into pgcasbin.rule_my_model__p (sub, obj, act) values
+  ('reader', 'doc1', 'read'),
+  ('reader', 'doc2', 'read'),
+  ('editor', 'doc2', 'write');
 
 -- Roles: alice is a reader; bob is an editor and, through that, a reader.
-select pgcasbin.add_roles(array[
-  array['alice', 'reader'],
-  array['bob', 'editor'],
-  array['editor', 'reader']], model => 'my_model');
+insert into pgcasbin.rule_my_model__g (member, role) values
+  ('alice', 'reader'),
+  ('bob', 'editor'),
+  ('editor', 'reader');
 
 select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'my_model');  -- true
 
@@ -41,20 +41,20 @@ select d.* from documents d
 where pgcasbin.enforce(array['bob', d.id, 'read'], 'my_model');
 ```
 
-Every `model` argument defaults to `'default'`. Rules and requests are `text[]` in the field order of their definition.
+Every `model` argument defaults to `'default'`. Requests are `text[]` in the field order of their definition.
 
 ## Models
 
 A model is Casbin `.conf` text registered under a name of up to 32 lowercase letters, digits and single underscores. Managing models requires superuser or a grant.
 
-- `create_model(conf, model, max_hierarchy_level, role_domain_wildcard)`: register a model.
-- `drop_model(model)`: drop a model and its rules. To change a model, drop and re-create it.
+- `create_model(conf, model, max_hierarchy_level, role_domain_wildcard)`: register a model and create its rule tables.
+- `drop_model(model)`: drop a model and its rule tables. To change a model, drop and re-create it.
 - `refresh_model(model)`: rebuild a model's indexes and role closures, keeping its rules.
 - Table `pgcasbin.model`: registered models, their `.conf` text and options. Each session compiles a model on first use and keeps up to `pgcasbin.model_cache_size` (default 64) compiled models.
 
 Supported:
 
-- Several definitions per section, numbered as Casbin loads them (`r`, `r2`, ...; `p`, `p2`, ...; up to 256), chosen per `enforce` call. At most 6 fields per policy definition.
+- Several definitions per section, numbered as Casbin loads them (`r`, `r2`, ...; `p`, `p2`, ...; up to 256), chosen per `enforce` call. At most 6 fields per policy definition, none named `id`.
 - Role definitions `g = _, _` and `g = _, _, _` (with a domain): `g`, `g2`, ...
 - Matchers in casbin-rs syntax: `&&`, `||`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `x in ["a", "b"]`, role calls, and the matching functions below.
 - Casbin's five built-in effects, including `priority(p.eft) || deny` and `subjectPriority(p.eft) || deny`. Priorities must be integers.
@@ -98,58 +98,40 @@ Like Casbin's `EnforceContext`, a check uses one definition of each section:
 - A matcher that does not mention the context's policy definition is evaluated once, against an empty rule.
 
 ```sql
-select pgcasbin.add_policy(array['reader', '/docs/*'], 'p2', 'my_model');
+insert into pgcasbin.rule_my_model__p2 (sub, obj) values ('reader', '/docs/*');
 select pgcasbin.enforce(array['alice', '/docs/a'], 'my_model', '2');
 ```
 
-## Policy management
+## Rule tables
 
-Policies are the rules of `p`, `p2`, ...; pass `ptype => 'p2'` for other policy definitions. The functions follow Casbin's management API. Writes return false instead of raising when a rule already exists (add) or is missing (remove, update), and a batch then changes nothing. Writes require superuser or a grant; reads require `SELECT` on `pgcasbin.rule`.
+Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbin.rule_my_model__p`, `pgcasbin.rule_my_model__g2`, ... Policy tables have a column per field of their definition (`sub`, `obj`, `act`); role tables have `member`, `role` and, for `g = _, _, _`, `dom`. Fields are `text not null default ''`, and together they are the primary key, so a rule is stored once. Column `id` keeps insertion order, which breaks priority ties.
 
-- `add_policy`, `add_policies`: add one rule or a batch (`text[][]`).
-- `remove_policy`, `remove_policies`, `remove_filtered_policy`: remove rules by value or by field filter.
-- `update_policy`: replace a rule.
-- `has_policy`: whether a rule exists.
-- `get_policy`: rules as `jsonb` keyed by field name; `->>` and `@>` filters use indexes.
-
-```sql
-select p from pgcasbin.get_policy('p2', 'my_model') p where p->>'sub' = 'reader';
-```
-
-## Role management
-
-Roles are the rules of `g`, `g2`, ...: links `[member, role]` or `[member, role, domain]`; pass `gtype => 'g2'` for other role definitions. Same conventions as policy management.
-
-- `add_role`, `add_roles`: add links.
-- `remove_role`, `remove_roles`, `remove_filtered_role`: remove links.
-- `update_role`: replace a link.
-- `has_role`: whether a direct link exists.
-- `has_link`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin.role_closure`.
-- `get_role`: links as `jsonb` keyed `member`, `role` (and `dom`).
+- Read and write rules with plain SQL: `select`, `insert`, `update`, `delete`, `copy`, `on conflict do nothing`. Writes need the privilege on the table; grant it per table as for any other table.
+- Triggers keep role hierarchies current, in the same transaction: a check sees exactly the rules visible to its transaction, and a failed or rolled-back write leaves nothing behind. There is no cache to reload.
+- Every change sends `NOTIFY casbin_policy, '<model>'` for applications that also run Casbin enforcers.
+- Views `pgcasbin.rule_<model>` and `pgcasbin.rule` (with a `model` column) show the rules in Casbin's SQL adapter layout, `id`, `ptype`, `v0`..`v5`, for reading.
+- Indexes, constraints and row-level security on rule tables are the user's to add. `refresh_model` re-creates only the indexes and statistics it names `<table>_casbin<n>`. `drop_model` drops the tables.
+- `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin.role_closure`.
 
 ```sql
+insert into pgcasbin.rule_my_model__p (sub, obj, act) values ('reader', 'doc3', 'read');
+delete from pgcasbin.rule_my_model__g where member = 'alice';
 -- Policies that apply to bob through any of his roles.
-select p from pgcasbin.get_policy(model => 'my_model') p
-where pgcasbin.has_link('bob', p->>'sub', model => 'my_model');
+select p.* from pgcasbin.rule_my_model__p p
+where pgcasbin.has_link('bob', p.sub, model => 'my_model');
 ```
 
 ## Matching functions
 
 The functions a matcher may call are also callable from SQL: `key_match`, `key_match2`..`key_match5`, `regex_match`, `glob_match`, `ip_match` (Casbin's `keyMatch`, ..., `ipMatch`). They follow casbin-rs; an invalid regular expression or network is an error.
 
-## Rule tables and Casbin enforcers
+## Casbin enforcers
 
-Rules are rows of `pgcasbin.rule` in Casbin's SQL adapter layout (`ptype`, `v0`..`v5`), partitioned per model as `pgcasbin.rule_<model>` and per rule type as `pgcasbin.rule_<model>__<ptype>`.
-
-- `insert`, `update`, `delete` and `copy` on these tables are allowed (bulk loads, Casbin adapters); triggers keep role hierarchies current.
-- A check sees exactly the rules visible to its transaction; there is no cache to reload.
-- Every change sends `NOTIFY casbin_policy, '<model>'` for applications that also run Casbin enforcers.
-- Answers match casbin-go, except: roles are followed at most `max_hierarchy_level` links deep (default 10); an empty `priority` sorts last and other non-integer priorities are an error; matching functions follow casbin-rs on edge cases; `<`, `<=`, `>`, `>=` compare bytes.
+Answers match casbin-go, except: roles are followed at most `max_hierarchy_level` links deep (default 10); an empty `priority` sorts last and other non-integer priorities are an error; matching functions follow casbin-rs on edge cases; `<`, `<=`, `>`, `>=` compare bytes.
 
 ## Common mistakes
 
 - Passing the model or context as a bind parameter or variable: correct, but no longer a join.
 - Calling `enforce` per row from the application instead of filtering in SQL.
 - Porting casbin-go matchers with `in (...)` or `=~` unchanged.
-- Expecting `add_policy` or `update_policy` to raise on duplicates; check the returned bool.
 - Comparing a request field with a number in a matcher.

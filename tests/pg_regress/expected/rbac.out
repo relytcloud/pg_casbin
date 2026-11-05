@@ -16,57 +16,82 @@ $$, model => 'rbac');
  
 (1 row)
 
--- Rule management follows Casbin's API; each call reports whether anything changed.
-select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
- add_policy 
-------------
- t
-(1 row)
+-- Each rule type is a table with a column per field; its fields are its primary key.
+\d pgcasbin.rule_rbac__p
+                           Table "pgcasbin.rule_rbac__p"
+ Column |  Type  | Collation | Nullable |                  Default                  
+--------+--------+-----------+----------+-------------------------------------------
+ id     | bigint |           | not null | nextval('pgcasbin.rule_id_seq'::regclass)
+ sub    | text   |           | not null | ''::text
+ obj    | text   |           | not null | ''::text
+ act    | text   |           | not null | ''::text
+Indexes:
+    "rule_rbac__p_pkey" PRIMARY KEY, btree (sub, obj, act)
+    "rule_rbac__p_casbin1" btree (sub, obj, act)
+    "rule_rbac__p_casbin2" btree (obj, sub, act)
+    "rule_rbac__p_casbin3" btree (act, sub, obj)
+Statistics objects:
+    "pgcasbin.rule_rbac__p_casbin4" ON sub, obj, act FROM pgcasbin.rule_rbac__p
+Triggers:
+    rule_delete AFTER DELETE ON pgcasbin.rule_rbac__p REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'p')
+    rule_insert AFTER INSERT ON pgcasbin.rule_rbac__p REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'p')
+    rule_truncate AFTER TRUNCATE ON pgcasbin.rule_rbac__p FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'p')
+    rule_update AFTER UPDATE ON pgcasbin.rule_rbac__p REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'p')
 
-select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
- add_policy 
-------------
- f
-(1 row)
+\d pgcasbin.rule_rbac__g
+                           Table "pgcasbin.rule_rbac__g"
+ Column |  Type  | Collation | Nullable |                  Default                  
+--------+--------+-----------+----------+-------------------------------------------
+ id     | bigint |           | not null | nextval('pgcasbin.rule_id_seq'::regclass)
+ member | text   |           | not null | ''::text
+ role   | text   |           | not null | ''::text
+Indexes:
+    "rule_rbac__g_pkey" PRIMARY KEY, btree (member, role)
+Triggers:
+    rule_delete AFTER DELETE ON pgcasbin.rule_rbac__g REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'g')
+    rule_insert AFTER INSERT ON pgcasbin.rule_rbac__g REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'g')
+    rule_truncate AFTER TRUNCATE ON pgcasbin.rule_rbac__g FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'g')
+    rule_update AFTER UPDATE ON pgcasbin.rule_rbac__g REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'g')
 
-select pgcasbin.add_policies(array[
-  array['writer', 'data', 'write'],
-  array['admin', 'data', 'delete']], model => 'rbac');
- add_policies 
---------------
- t
-(1 row)
-
-select pgcasbin.add_roles(array[
-  array['alice', 'reader'],
-  array['alice', 'writer'],
-  array['bob', 'reader'],
-  array['cathy', 'admin']], model => 'rbac');
- add_roles 
------------
- t
-(1 row)
-
-select pgcasbin.remove_policy(array['nobody', 'data', 'read'], model => 'rbac');
- remove_policy 
----------------
- f
-(1 row)
-
+insert into pgcasbin.rule_rbac__p (sub, obj, act) values
+  ('reader', 'data', 'read'),
+  ('writer', 'data', 'write'),
+  ('admin', 'data', 'delete');
+insert into pgcasbin.rule_rbac__p (sub, obj, act) values ('reader', 'data', 'read');
+ERROR:  duplicate key value violates unique constraint "rule_rbac__p_pkey"
+insert into pgcasbin.rule_rbac__p (sub, obj, act) values ('reader', 'data', 'read') on conflict do nothing;
+insert into pgcasbin.rule_rbac__g (member, role) values
+  ('alice', 'reader'),
+  ('alice', 'writer'),
+  ('bob', 'reader'),
+  ('cathy', 'admin');
 -- List and filter rules and role links with SQL.
-select p from pgcasbin.get_policy('p', model => 'rbac') p where p->>'obj' = 'data' and p->>'act' <> 'delete';
-                        p                         
---------------------------------------------------
- {"act": "read", "obj": "data", "sub": "reader"}
- {"act": "write", "obj": "data", "sub": "writer"}
+select sub, obj, act from pgcasbin.rule_rbac__p where obj = 'data' and act <> 'delete' order by id;
+  sub   | obj  |  act  
+--------+------+-------
+ reader | data | read
+ writer | data | write
 (2 rows)
 
-select r from pgcasbin.get_role('g', model => 'rbac') r where r->>'member' = 'alice';
-                   r                   
----------------------------------------
- {"role": "reader", "member": "alice"}
- {"role": "writer", "member": "alice"}
+select member, role from pgcasbin.rule_rbac__g where member = 'alice' order by id;
+ member |  role  
+--------+--------
+ alice  | reader
+ alice  | writer
 (2 rows)
+
+-- The model's rules in Casbin's SQL adapter layout, read-only.
+select ptype, v0, v1, v2, v3, v4, v5 from pgcasbin.rule_rbac order by id;
+ ptype |   v0   |   v1   |   v2   | v3 | v4 | v5 
+-------+--------+--------+--------+----+----+----
+ p     | reader | data   | read   |    |    | 
+ p     | writer | data   | write  |    |    | 
+ p     | admin  | data   | delete |    |    | 
+ g     | alice  | reader |        |    |    | 
+ g     | alice  | writer |        |    |    | 
+ g     | bob    | reader |        |    |    | 
+ g     | cathy  | admin  |        |    |    | 
+(7 rows)
 
 -- Calls that cannot be inlined into the query run per row, with a NOTICE saying why.
 set client_min_messages = notice;
@@ -94,11 +119,11 @@ NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the model argume
 
 reset client_min_messages;
 -- Rules that apply to alice through her roles.
-select p from pgcasbin.get_policy('p', 'rbac') p where pgcasbin.has_link('alice', p->>'sub', model => 'rbac');
-                        p                         
---------------------------------------------------
- {"act": "read", "obj": "data", "sub": "reader"}
- {"act": "write", "obj": "data", "sub": "writer"}
+select sub, obj, act from pgcasbin.rule_rbac__p p where pgcasbin.has_link('alice', p.sub, model => 'rbac') order by id;
+  sub   | obj  |  act  
+--------+------+-------
+ reader | data | read
+ writer | data | write
 (2 rows)
 
 -- "The most relevant rows alice may write", restricted to two datasets (v stands in for a
@@ -122,8 +147,8 @@ limit 50;
                    ->  Result
                    ->  Seq Scan on role_closure_rbac__g c
                          Filter: ((member = 'alice'::text) AND (dom = ''::text))
-           ->  Index Only Scan using rule_rbac__p_v2_v0_v1_idx on rule_rbac__p rule_rbac__p_1
-                 Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+           ->  Index Only Scan using rule_rbac__p_casbin3 on rule_rbac__p rule_rbac__p_1
+                 Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
            ->  Subquery Scan on "*SELECT* 2_1"
                  ->  Result
                        One-Time Filter: false
@@ -135,12 +160,12 @@ limit 50;
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
          ->  Nested Loop Semi Join
-               Join Filter: (vec.datasource_id = rule_rbac__p.v1)
+               Join Filter: (vec.datasource_id = rule_rbac__p.obj)
                ->  Seq Scan on vec
                      Filter: ((datasource_id IS NOT NULL) AND (dataset_id = ANY ('{ds1,ds2}'::text[])) AND (datasource_id = ANY ((InitPlan 2).col1)))
                ->  Append
-                     ->  Index Only Scan using rule_rbac__p_v2_v0_v1_idx on rule_rbac__p
-                           Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 3).col1)))
+                     ->  Index Only Scan using rule_rbac__p_casbin3 on rule_rbac__p
+                           Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
                                  One-Time Filter: false
@@ -159,8 +184,8 @@ limit 50;
 
 drop table vec;
 reset client_min_messages;
--- Casbin adapters write to the model's partition directly; the role closure follows.
-insert into pgcasbin.rule_rbac (ptype, v0, v1) values ('g', 'dave', 'cathy');
+-- The role closure follows changes to the rule tables.
+insert into pgcasbin.rule_rbac__g (member, role) values ('dave', 'cathy');
 select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
  enforce 
 ---------
@@ -182,31 +207,14 @@ select member, role, depth from pgcasbin.role_closure where model = 'rbac' order
  writer | writer |     0
 (10 rows)
 
--- update / remove_filtered / has.
-select pgcasbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'rbac');
- update_policy 
----------------
- t
-(1 row)
-
+update pgcasbin.rule_rbac__p set act = 'append' where (sub, obj, act) = ('writer', 'data', 'write');
 select pgcasbin.enforce(array['alice', 'data', 'append'], 'rbac');
  enforce 
 ---------
  t
 (1 row)
 
-select pgcasbin.remove_filtered_role(0, array['alice'], model => 'rbac');
- remove_filtered_role 
-----------------------
- t
-(1 row)
-
-select pgcasbin.has_role(array['alice', 'reader'], model => 'rbac');
- has_role 
-----------
- f
-(1 row)
-
+delete from pgcasbin.rule_rbac__g where member = 'alice';
 select pgcasbin.enforce(array['alice', 'data', 'read'], 'rbac');
  enforce 
 ---------
@@ -222,8 +230,8 @@ select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
  t
 (1 row)
 
-select count(*) from pgcasbin.get_policy('p', 'rbac');
-ERROR:  permission denied for table rule
+select count(*) from pgcasbin.rule_rbac__p;
+ERROR:  permission denied for table rule_rbac__p
 reset role;
 drop role casbin_regress_user;
 select pgcasbin.drop_model('rbac');

@@ -87,29 +87,22 @@ select pgcasbin.create_model(conf, 'err') from pgcasbin.model where name = 'err'
 ERROR:  model "err" already exists
 select pgcasbin.enforce(array['alice', 'data'], 'err');
 ERROR:  model "err" expects 3 request fields, got 2
--- Rules are checked against the model's definitions.
-select pgcasbin.add_policy(array['alice', 'data', 'read'], 'g', 'err');
-ERROR:  model "err" has no rule type "g"
-select pgcasbin.add_role(array['alice', 'admin'], 'g', 'err');
-ERROR:  model "err" has no rule type "g"
-select pgcasbin.add_policy(array['alice', 'data', 'read', 'extra'], model => 'err');
-ERROR:  p rules take 1 to 3 fields, got 4
-select pgcasbin.add_policy(array['alice', null, 'read'], model => 'err');
-ERROR:  rule fields must not be NULL
-select pgcasbin.remove_filtered_policy(2, array['read', 'x'], model => 'err');
-ERROR:  field_index 2 with 2 values is out of range for p (3 fields)
-select pgcasbin.add_policy(array['alice', 'data', 'read'], model => 'missing');
-ERROR:  model "missing" does not exist
-select pgcasbin.add_policy(array['alice', 'data', 'read'], model => 'err');
- add_policy 
-------------
- t
-(1 row)
-
-select p from pgcasbin.get_policy('p', 'err') p where p->>'subject' = 'alice';
-ERROR:  rule has no field "subject"; its fields are: sub, obj, act
-insert into pgcasbin.rule (model, ptype, v0) values ('err', 'g', 'alice');
-ERROR:  no partition of relation "rule_err" found for row
+-- Rule tables have the model's rule types and fields only, which must not be NULL.
+insert into pgcasbin.rule_err__g (member, role) values ('alice', 'admin');
+ERROR:  relation "pgcasbin.rule_err__g" does not exist at character 13
+insert into pgcasbin.rule_err__p (sub, obj, act, extra) values ('alice', 'data', 'read', 'x');
+ERROR:  column "extra" of relation "rule_err__p" does not exist at character 50
+insert into pgcasbin.rule_err__p (sub, obj, act) values ('alice', null, 'read');
+ERROR:  null value in column "obj" of relation "rule_err__p" violates not-null constraint
+-- The views are read-only.
+insert into pgcasbin.rule_err (ptype, v0) values ('p', 'alice');
+ERROR:  cannot insert into column "ptype" of view "rule_err"
+insert into pgcasbin.rule (model, ptype, v0) values ('err', 'p', 'alice');
+ERROR:  cannot insert into column "model" of view "rule"
+-- A policy field cannot be named id, the column of insertion order.
+select pgcasbin.create_model(replace(conf, 'p = sub, obj, act', 'p = id, obj, act'), 'err2')
+from pgcasbin.model where name = 'err';
+ERROR:  cannot compile model "err2": policy definition p has field "id", the column of insertion order
 select pgcasbin.drop_model('err');
  drop_model 
 ------------

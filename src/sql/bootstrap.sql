@@ -8,28 +8,19 @@ create table @extschema@.model (
 );
 select pg_catalog.pg_extension_config_dump('@extschema@.model', '');
 
--- Casbin adapter layout plus a model column. create_model() adds partitions:
---   @extschema@.rule_<model>          for values in ('<model>'), partitioned by ptype
---   @extschema@.rule_<model>__<ptype> one leaf per p/g type in the model
--- Point a Casbin adapter at @extschema@.rule_<model>; its `model` column defaults to '<model>'.
-create table @extschema@.rule (
-  id    bigserial,                     -- insertion order: priority ties, get_policy order
-  model text not null,
-  ptype text not null,
-  v0    text not null default '',
-  v1    text not null default '',
-  v2    text not null default '',
-  v3    text not null default '',
-  v4    text not null default '',
-  v5    text not null default '',
-  primary key (model, ptype, v0, v1, v2, v3, v4, v5)
-) partition by list (model);
+-- Insertion order of rules (priority ties, view order): the id column of every rule table.
+-- create_model() adds, per model:
+--   @extschema@.rule_<model>__<ptype> the rules of one p/g type, a column per field (member, role
+--                                     and dom for role definitions)
+--   @extschema@.rule_<model>          view of them in Casbin's SQL adapter layout (ptype, v0..v5)
+--   @extschema@.rule                  view of every model's, with a model column
+create sequence @extschema@.rule_id_seq;
 select pg_catalog.pg_extension_config_dump('@extschema@.rule_id_seq', '');
 
 -- Transitive closure of each role definition (g, g2, ...). Self rows (member = role, depth 0, dom
 -- '') are kept only for the values of rule fields that matchers compare with request fields in
 -- role calls, which checks join; they hold in every domain.
--- Maintained by triggers on @extschema@.rule. create_model() adds partitions:
+-- Maintained by triggers on the rule tables. create_model() adds partitions:
 --   @extschema@.role_closure_<model>          for values in ('<model>'), partitioned by gtype
 --   @extschema@.role_closure_<model>__<gtype> one leaf per role definition
 create table @extschema@.role_closure (

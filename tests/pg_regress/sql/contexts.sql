@@ -17,16 +17,16 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 m2 = g(r2.sub, p2.sub) && keyMatch(r2.obj, p2.obj)
 $$, 'ctx');
 
-select pgcasbin.add_policies(array[
-  array['reader', 'doc1', 'read'],
-  array['writer', 'doc1', 'write']], model => 'ctx');
--- p2 rules: the rule type is the second argument.
-select pgcasbin.add_policies(array[
-  array['reader', '/docs/*', 'allow'],
-  array['alice', '/docs/secret', 'deny']], 'p2', 'ctx');
-select pgcasbin.add_roles(array[
-  array['alice', 'reader'],
-  array['bob', 'reader']], model => 'ctx');
+insert into pgcasbin.rule_ctx__p (sub, obj, act) values
+  ('reader', 'doc1', 'read'),
+  ('writer', 'doc1', 'write');
+-- p2 rules are in their own table.
+insert into pgcasbin.rule_ctx__p2 (sub, obj, eft) values
+  ('reader', '/docs/*', 'allow'),
+  ('alice', '/docs/secret', 'deny');
+insert into pgcasbin.rule_ctx__g (member, role) values
+  ('alice', 'reader'),
+  ('bob', 'reader');
 
 -- The default context r, p, e, m.
 select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'ctx');

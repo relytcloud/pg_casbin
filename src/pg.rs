@@ -31,41 +31,26 @@ impl<T, E: Display> UnwrapOrPgError<T> for Result<T, E> {
     }
 }
 
-/// Raises a Postgres ERROR for `false` or `None`.
-pub trait OkOrPgError {
-    type Output;
-    fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) -> Self::Output;
-}
-
-impl OkOrPgError for bool {
-    type Output = ();
-    fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) {
-        if !self {
-            raise(err())
-        }
-    }
-}
-
-impl<T> OkOrPgError for Option<T> {
-    type Output = T;
-    fn ok_or_pg_error(self, err: impl FnOnce() -> crate::Error) -> T {
-        self.unwrap_or_else(|| raise(err()))
-    }
-}
-
-/// Quotes text as a SQL string literal: `it's` becomes `'it''s'`.
+/// Quotes text as a SQL string literal or identifier.
 pub trait Quote {
+    /// `it's` becomes `'it''s'`.
     fn quoted(&self) -> String;
+    /// `sub` becomes `"sub"`.
+    fn ident(&self) -> String;
 }
 
 impl Quote for str {
     fn quoted(&self) -> String {
         format!("'{}'", self.replace('\'', "''"))
     }
+
+    fn ident(&self) -> String {
+        format!("\"{}\"", self.replace('"', "\"\""))
+    }
 }
 
 pub unsafe fn is_node(node: *mut pg_sys::Node, tag: NodeTag) -> bool {
-    !node.is_null() && (*node).type_ == tag
+    node.as_ref().is_some_and(|node| node.type_ == tag)
 }
 
 /// The value of a non-NULL text constant.

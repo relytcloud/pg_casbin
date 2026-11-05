@@ -20,19 +20,19 @@ e = priority(p.eft) || deny
 m = (r.tenant == p.tenant || p.tenant == "*") && (r.act == p.act || p.act == "*") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant)
 $$, 'saas', role_domain_wildcard => '*');
 
-select pgcasbin.add_policies(array[
-  array['alice', 't1', 'doc:*', 'read', 'deny', '1'],
-  array['tenant_admin', '*', 'doc:*', '*', 'allow', '10'],
-  array['tenant_member', '*', 'doc:public', 'read', 'allow', '20'],
-  array['ag::pkg_read', '*', 'drive:*', 'read', 'allow', '20'],
-  array['ag::pkg_write', '*', 'drive:*', 'write', 'allow', '20']], model => 'saas');
-select pgcasbin.add_roles(array[
-  array['alice', 'tenant_admin', 't1'],
-  array['bob', 'tenant_member', 't1'],
-  array['bob', 'ag::pkg_write', 't1'],
-  array['carol', 'tenant_admin', 't2'],
-  array['ag::pkg_manage', 'ag::pkg_write', '*'],
-  array['ag::pkg_write', 'ag::pkg_read', '*']], model => 'saas');
+insert into pgcasbin.rule_saas__p (sub, tenant, obj, act, eft, priority) values
+  ('alice', 't1', 'doc:*', 'read', 'deny', '1'),
+  ('tenant_admin', '*', 'doc:*', '*', 'allow', '10'),
+  ('tenant_member', '*', 'doc:public', 'read', 'allow', '20'),
+  ('ag::pkg_read', '*', 'drive:*', 'read', 'allow', '20'),
+  ('ag::pkg_write', '*', 'drive:*', 'write', 'allow', '20');
+insert into pgcasbin.rule_saas__g (member, role, dom) values
+  ('alice', 'tenant_admin', 't1'),
+  ('bob', 'tenant_member', 't1'),
+  ('bob', 'ag::pkg_write', 't1'),
+  ('carol', 'tenant_admin', 't2'),
+  ('ag::pkg_manage', 'ag::pkg_write', '*'),
+  ('ag::pkg_write', 'ag::pkg_read', '*');
 
 -- Package roles reached through the shared '*' hierarchy.
 select pgcasbin.has_link('bob', 'ag::pkg_read', 't1', model => 'saas'), pgcasbin.has_link('bob', 'ag::pkg_read', 't2', model => 'saas');
@@ -53,9 +53,10 @@ from (values
 
 -- Read rules that may grant bob drive access in t1: tenant and action can be '*' and objects are
 -- prefix patterns, so match them the way the model does.
-select p from pgcasbin.get_policy('p', 'saas') p
-where p->>'tenant' in ('t1', '*') and p->>'act' in ('read', '*') and p->>'obj' like 'drive:%'
-  and pgcasbin.has_link('bob', p->>'sub', 't1', model => 'saas');
+select sub, tenant, obj, act from pgcasbin.rule_saas__p p
+where tenant in ('t1', '*') and act in ('read', '*') and obj like 'drive:%'
+  and pgcasbin.has_link('bob', p.sub, 't1', model => 'saas')
+order by id;
 
 select ptype, count(*) from pgcasbin.rule where model = 'saas' group by ptype order by ptype;
 

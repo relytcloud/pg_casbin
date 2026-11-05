@@ -1,0 +1,128 @@
+//! Rule tables, their views, privileges and has_link.
+
+use pgrx::prelude::*;
+
+#[pg_schema]
+mod tests {
+    use super::super::*;
+
+    #[pg_test]
+    fn callers_need_no_table_privileges() {
+        setup("priv", RBAC, "p, reader, data, read\ng, alice, reader");
+        Spi::run("create role casbin_tester").unwrap();
+        Spi::run("set local role casbin_tester").unwrap();
+        assert!(pg_enforce("priv", &["alice", "data", "read"]));
+        assert!(
+            Spi::get_one::<bool>("select has_table_privilege('pgcasbin.rule_priv__p', 'select')")
+                .unwrap()
+                == Some(false)
+        );
+        Spi::run("reset role").unwrap();
+    }
+
+    /// A rule type's table has a column per field, and its fields are its primary key.
+    #[pg_test]
+    #[should_panic(expected = "rule_keys__p_pkey")]
+    fn rules_are_keyed_by_their_fields() {
+        setup("keys", RBAC, "p, reader, data, read");
+        Spi::run(
+            "insert into pgcasbin.rule_keys__g (member, role) values ('alice', 'reader');
+             insert into pgcasbin.rule_keys__p (sub, obj, act) values ('reader', 'data', 'read')",
+        )
+        .unwrap();
+    }
+
+    /// The views show every rule in Casbin's SQL adapter layout, in insertion order.
+    #[pg_test]
+    fn views_show_rules_in_adapter_layout() {
+        setup(
+            "view1",
+            RBAC_DOM,
+            "p, admin, d1, data, read, allow\ng, alice, admin, d1\ng2, data, all",
+        );
+        setup("view2", RBAC, "p, reader, data, read");
+        let rows = |columns: &str, from: &str| {
+            texts(&format!(
+                "select concat_ws(',', {columns}) from {from} order by id"
+            ))
+        };
+        assert_eq!(
+            rows("ptype, v0, v1, v2, v3, v4, v5", "pgcasbin.rule_view1"),
+            [
+                "p,admin,d1,data,read,allow,",
+                "g,alice,admin,d1,,,",
+                "g2,data,all,,,,"
+            ]
+        );
+        assert_eq!(
+            rows(
+                "model, ptype, v0, v1, v2",
+                "pgcasbin.rule where model like 'view%'"
+            ),
+            [
+                "view1,p,admin,d1,data",
+                "view1,g,alice,admin,d1",
+                "view1,g2,data,all,",
+                "view2,p,reader,data,read"
+            ]
+        );
+        // Dropping a model drops its tables and leaves the other models in pgcasbin.rule.
+        Spi::run("select pgcasbin.drop_model('view1')").unwrap();
+        assert_eq!(
+            rows("model, ptype", "pgcasbin.rule where model like 'view%'"),
+            ["view2,p"]
+        );
+        assert!(!bools(
+            "select exists (select from pg_class where relname like 'rule\\_view1%')"
+        ));
+        Spi::run("select pgcasbin.drop_model('view2')").unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "cannot insert into view \"rule_ro\"")]
+    fn views_are_read_only() {
+        setup("ro", RBAC, "");
+        Spi::run("insert into pgcasbin.rule_ro (ptype, v0, v1, v2) values ('p', 'a', 'b', 'c')")
+            .unwrap();
+    }
+
+    /// refresh_model re-creates the indexes it suggests and keeps the user's.
+    #[pg_test]
+    fn refresh_keeps_user_indexes() {
+        setup("idx", RBAC, "p, reader, data, read");
+        Spi::run("create index mine on pgcasbin.rule_idx__p (act)").unwrap();
+        let indexes = || {
+            texts(
+                "select indexrelid::regclass::text from pg_index \
+                 where indrelid = 'pgcasbin.rule_idx__p'::regclass order by 1",
+            )
+        };
+        let before = indexes();
+        assert!(before.contains(&"pgcasbin.mine".to_owned()), "{before:?}");
+        assert!(
+            before.contains(&"pgcasbin.rule_idx__p_casbin1".to_owned()),
+            "{before:?}"
+        );
+        Spi::run("select pgcasbin.refresh_model('idx')").unwrap();
+        assert_eq!(indexes(), before);
+    }
+
+    #[pg_test]
+    fn has_link_reaches_roles_through_links() {
+        setup_with(
+            "hl",
+            TENANT,
+            "g, user_b, ag::pkg_manage, t1\ng, ag::pkg_manage, ag::pkg_write, *\ng, ag::pkg_write, ag::pkg_read, *",
+            Some("*"),
+        );
+        assert!(bools(
+            "select pgcasbin.has_link('user_b', 'ag::pkg_read', 't1', model => 'hl')"
+        ));
+        assert!(!bools(
+            "select pgcasbin.has_link('user_b', 'ag::pkg_read', 't2', model => 'hl')"
+        ));
+        assert!(bools(
+            "select pgcasbin.has_link('nobody', 'nobody', model => 'hl')"
+        ));
+    }
+}

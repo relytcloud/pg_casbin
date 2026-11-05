@@ -32,15 +32,14 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
              create temp table item (id text primary key, folder int, score float8);
              insert into item select 'i' || i, i % 100, random() from generate_series(1, 10000) i;
              create index on item (score);
-             select pgcasbin.add_roles(array(select array[id, 'f' || folder] from item), 'g2', 'topk');
-             select pgcasbin.add_policies(array(
-               select array['u50', 'f' || f, 'read'] from generate_series(0, 49) f union all
-               select array['u10', 'f' || f, 'read'] from generate_series(0, 9) f union all
-               select array['u1', 'f7', 'read'] union all
-               select array['u01', 'i' || i, 'read'] from generate_series(1001, 1010) i
-             ), model => 'topk');
+             insert into pgcasbin.rule_topk__g2 (member, role) select id, 'f' || folder from item;
+             insert into pgcasbin.rule_topk__p (sub, obj, act)
+               select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
+               select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
+               select 'u1', 'f7', 'read' union all
+               select 'u01', 'i' || i, 'read' from generate_series(1001, 1010) i;
              analyze item;
-             analyze pgcasbin.rule;
+             analyze pgcasbin.rule_topk__p, pgcasbin.rule_topk__g2;
              analyze pgcasbin.role_closure;"
         ))
         .unwrap();

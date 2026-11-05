@@ -14,14 +14,9 @@ $$, 'acl');
  
 (1 row)
 
-select pgcasbin.add_policies(array[
-  array['alice', 'data1', 'read'],
-  array['bob', 'data2', 'write']], model => 'acl');
- add_policies 
---------------
- t
-(1 row)
-
+insert into pgcasbin.rule_acl__p (sub, obj, act) values
+  ('alice', 'data1', 'read'),
+  ('bob', 'data2', 'write');
 -- Point checks.
 select pgcasbin.enforce(array['alice', 'data1', 'read'], 'acl');
  enforce 
@@ -48,15 +43,15 @@ select pgcasbin.enforce(array['alice', null, 'read'], 'acl');
  f
 (1 row)
 
--- Rules are JSON objects keyed by field name; filter them with plain SQL.
-select p from pgcasbin.get_policy('p', 'acl') p;
-                        p                        
--------------------------------------------------
- {"act": "read", "obj": "data1", "sub": "alice"}
- {"act": "write", "obj": "data2", "sub": "bob"}
+-- Rules are rows; filter them with plain SQL.
+select sub, obj, act from pgcasbin.rule_acl__p order by id;
+  sub  |  obj  |  act  
+-------+-------+-------
+ alice | data1 | read
+ bob   | data2 | write
 (2 rows)
 
-select p->>'obj' as obj from pgcasbin.get_policy('p', 'acl') p where p->>'sub' = 'alice';
+select obj from pgcasbin.rule_acl__p where sub = 'alice';
   obj  
 -------
  data1
@@ -68,18 +63,12 @@ select pgcasbin.enforce(array['alice', 'data1', 'read'], 'acl');
 DEBUG:  pgcasbin rewrote the query as:
  SELECT (EXISTS ( SELECT 1
            FROM ( SELECT rule_acl__p.id,
-                    rule_acl__p.v0,
-                    rule_acl__p.v1,
-                    rule_acl__p.v2,
-                    rule_acl__p.v3,
-                    rule_acl__p.v4,
-                    rule_acl__p.v5
+                    rule_acl__p.sub AS v0,
+                    rule_acl__p.obj AS v1,
+                    rule_acl__p.act AS v2
                    FROM pgcasbin.rule_acl__p
                 UNION ALL
-                 SELECT NULL::bigint AS int8,
-                    ''::text,
-                    ''::text,
-                    ''::text,
+                 SELECT NULL::bigint,
                     ''::text,
                     ''::text,
                     ''::text

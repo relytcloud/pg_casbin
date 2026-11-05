@@ -18,36 +18,21 @@ $$, 'kb');
  
 (1 row)
 
-select pgcasbin.add_policies(array[
-  array['admin', 't1', 'ds_all', 'read', 'allow'],
-  array['team_ml', 't1', 'ds_sales', 'read', 'allow'],
-  array['bob', 't1', 'src2', 'read', 'deny'],
-  array['carol', 't2', 'ds_hr', 'read', 'allow']], model => 'kb');
- add_policies 
---------------
- t
-(1 row)
-
-select pgcasbin.add_roles(array[
-  array['alice', 'admin', 't1'],
-  array['bob', 'team_ml', 't1'],
-  array['carol', 'admin', 't2']], model => 'kb');
- add_roles 
------------
- t
-(1 row)
-
-select pgcasbin.add_roles(array[
-  array['src1', 'ds_sales'],
-  array['src2', 'ds_sales'],
-  array['src3', 'ds_hr'],
-  array['ds_sales', 'ds_all'],
-  array['ds_hr', 'ds_all']], 'g2', 'kb');
- add_roles 
------------
- t
-(1 row)
-
+insert into pgcasbin.rule_kb__p (sub, dom, obj, act, eft) values
+  ('admin', 't1', 'ds_all', 'read', 'allow'),
+  ('team_ml', 't1', 'ds_sales', 'read', 'allow'),
+  ('bob', 't1', 'src2', 'read', 'deny'),
+  ('carol', 't2', 'ds_hr', 'read', 'allow');
+insert into pgcasbin.rule_kb__g (member, role, dom) values
+  ('alice', 'admin', 't1'),
+  ('bob', 'team_ml', 't1'),
+  ('carol', 'admin', 't2');
+insert into pgcasbin.rule_kb__g2 (member, role) values
+  ('src1', 'ds_sales'),
+  ('src2', 'ds_sales'),
+  ('src3', 'ds_hr'),
+  ('ds_sales', 'ds_all'),
+  ('ds_hr', 'ds_all');
 create table datasource (id text primary key, emb float8);
 insert into datasource values ('src1', 0.1), ('src2', 0.2), ('src3', 0.3), ('src4', 0.4);
 -- Roles are scoped to a tenant: carol is admin in t2 only.
@@ -82,12 +67,13 @@ limit 2;
 (1 row)
 
 -- Rules in t1 that apply to bob through his roles, including the deny.
-select p from pgcasbin.get_policy('p', 'kb') p
-where p @> '{"dom": "t1"}' and pgcasbin.has_link('bob', p->>'sub', 't1', model => 'kb');
-                                         p                                         
------------------------------------------------------------------------------------
- {"act": "read", "dom": "t1", "eft": "allow", "obj": "ds_sales", "sub": "team_ml"}
- {"act": "read", "dom": "t1", "eft": "deny", "obj": "src2", "sub": "bob"}
+select sub, obj, act, eft from pgcasbin.rule_kb__p p
+where dom = 't1' and pgcasbin.has_link('bob', p.sub, 't1', model => 'kb')
+order by id;
+   sub   |   obj    | act  |  eft  
+---------+----------+------+-------
+ team_ml | ds_sales | read | allow
+ bob     | src2     | read | deny
 (2 rows)
 
 -- Datasources inside a dataset, via the g2 role links.

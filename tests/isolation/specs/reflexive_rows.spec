@@ -16,11 +16,11 @@ e = some(where (p.eft == allow))
 [matchers]
 m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 $$, 'refl');
-  select pgcasbin.add_policy(array['bob', 'doc', 'read'], model => 'refl');
+  insert into pgcasbin.rule_refl__p (sub, obj, act) values ('bob', 'doc', 'read');
   -- Whether the reflexive rows are those of the rules' subjects (and '').
   create function reflexive_ok() returns bool language sql as $$
     select array(select member from pgcasbin.role_closure where model = 'refl' and depth = 0 order by 1)
-      = array(select '' union select v0 from pgcasbin.rule_refl__p order by 1)
+      = array(select '' union select sub from pgcasbin.rule_refl__p order by 1)
   $$;
 }
 
@@ -33,12 +33,12 @@ teardown
 session s1
 step s1_begin { begin; }
 step s1_rr { begin isolation level repeatable read; }
-step s1_remove { select pgcasbin.remove_policy(array['bob', 'doc', 'read'], model => 'refl'); }
+step s1_remove { delete from pgcasbin.rule_refl__p where (sub, obj, act) = ('bob', 'doc', 'read'); }
 step s1_commit { commit; }
 
 session s2
 step s2_begin { begin; }
-step s2_add { select pgcasbin.add_policy(array['bob', 'doc', 'write'], model => 'refl'); }
+step s2_add { insert into pgcasbin.rule_refl__p (sub, obj, act) values ('bob', 'doc', 'write'); }
 step s2_commit { commit; }
 
 session s3

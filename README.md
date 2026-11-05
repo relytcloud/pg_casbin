@@ -1,7 +1,7 @@
 # pg_casbin
 
-Casbin-compatible authorization inside Postgres. A Casbin model is compiled into SQL over
-per-model rule tables; `pgcasbin.enforce()` checks requests, and a planner hook inlines those checks
+Casbin-compatible authorization inside Postgres. Each rule type of a Casbin model is a table with
+a column per field, written with plain SQL; `pgcasbin.enforce()` checks requests, and a planner hook inlines those checks
 so Postgres can join them with the rest of a query (for example a vector search filtered by
 permissions).
 
@@ -10,7 +10,7 @@ permissions).
 - Postgres 17 or 18.
 - `session_preload_libraries = 'pg_casbin'` (or `shared_preload_libraries`), so the planner hook
   is active for every query. Without it, queries still return correct results, but `enforce()`
-  and `get_policy()` are not rewritten into joins until the library has been loaded.
+  is not rewritten into joins until the library has been loaded.
 
 ## Example
 
@@ -30,12 +30,12 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 $$, 'docs');
 
-select pgcasbin.add_policy(array['reader', 'doc1', 'read'], model => 'docs');
-select pgcasbin.add_role(array['alice', 'reader'], model => 'docs');
+insert into pgcasbin.rule_docs__p (sub, obj, act) values ('reader', 'doc1', 'read');
+insert into pgcasbin.rule_docs__g (member, role) values ('alice', 'reader');
 
 select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'docs');              -- true
 select id from documents d where pgcasbin.enforce(array['alice', d.id, 'read'], 'docs');
-select p from pgcasbin.get_policy('p', 'docs') p where p->>'sub' = 'reader';
+select obj, act from pgcasbin.rule_docs__p where sub = 'reader';
 ```
 
 More examples are in `tests/pg_regress/sql/`.
@@ -45,7 +45,9 @@ More examples are in `tests/pg_regress/sql/`.
 `create_model` rejects models that use anything below with an error naming it, except where noted.
 
 - **At most 256 definitions per section** (`p` .. `p256`); Casbin has no limit.
-- **At most 6 fields per policy definition**, the `v0`..`v5` columns of Casbin's SQL adapters.
+- **At most 6 fields per policy definition**, the `v0`..`v5` columns of Casbin's SQL adapters
+  that the read-only views `pgcasbin.rule_<model>` and `pgcasbin.rule` show rules in. A policy
+  field cannot be named `id`, the column of insertion order.
 - **Role definitions are `g = _, _` or `g = _, _, _`.** Conditional role links
   (`g = _, _, (_, _)`) and role-name matching functions (`AddNamedMatchingFunc`) are not
   supported.
@@ -66,8 +68,8 @@ More examples are in `tests/pg_regress/sql/`.
   it, so where such a rule lands depends on load order and on `LoadPolicy` vs `AddPolicy`.
   pg_casbin sorts an empty `priority` last, and a non-integer one makes `pgcasbin.enforce` fail
   with an error.
-- **Rules are unique.** Adding a rule that already exists returns false (`add_policy`) instead
-  of storing a duplicate.
+- **Rules are unique.** A rule type's fields are the primary key of its table, so inserting a
+  rule that already exists is a unique violation (or nothing, with `on conflict do nothing`).
 
 ## Differences from casbin-go
 

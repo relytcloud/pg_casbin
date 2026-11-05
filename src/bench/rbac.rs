@@ -89,15 +89,13 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
     fn pg_casbin(rules: u64, roles: u64) {
         Spi::run(&format!(
             "select pgcasbin.create_model($m${MODEL}$m$, 'bench');
-             select pgcasbin.add_policies(array(
-               select array['r' || i % {roles}, 'o' || i, 'read'] from generate_series(0, {rules} - 1) i
-             ), model => 'bench');
-             select pgcasbin.add_roles(array(
-               select array['r' || r, 'r' || (r - 1) / 4] from generate_series(1, {roles} - 1) r
+             insert into pgcasbin.rule_bench__p (sub, obj, act)
+               select 'r' || i % {roles}, 'o' || i, 'read' from generate_series(0, {rules} - 1) i;
+             insert into pgcasbin.rule_bench__g (member, role)
+               select 'r' || r, 'r' || (r - 1) / 4 from generate_series(1, {roles} - 1) r
                union all
-               select array['u' || u, 'r' || u % {roles}] from generate_series(0, {USERS} - 1) u
-             ), model => 'bench');
-             analyze pgcasbin.rule;
+               select 'u' || u, 'r' || u % {roles} from generate_series(0, {USERS} - 1) u;
+             analyze pgcasbin.rule_bench__p, pgcasbin.rule_bench__g;
              analyze pgcasbin.role_closure;"
         ))
         .unwrap();
@@ -157,25 +155,25 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
 
     fn pg_write(b: &mut Bencher, rules: u64, roles: u64, write: Write) {
         pg_casbin(rules, roles);
-        let f = match write {
-            Write::Policy => "add_policy",
-            Write::Member | Write::Inherit => "add_role",
+        let insert = match write {
+            Write::Policy => {
+                "insert into pgcasbin.rule_bench__p (sub, obj, act) values ($1[1], $1[2], $1[3])"
+            }
+            Write::Member | Write::Inherit => {
+                "insert into pgcasbin.rule_bench__g (member, role) values ($1[1], $1[2])"
+            }
         };
         let stmt = prepare(
-            &format!("select pgcasbin.{f}($1, model => 'bench')"),
+            &format!("{insert} returning 1"),
             &[PgOid::from(pg_sys::TEXTARRAYOID)],
         );
         let mut i = 0;
         b.iter(move || {
             i += 1;
             let args = [write.rule(i, roles).into()];
-            let added = Spi::connect_mut(|client| {
-                client
-                    .update(&stmt, Some(1), &args)?
-                    .first()
-                    .get_one::<bool>()
-            });
-            assert_eq!(added.unwrap(), Some(true));
+            let added =
+                Spi::connect_mut(|client| client.update(&stmt, None, &args).map(|t| t.len()));
+            assert_eq!(added.unwrap(), 1);
         });
     }
 

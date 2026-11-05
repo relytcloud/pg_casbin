@@ -31,25 +31,21 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     fn drive(nodes: u64, grants: u64) {
         Spi::run(&format!(
             "select pgcasbin.create_model($m${DRIVE}$m$, 'drive', max_hierarchy_level => 64);
-             select pgcasbin.add_roles(array[
-               array['viewer', 'read'], array['editor', 'viewer'], array['editor', 'update'],
-               array['editor', 'create'], array['editor', 'delete'], array['manager', 'editor'],
-               array['manager', 'manage']
-             ], 'g', 'drive');
-             select pgcasbin.add_roles(array(
-               select array['n' || k, 'n' || (k - 1) / 10] from generate_series(1, {nodes} - 1) k
-             ), 'g2', 'drive');
-             select pgcasbin.add_policies(array(
-               select array['tenant', 'd', 'n0', 'viewer', '']
+             insert into pgcasbin.rule_drive__g (member, role) values
+               ('viewer', 'read'), ('editor', 'viewer'), ('editor', 'update'),
+               ('editor', 'create'), ('editor', 'delete'), ('manager', 'editor'),
+               ('manager', 'manage');
+             insert into pgcasbin.rule_drive__g2 (member, role)
+               select 'n' || k, 'n' || (k - 1) / 10 from generate_series(1, {nodes} - 1) k;
+             insert into pgcasbin.rule_drive__p (sub, dom, obj, act)
+               select 'tenant', 'd', 'n0', 'viewer'
                union all
-               select array['u' || (j + 100), 'd', 'home' || j, 'manager', '']
-               from generate_series(0, 19999) j
+               select 'u' || (j + 100), 'd', 'home' || j, 'manager' from generate_series(0, 19999) j
                union all
-               select array['u1', 'd', 'home' || j * 1000, 'viewer', ''] from generate_series(0, 19) j
+               select 'u1', 'd', 'home' || j * 1000, 'viewer' from generate_series(0, 19) j
                union all
-               select array['u1', 'd', 'n' || k * ({nodes} / {grants}), 'editor', '']
-               from generate_series(0, {grants} - 1) k
-             ), model => 'drive');
+               select 'u1', 'd', 'n' || k * ({nodes} / {grants}), 'editor'
+               from generate_series(0, {grants} - 1) k;
              create temp table inode (id text primary key, parent text);
              insert into inode select 'n' || k, case when k > 0 then 'n' || (k - 1) / 10 end
              from generate_series(0, {nodes} - 1) k;
@@ -57,7 +53,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
              insert into inode select 'home' || j, 'homes' from generate_series(0, 19999) j;
              create index on inode (parent);
              analyze inode;
-             analyze pgcasbin.rule;
+             analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
              analyze pgcasbin.role_closure;"
         ))
         .unwrap();
@@ -74,7 +70,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         write_loop(b, nodes, sql, args);
     }
 
-    /// Runs `sql` with the `i`th iteration's text arguments, expecting `true`.
+    /// Runs `sql` with the `i`th iteration's text arguments, expecting it to return one row.
     fn write_loop(
         b: &mut Bencher,
         nodes: u64,
@@ -87,13 +83,9 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         b.iter(move || {
             i += 1;
             let args: Vec<_> = args(i, nodes).into_iter().map(Into::into).collect();
-            let done = Spi::connect_mut(|client| {
-                client
-                    .update(&stmt, Some(1), &args)?
-                    .first()
-                    .get_one::<bool>()
-            });
-            assert_eq!(done.unwrap(), Some(true));
+            let done =
+                Spi::connect_mut(|client| client.update(&stmt, None, &args).map(|t| t.len()));
+            assert_eq!(done.unwrap(), 1);
         });
     }
 
@@ -106,7 +98,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         drive_write(
             b,
             nodes,
-            "select pgcasbin.add_role($1, 'g2', 'drive')",
+            "insert into pgcasbin.rule_drive__g2 (member, role) values ($1[1], $1[2]) returning 1",
             |i, nodes| vec![texts(&[&format!("f{i}"), &format!("n{}", i % nodes)])],
         );
     }
@@ -118,7 +110,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         drive_write(
             b,
             nodes,
-            "select pgcasbin.update_role($1, $2, 'g2', 'drive')",
+            "update pgcasbin.rule_drive__g2 set role = $2[2] where (member, role) = ($1[1], $1[2]) returning 1",
             |i, _| {
                 let (dir, moves) = (11 + (i - 1) % 100, (i - 1) / 100);
                 let parent = |m: u64| 1 + ((dir - 1) / 10 - 1 + m) % 10;
@@ -136,7 +128,8 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         drive_write(
             b,
             nodes,
-            "select pgcasbin.add_policy($1, model => 'drive')",
+            "insert into pgcasbin.rule_drive__p (sub, dom, obj, act, exp)
+             values ($1[1], $1[2], $1[3], $1[4], $1[5]) returning 1",
             |i, nodes| {
                 vec![texts(&[
                     &format!("u{i}x"),
@@ -179,7 +172,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         drive_write(
             b,
             nodes,
-            "select pgcasbin.update_role($1, $2, 'g2', 'drive')",
+            "update pgcasbin.rule_drive__g2 set role = $2[2] where (member, role) = ($1[1], $1[2]) returning 1",
             |i, _| {
                 let dir = 1 + (i - 1) / 2 % 9;
                 let (dir, next) = (format!("n{dir}"), format!("n{}", dir % 9 + 1));
@@ -198,21 +191,22 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     fn drive_stop_restore_inheritance(b: &mut Bencher, nodes: u64) {
         drive(nodes, 44);
         let link = PgOid::from(pg_sys::TEXTARRAYOID);
-        let stop = prepare("select pgcasbin.remove_role($1, 'g2', 'drive')", &[link]);
-        let restore = prepare("select pgcasbin.add_role($1, 'g2', 'drive')", &[link]);
+        let stop = prepare(
+            "delete from pgcasbin.rule_drive__g2 where (member, role) = ($1[1], $1[2]) returning 1",
+            &[link],
+        );
+        let restore = prepare(
+            "insert into pgcasbin.rule_drive__g2 (member, role) values ($1[1], $1[2]) returning 1",
+            &[link],
+        );
         let mut i = 0;
         b.iter(move || {
             i += 1;
             let dir = 11 + (i - 1) / 2 % 100;
             let stmt = if i % 2 == 1 { &stop } else { &restore };
             let args = [texts(&[&format!("n{dir}"), &format!("n{}", (dir - 1) / 10)]).into()];
-            let done = Spi::connect_mut(|client| {
-                client
-                    .update(stmt, Some(1), &args)?
-                    .first()
-                    .get_one::<bool>()
-            });
-            assert_eq!(done.unwrap(), Some(true));
+            let done = Spi::connect_mut(|client| client.update(stmt, None, &args).map(|t| t.len()));
+            assert_eq!(done.unwrap(), 1);
         });
     }
 
@@ -269,10 +263,9 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
                 model
             },
             move |model| {
-                Spi::get_one::<bool>(&format!(
-                    "select pgcasbin.add_roles(array(
-                       select array[child, parent] from tree_links order by depth, child limit {links}
-                     ), 'g2', '{model}')"
+                Spi::run(&format!(
+                    "insert into pgcasbin.rule_{model}__g2 (member, role)
+                     select child, parent from tree_links order by depth, child limit {links}"
                 ))
                 .unwrap()
             },
@@ -302,19 +295,16 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
     fn drives(per_drive: u64) {
         Spi::run(&format!(
             "select pgcasbin.create_model($m${DRIVES}$m$, 'drive', max_hierarchy_level => 64);
-             select pgcasbin.add_roles(array[
-               array['viewer', 'read'], array['editor', 'viewer'], array['editor', 'update'],
-               array['editor', 'create'], array['editor', 'delete'], array['manager', 'editor'],
-               array['manager', 'manage']
-             ], 'g', 'drive');
-             select pgcasbin.add_roles(array(
-               select array['n' || k, 'n' || (k - 1) / 10, 'd' || j]
-               from generate_series(0, {DRIVE_COUNT} - 1) j, generate_series(1, {per_drive} - 1) k
-             ), 'g2', 'drive');
-             select pgcasbin.add_policies(array(
-               select array['tenant', 'd' || j, 'n0', 'viewer', ''] from generate_series(0, {DRIVE_COUNT} - 1) j
-             ), model => 'drive');
-             analyze pgcasbin.rule;
+             insert into pgcasbin.rule_drive__g (member, role) values
+               ('viewer', 'read'), ('editor', 'viewer'), ('editor', 'update'),
+               ('editor', 'create'), ('editor', 'delete'), ('manager', 'editor'),
+               ('manager', 'manage');
+             insert into pgcasbin.rule_drive__g2 (member, role, dom)
+               select 'n' || k, 'n' || (k - 1) / 10, 'd' || j
+               from generate_series(0, {DRIVE_COUNT} - 1) j, generate_series(1, {per_drive} - 1) k;
+             insert into pgcasbin.rule_drive__p (sub, dom, obj, act)
+               select 'tenant', 'd' || j, 'n0', 'viewer' from generate_series(0, {DRIVE_COUNT} - 1) j;
+             analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
              analyze pgcasbin.role_closure;"
         ))
         .unwrap();
@@ -326,7 +316,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
         write_loop(
             b,
             per_drive,
-            "select pgcasbin.add_role($1, 'g2', 'drive')",
+            "insert into pgcasbin.rule_drive__g2 (member, role, dom) values ($1[1], $1[2], $1[3]) returning 1",
             |i, per_drive| {
                 let (node, drive) = (i % per_drive, i % DRIVE_COUNT);
                 vec![texts(&[
@@ -345,7 +335,8 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
         write_loop(
             b,
             per_drive,
-            "select pgcasbin.update_role($1, $2, 'g2', 'drive')",
+            "update pgcasbin.rule_drive__g2 set role = $2[2]
+             where (member, role, dom) = ($1[1], $1[2], $1[3]) returning 1",
             |i, _| {
                 let t = i - 1;
                 let (drive, dir, moves) = (

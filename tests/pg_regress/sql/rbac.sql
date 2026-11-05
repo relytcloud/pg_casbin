@@ -12,22 +12,26 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 $$, model => 'rbac');
 
--- Rule management follows Casbin's API; each call reports whether anything changed.
-select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
-select pgcasbin.add_policy(array['reader', 'data', 'read'], model => 'rbac');
-select pgcasbin.add_policies(array[
-  array['writer', 'data', 'write'],
-  array['admin', 'data', 'delete']], model => 'rbac');
-select pgcasbin.add_roles(array[
-  array['alice', 'reader'],
-  array['alice', 'writer'],
-  array['bob', 'reader'],
-  array['cathy', 'admin']], model => 'rbac');
-select pgcasbin.remove_policy(array['nobody', 'data', 'read'], model => 'rbac');
+-- Each rule type is a table with a column per field; its fields are its primary key.
+\d pgcasbin.rule_rbac__p
+\d pgcasbin.rule_rbac__g
+insert into pgcasbin.rule_rbac__p (sub, obj, act) values
+  ('reader', 'data', 'read'),
+  ('writer', 'data', 'write'),
+  ('admin', 'data', 'delete');
+insert into pgcasbin.rule_rbac__p (sub, obj, act) values ('reader', 'data', 'read');
+insert into pgcasbin.rule_rbac__p (sub, obj, act) values ('reader', 'data', 'read') on conflict do nothing;
+insert into pgcasbin.rule_rbac__g (member, role) values
+  ('alice', 'reader'),
+  ('alice', 'writer'),
+  ('bob', 'reader'),
+  ('cathy', 'admin');
 
 -- List and filter rules and role links with SQL.
-select p from pgcasbin.get_policy('p', model => 'rbac') p where p->>'obj' = 'data' and p->>'act' <> 'delete';
-select r from pgcasbin.get_role('g', model => 'rbac') r where r->>'member' = 'alice';
+select sub, obj, act from pgcasbin.rule_rbac__p where obj = 'data' and act <> 'delete' order by id;
+select member, role from pgcasbin.rule_rbac__g where member = 'alice' order by id;
+-- The model's rules in Casbin's SQL adapter layout, read-only.
+select ptype, v0, v1, v2, v3, v4, v5 from pgcasbin.rule_rbac order by id;
 
 -- Calls that cannot be inlined into the query run per row, with a NOTICE saying why.
 set client_min_messages = notice;
@@ -44,7 +48,7 @@ select pgcasbin.enforce(array['alice', 'data', 'read'], 'rb' || 'ac');
 reset client_min_messages;
 
 -- Rules that apply to alice through her roles.
-select p from pgcasbin.get_policy('p', 'rbac') p where pgcasbin.has_link('alice', p->>'sub', model => 'rbac');
+select sub, obj, act from pgcasbin.rule_rbac__p p where pgcasbin.has_link('alice', p.sub, model => 'rbac') order by id;
 
 -- "The most relevant rows alice may write", restricted to two datasets (v stands in for a
 -- vector embedding). ARRAY[...] with a column is inlined as a join, so no NOTICE.
@@ -65,23 +69,21 @@ limit 50;
 drop table vec;
 reset client_min_messages;
 
--- Casbin adapters write to the model's partition directly; the role closure follows.
-insert into pgcasbin.rule_rbac (ptype, v0, v1) values ('g', 'dave', 'cathy');
+-- The role closure follows changes to the rule tables.
+insert into pgcasbin.rule_rbac__g (member, role) values ('dave', 'cathy');
 select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
 select member, role, depth from pgcasbin.role_closure where model = 'rbac' order by 1, 2;
 
--- update / remove_filtered / has.
-select pgcasbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'rbac');
+update pgcasbin.rule_rbac__p set act = 'append' where (sub, obj, act) = ('writer', 'data', 'write');
 select pgcasbin.enforce(array['alice', 'data', 'append'], 'rbac');
-select pgcasbin.remove_filtered_role(0, array['alice'], model => 'rbac');
-select pgcasbin.has_role(array['alice', 'reader'], model => 'rbac');
+delete from pgcasbin.rule_rbac__g where member = 'alice';
 select pgcasbin.enforce(array['alice', 'data', 'read'], 'rbac');
 
 -- Enforcing needs no privileges on the rule tables; reading rules does.
 create role casbin_regress_user;
 set role casbin_regress_user;
 select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
-select count(*) from pgcasbin.get_policy('p', 'rbac');
+select count(*) from pgcasbin.rule_rbac__p;
 reset role;
 drop role casbin_regress_user;
 

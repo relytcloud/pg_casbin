@@ -1,5 +1,5 @@
 //! pg_casbin: Casbin-compatible authorization in Postgres. Casbin models are compiled into SQL over
-//! per-model rule partitions; `pgcasbin.enforce` checks requests, and a planner hook inlines those
+//! a rule table per model and rule type; `pgcasbin.enforce` checks requests, and a planner hook inlines those
 //! checks so the planner can join them with the rest of a query.
 //!
 //! Every `model` argument of the SQL functions defaults to the model named 'default'; it is a
@@ -67,7 +67,7 @@ enum Error {
     #[error("cannot compile model \"{name}\": {source}")]
     Config { name: String, source: model::Error },
 
-    // Requests and rules.
+    // Requests.
     #[error("a request must be a one-dimensional array")]
     MultidimensionalRequest,
     #[error("model \"{model}\" expects {expected} request fields, got {got}")]
@@ -86,37 +86,8 @@ enum Error {
         context: String,
         field: String,
     },
-    #[error("model \"{model}\" has no rule type \"{ptype}\"")]
-    UnknownRuleType { model: String, ptype: String },
-    #[error("{ptype} is a role definition of model \"{model}\", not a policy type")]
-    NotPolicyType { model: String, ptype: String },
-    #[error("{ptype} is a policy type of model \"{model}\", not a role definition")]
-    NotRoleDefinition { model: String, ptype: String },
     #[error("model \"{model}\" has no role definition \"{gtype}\"")]
     UnknownRoleDefinition { model: String, gtype: String },
-    #[error("{ptype} rules take 1 to {arity} fields, got {got}")]
-    RuleFields {
-        ptype: String,
-        arity: usize,
-        got: usize,
-    },
-    #[error("rule fields must not be NULL")]
-    NullRuleField,
-    #[error(
-        "field_index {field_index} with {count} values is out of range for {ptype} ({arity} fields)"
-    )]
-    FieldIndexOutOfRange {
-        field_index: i32,
-        count: usize,
-        ptype: String,
-        arity: usize,
-    },
-    #[error("field values must not be NULL")]
-    NullFieldValue,
-    #[error("rules must be a one- or two-dimensional array")]
-    RulesArrayDimensions,
-    #[error("rule has no field \"{key}\"; its fields are: {}", fields.join(", "))]
-    UnknownRuleField { key: String, fields: Vec<String> },
 
     // From pgrx.
     #[error(transparent)]

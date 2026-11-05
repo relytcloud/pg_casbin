@@ -100,10 +100,10 @@ mod tests {
         Spi::run(
             "create table few_docs as select g as id, g % 20 as folder from generate_series(1, 2000) g;
              alter table few_docs add primary key (id);
-             select pgcasbin.add_roles(array(select array[id::text, 'f' || folder] from few_docs),
-               'g2', 'few');
-             select pgcasbin.add_roles(array(select array['f' || f, 'all'] from generate_series(0, 19) f),
-               'g2', 'few');
+             insert into pgcasbin.rule_few__g2 (member, role)
+               select id::text, 'f' || folder from few_docs
+               union all
+               select 'f' || f, 'all' from generate_series(0, 19) f;
              analyze few_docs;
              set local pgcasbin.candidate_limit = 1000;",
         )
@@ -152,11 +152,10 @@ mod tests {
         Spi::run(
             "create table kset_docs as select g as id, g % 20 as folder from generate_series(1, 2000) g;
              alter table kset_docs add primary key (id);
-             select pgcasbin.add_roles(array(
-               select array[id::text, 'f' || folder] from kset_docs
+             insert into pgcasbin.rule_kset__g2 (member, role)
+               select id::text, 'f' || folder from kset_docs
                union all
-               select array['f' || f, 'all'] from generate_series(0, 19) f
-             ), 'g2', 'kset');
+               select 'f' || f, 'all' from generate_series(0, 19) f;
              analyze kset_docs;",
         )
         .unwrap();
@@ -202,11 +201,10 @@ mod tests {
                select g as id, g % 20 as folder, nullif(g % 7, 0) as rank from generate_series(1, 2000) g;
              alter table late_docs add primary key (id);
              create index on late_docs (rank);
-             select pgcasbin.add_roles(array(
-               select array[id::text, 'f' || folder] from late_docs
+             insert into pgcasbin.rule_late__g2 (member, role)
+               select id::text, 'f' || folder from late_docs
                union all
-               select array['f' || f, 'all'] from generate_series(0, 19) f
-             ), 'g2', 'late');
+               select 'f' || f, 'all' from generate_series(0, 19) f;
              analyze late_docs;
              create table late_users (name text primary key);
              insert into late_users values ('alice'), ('root'), ('nobody');

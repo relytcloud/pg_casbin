@@ -18,29 +18,28 @@ e2 = priority(p.eft) || deny
 m = r.sub == p.sub && r.obj == p.obj
 m2 = g(r2.sub, p2.sub, r2.dom) && r2.dom == p2.dom && keyMatch(r2.obj, p2.obj) && (r2.act == p2.act || p2.act == "*")
 $$, 'prio');
-select pgcasbin.add_policy(array['alice', 'doc'], model => 'prio');
-select pgcasbin.add_policies(array[
-  array['admin', 't1', '/data/*', '*', 'allow', '10'],
-  array['intern', 't1', '/data/secret', 'read', 'deny', '5'],
-  array['alice', 't1', '/data/secret', 'read', 'allow', '1']], 'p2', 'prio');
-select pgcasbin.add_roles(array[
-  array['alice', 'admin', 't1'],
-  array['alice', 'intern', 't1'],
-  array['carol', 'intern', 't1'],
-  array['carol', 'admin', 't1']], model => 'prio');
+insert into pgcasbin.rule_prio__p (sub, obj) values ('alice', 'doc');
+insert into pgcasbin.rule_prio__p2 (sub, dom, obj, act, eft, priority) values
+  ('admin', 't1', '/data/*', '*', 'allow', '10'),
+  ('intern', 't1', '/data/secret', 'read', 'deny', '5'),
+  ('alice', 't1', '/data/secret', 'read', 'allow', '1');
+insert into pgcasbin.rule_prio__g (member, role, dom) values
+  ('alice', 'admin', 't1'),
+  ('alice', 'intern', 't1'),
+  ('carol', 'intern', 't1'),
+  ('carol', 'admin', 't1');
 -- The lowest priority decides: alice's own allow (1), then intern's deny (5), then admin (10).
 select s.sub, a.act, pgcasbin.enforce(array[s.sub, 't1', '/data/secret', a.act], 'prio', '2')
 from (values ('alice'), ('carol')) s(sub), (values ('read'), ('write')) a(act)
 order by 1, 2;
--- Rules are read by field name per policy definition.
-select p from pgcasbin.get_policy('p2', 'prio') p where p @> '{"eft": "deny"}';
+-- Each policy definition has its own table and columns.
+select sub, dom, obj, act, priority from pgcasbin.rule_prio__p2 where eft = 'deny';
 -- Removing p2 rules changes p2 contexts only.
-select pgcasbin.remove_policy(array['alice', 't1', '/data/secret', 'read', 'allow', '1'], 'p2', 'prio');
+delete from pgcasbin.rule_prio__p2 where sub = 'alice';
 select pgcasbin.enforce(array['alice', 't1', '/data/secret', 'read'], 'prio', '2'),
        pgcasbin.enforce(array['alice', 'doc'], 'prio');
--- Rules written straight into a policy definition's partition count as well.
-insert into pgcasbin.rule_prio__p2 (ptype, v0, v1, v2, v3, v4, v5)
-values ('p2', 'carol', 't1', '/data/secret', 'read', 'allow', '0');
+insert into pgcasbin.rule_prio__p2 (sub, dom, obj, act, eft, priority)
+values ('carol', 't1', '/data/secret', 'read', 'allow', '0');
 select pgcasbin.enforce(array['carol', 't1', '/data/secret', 'read'], 'prio', '2');
 -- Recompiling keeps every definition.
 select pgcasbin.refresh_model('prio');
@@ -60,8 +59,7 @@ e = some(where (p.eft == allow))
 [matchers]
 m = r.sub == p.sub && r.obj == p.obj
 $$, 'store');
-select pgcasbin.add_policy(array['alice', 't1', 'boundary'], 'p3', 'store');
-select pgcasbin.has_policy(array['alice', 't1', 'boundary'], 'p3', 'store');
+insert into pgcasbin.rule_store__p3 (sub, tenant, obj) values ('alice', 't1', 'boundary');
 select ptype, v0, v1, v2 from pgcasbin.rule_store order by ptype;
 -- Like Casbin, enforce() with p3 fails: m reads p's fields, which context (r, p3, e, m) does not
 -- bind.
@@ -83,9 +81,9 @@ e2 = !some(where (p.eft == deny))
 m = r.sub == p.sub && r.obj == p.obj
 m2 = r.sub == "root" || r.obj == "public"
 $$, 'unread');
-select pgcasbin.add_policies(array[
-  array['root', 'x', 'deny'],
-  array['alice', 'x', 'allow']], model => 'unread');
+insert into pgcasbin.rule_unread__p (sub, obj, eft) values
+  ('root', 'x', 'deny'),
+  ('alice', 'x', 'allow');
 select s.sub, o.obj,
        pgcasbin.enforce(array[s.sub, o.obj], 'unread') as m,
        pgcasbin.enforce(array[s.sub, o.obj], 'unread', m => 'm2') as m2,
@@ -131,7 +129,7 @@ e = some(where (p.eft == allow))
 [matchers]
 m = r.sub == p.sub && r.obj == p.obj
 $$, 'gaps');
-select pgcasbin.add_policy(array['alice'], 'p3', 'gaps');
+select to_regclass('pgcasbin.rule_gaps__p3');
 select pgcasbin.enforce(array['alice'], 'gaps', r => 'r1');
 select pgcasbin.drop_model('gaps');
 -- So a matcher reading r1 reads an unknown field.

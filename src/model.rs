@@ -1,5 +1,5 @@
 //! Casbin models as pg_casbin supports them: read from casbin-rs's `DefaultModel`, compiled to SQL
-//! over per-model rule and role-closure partitions (see `ddl`, `decision`, `matcher`), and managed
+//! over per-model rule tables and role-closure partitions (see `ddl`, `decision`, `matcher`), and managed
 //! by pgcasbin.create_model/drop_model, which run as the extension owner (execute revoked
 //! from public).
 
@@ -9,6 +9,7 @@ use crate::pg::UnwrapOrPgError;
 use casbin::Model as _;
 use itertools::Itertools;
 use pgrx::prelude::*;
+use pgrx::spi::SpiClient;
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -31,14 +32,8 @@ pub fn register_gucs() {
     );
 }
 
-/// Fields stored per rule, in columns v0..v5 of pgcasbin.rule, as in Casbin's SQL adapters.
+/// Fields per rule at most, columns v0..v5 of Casbin's SQL adapters and of the pgcasbin.rule view.
 pub const RULE_COLUMNS: usize = 6;
-
-/// The rule columns joined by `sep`, column i written by `f`: `rule_columns(", ", |i| format!("v{i}"))`
-/// is `v0, v1, v2, v3, v4, v5`.
-pub fn rule_columns(sep: &str, f: impl Fn(usize) -> String) -> String {
-    (0..RULE_COLUMNS).map(f).join(sep)
-}
 
 /// Why a model config, with its options, cannot be compiled.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +46,10 @@ pub(crate) enum Error {
     TooManyDefinitions(String),
     #[error("policy definition {name} has {count} fields, at most {max} are supported", max = RULE_COLUMNS)]
     TooManyPolicyFields { name: String, count: usize },
+    #[error("policy definition {name} has field \"{field}\" twice")]
+    DuplicatePolicyField { name: String, field: String },
+    #[error("policy definition {name} has field \"id\", the column of insertion order")]
+    ReservedPolicyField { name: String },
     #[error("role definition {name} \"{value}\" is not supported")]
     UnsupportedRoleDefinition { name: String, value: String },
     #[error("policy effect {0} is not supported")]
@@ -322,6 +321,13 @@ impl Model {
                         name,
                         count: fields.len(),
                     });
+                }
+                if let Some(field) = fields.iter().duplicates().next() {
+                    let field = field.clone();
+                    return Err(Error::DuplicatePolicyField { name, field });
+                }
+                if fields.iter().any(|f| f == "id") {
+                    return Err(Error::ReservedPolicyField { name });
                 }
                 Ok(fields)
             })
@@ -609,8 +615,8 @@ impl Model {
             .chain(self.role_types().map(|(g, _)| g))
     }
 
-    /// Field names of rule type `ptype` in column order (v0, v1, ...), e.g. `["sub", "obj", "act"]`
-    /// for `p = sub, obj, act` and `["member", "role", "dom"]` for `g = _, _, _`.
+    /// Field names of rule type `ptype`, also its columns, e.g. `["sub", "obj", "act"]` for
+    /// `p = sub, obj, act` and `["member", "role", "dom"]` for `g = _, _, _`.
     pub fn field_names(&self, ptype: &str) -> Option<Vec<String>> {
         if let Some(fields) = self.policy(ptype) {
             return Some(fields.clone());
@@ -622,12 +628,6 @@ impl Model {
                 .map(ToString::to_string)
                 .collect(),
         )
-    }
-
-    pub fn arity(&self, ptype: &str) -> Option<usize> {
-        self.policy(ptype)
-            .map(Vec::len)
-            .or_else(|| Some(self.role(ptype)?.fields().len()))
     }
 
     /// The wildcard domain, if role definition `g` is domain-scoped and one is configured.
@@ -789,7 +789,7 @@ pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
     }
 }
 
-/// Parses and compiles a Casbin model; creates its rule/closure partitions, indexes,
+/// Parses and compiles a Casbin model; creates its rule tables, views, closure partitions, indexes,
 /// statistics and triggers. Matchers are parsed by casbin-rs and translated to SQL: `&&`,
 /// `||`, `!`, comparisons and `in` on r/p fields and literals, role calls (g, g2, ...),
 /// keyMatch, and keyMatch2..5, regexMatch, globMatch, ipMatch (evaluated by casbin-rs through
@@ -841,9 +841,66 @@ fn create_model(
         {
             client.update(sql.as_str(), None, &[])?;
         }
-        Ok(())
+        create_rule_view(client)?;
+        depend_on_extension(client, model)
     })?;
     invalidate_model_relcache();
+    Ok(())
+}
+
+/// Makes DROP EXTENSION drop model `name`'s rule tables and views and pgcasbin.rule, as it drops
+/// the partitions of the extension's tables. They are not members of the extension, so pg_dump
+/// dumps them, without this dependency, which refresh_model adds back.
+fn depend_on_extension(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
+    let relations = client
+        .select(
+            &format!(
+                "SELECT r.oid FROM ({} UNION ALL SELECT pg_catalog.to_regclass($1)
+                    UNION ALL SELECT pg_catalog.to_regclass('{EXTSCHEMA}.rule')) r(oid)
+                WHERE r.oid IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_depend d
+                    WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = r.oid
+                    AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass)",
+                Model::rule_leaves_sql(name, "oid::pg_catalog.regclass")
+            ),
+            None,
+            &[format!("{EXTSCHEMA}.rule_{name}").into()],
+        )?
+        .map(|row| row.get::<pg_sys::Oid>(1).map(Option::unwrap_or_default))
+        .collect::<Result<Vec<_>, _>>()?;
+    unsafe {
+        let extension = pg_sys::ObjectAddress {
+            classId: pg_sys::ExtensionRelationId,
+            objectId: pg_sys::get_extension_oid(c"pg_casbin".as_ptr(), false),
+            objectSubId: 0,
+        };
+        for relid in relations {
+            let relation = pg_sys::ObjectAddress {
+                classId: pg_sys::RelationRelationId,
+                objectId: relid,
+                objectSubId: 0,
+            };
+            pg_sys::recordDependencyOn(
+                &relation,
+                &extension,
+                pg_sys::DependencyType::DEPENDENCY_AUTO,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Creates or replaces view pgcasbin.rule over the views of the models in pgcasbin.model.
+fn create_rule_view(client: &mut SpiClient) -> Result<(), crate::Error> {
+    let models = client
+        .select(
+            &format!("SELECT name FROM {EXTSCHEMA}.model ORDER BY name"),
+            None,
+            &[],
+        )?
+        .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
+        .collect::<Result<Vec<_>, _>>()?;
+    client.update(&Model::create_rule_view_sql(&models), None, &[])?;
     Ok(())
 }
 
@@ -860,8 +917,20 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
             )?
             .len();
         (deleted > 0).ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
+        create_rule_view(client)?;
         for sql in Model::drop_sql_iter(model) {
             client.update(sql.as_str(), None, &[])?;
+        }
+        let leaves = client
+            .select(
+                &Model::rule_leaves_sql(model, "oid::pg_catalog.regclass::text"),
+                None,
+                &[],
+            )?
+            .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !leaves.is_empty() {
+            client.update(&format!("DROP TABLE {}", leaves.join(", ")), None, &[])?;
         }
         Ok(())
     })?;
@@ -930,7 +999,9 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                     for sql in drops.into_iter().chain(c.create_suggested_index_sql_iter()) {
                         client.update(sql.as_str(), None, &[])?;
                     }
-                    Ok::<_, crate::Error>(())
+                    client.update(&c.create_view_sql(), None, &[])?;
+                    create_rule_view(client)?;
+                    depend_on_extension(client, model)
                 },
             )
         }?;
@@ -1038,7 +1109,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.effects, [Effect::Priority]);
         let check_sql = c.check(Context::default(), 0);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g"]);
-        assert_eq!(c.arity("p"), Some(6));
+        assert_eq!(c.field_names("p").unwrap().len(), 6);
         assert!(check_sql.contains("c.dom in ($2, '*')"));
         assert!(
             check_sql.contains("(p.v1 = any(array[$2, '*']::text[]))"),
@@ -1047,11 +1118,12 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert!(check_sql.contains("pgcasbin.rule_test__p"), "{check_sql}");
         let ddl: Vec<String> = c.create_suggested_index_sql_iter().collect();
         for stmt in [
-            "CREATE INDEX ON pgcasbin.rule_test__p (v1, v3, v0)",
-            "CREATE INDEX ON pgcasbin.rule_test__p (v3, v1, v0)",
-            "CREATE INDEX ON pgcasbin.rule_test__p (v0, v1, v3)",
-            "CREATE STATISTICS ON v1, v3, v0 FROM pgcasbin.rule_test__p",
-            "CREATE INDEX ON pgcasbin.role_closure_test__g (member, dom, role)",
+            r#"CREATE INDEX rule_test__p_casbin1 ON pgcasbin.rule_test__p ("tenant", "act", "sub")"#,
+            r#"CREATE INDEX rule_test__p_casbin2 ON pgcasbin.rule_test__p ("act", "tenant", "sub")"#,
+            r#"CREATE INDEX rule_test__p_casbin3 ON pgcasbin.rule_test__p ("sub", "tenant", "act")"#,
+            r#"CREATE STATISTICS pgcasbin.rule_test__p_casbin4 ON "tenant", "act", "sub" FROM pgcasbin.rule_test__p"#,
+            "CREATE INDEX role_closure_test__g_casbin1 ON pgcasbin.role_closure_test__g (member, dom, role)",
+            "CREATE STATISTICS pgcasbin.role_closure_test__g_casbin3 ON dom, member, role FROM pgcasbin.role_closure_test__g",
         ] {
             assert!(ddl.iter().any(|s| s == stmt), "missing {stmt}: {ddl:#?}");
         }
@@ -1311,6 +1383,15 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             err(RBAC.replace("p = sub, obj, act", "p = a, b, c, d, e, f, g"))
                 .contains("at most 6 are supported")
         );
+        // Fields name the columns of the rule table, next to id.
+        assert!(
+            err(RBAC.replace("p = sub, obj, act", "p = sub, obj, sub"))
+                .contains("policy definition p has field \"sub\" twice")
+        );
+        assert!(
+            err(RBAC.replace("p = sub, obj, act", "p = id, obj, act"))
+                .contains("policy definition p has field \"id\"")
+        );
     }
 
     const MULTIPLE: &str = "
@@ -1339,9 +1420,9 @@ m5 = r.sub == \"p3_admin\"
         let m = compile(MULTIPLE, 10, None).unwrap();
         assert_eq!(m.ptypes().collect::<Vec<_>>(), ["p", "p2", "p3", "g"]);
         assert_eq!(m.field_names("p2").unwrap(), ["sub", "obj", "eft"]);
-        assert_eq!(m.arity("p3"), Some(2));
-        assert_eq!(m.arity("p1"), None);
-        assert_eq!(m.arity("p4"), None);
+        assert_eq!(m.field_names("p3").unwrap(), ["a", "b"]);
+        assert_eq!(m.field_names("p1"), None);
+        assert_eq!(m.field_names("p4"), None);
         let compiled = || {
             m.matchers
                 .iter()
@@ -1420,9 +1501,9 @@ m5 = r.sub == \"p3_admin\"
         );
         let ddl: Vec<String> = m.create_suggested_index_sql_iter().collect();
         for stmt in [
-            "CREATE INDEX ON pgcasbin.rule_test__p (v1, v0, v2)",
-            "CREATE INDEX ON pgcasbin.rule_test__p2 (v0, v1)",
-            "CREATE INDEX ON pgcasbin.rule_test__p2 (v1, v0)",
+            r#"CREATE INDEX rule_test__p_casbin2 ON pgcasbin.rule_test__p ("obj", "sub", "act")"#,
+            r#"CREATE INDEX rule_test__p2_casbin1 ON pgcasbin.rule_test__p2 ("sub", "obj")"#,
+            r#"CREATE INDEX rule_test__p2_casbin2 ON pgcasbin.rule_test__p2 ("obj", "sub")"#,
         ] {
             assert!(ddl.iter().any(|s| s == stmt), "missing {stmt}: {ddl:#?}");
         }

@@ -52,7 +52,8 @@ mod tests {
     #[pg_test]
     fn default_model() {
         Spi::run(&format!("select pgcasbin.create_model($c${ACL}$c$)")).unwrap();
-        Spi::run("select pgcasbin.add_policy(array['alice', 'data1', 'read'])").unwrap();
+        Spi::run("insert into pgcasbin.rule_default__p values (default, 'alice', 'data1', 'read')")
+            .unwrap();
         assert_eq!(
             Spi::get_one::<bool>("select pgcasbin.enforce(array['alice', 'data1', 'read'])")
                 .unwrap(),

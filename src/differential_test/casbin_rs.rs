@@ -101,7 +101,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
             "",
             &[&["root", "alice", ""], &["data1", ""], &["read", ""]],
         );
-        Spi::run("select pgcasbin.add_policy(array['alice', 'data1', 'read'], model => 'nopol')")
+        Spi::run("insert into pgcasbin.rule_nopol__p values (default, 'alice', 'data1', 'read')")
             .unwrap();
         assert!(pg_enforce("nopol", &["alice", "data1", "read"]));
         assert!(!pg_enforce("nopol", &["", "", ""]));

@@ -49,23 +49,31 @@ mod tests {
         .unwrap();
         let col = |i: usize| -> Vec<String> { rows.iter().map(|r| r[i].clone()).collect() };
         let ids: Vec<i64> = rows.iter().map(|r| r[0].parse().unwrap()).collect();
-        Spi::run_with_args(
-            "insert into pgcasbin.rule (id, model, ptype, v0, v1, v2, v3, v4, v5) \
-             select id, $2, ptype, v0, v1, v2, v3, v4, v5 \
-             from unnest($1, $3, $4, $5, $6, $7, $8, $9) u(id, ptype, v0, v1, v2, v3, v4, v5)",
-            &[
-                ids.into(),
-                name.into(),
-                col(1).into(),
-                col(2).into(),
-                col(3).into(),
-                col(4).into(),
-                col(5).into(),
-                col(6).into(),
-                col(7).into(),
-            ],
-        )
-        .unwrap();
+        let model = crate::model::Model::new_from_cached(name).unwrap().unwrap();
+        for ptype in model.ptypes() {
+            let columns = model.columns(&ptype);
+            let values = (0..columns.len()).map(|i| format!("v{i}")).join(", ");
+            Spi::run_with_args(
+                &format!(
+                    "insert into pgcasbin.rule_{name}__{ptype} (id, {}) select id, {values} \
+                     from unnest($1, $2, $3, $4, $5, $6, $7, $8) u(id, ptype, v0, v1, v2, v3, v4, v5) \
+                     where ptype = $9",
+                    columns.join(", ")
+                ),
+                &[
+                    ids.clone().into(),
+                    col(1).into(),
+                    col(2).into(),
+                    col(3).into(),
+                    col(4).into(),
+                    col(5).into(),
+                    col(6).into(),
+                    col(7).into(),
+                    ptype.as_str().into(),
+                ],
+            )
+            .unwrap();
+        }
 
         // casbin-rs evaluates the priority effect in load order, so load p rules sorted by priority.
         let mut ordered: Vec<&Vec<String>> = rows.iter().collect();

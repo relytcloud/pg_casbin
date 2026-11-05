@@ -2,8 +2,9 @@
 //! one rule row `p`, combined over the p rules by the policy effect.
 
 use crate::EXTSCHEMA;
-use crate::model::{Context, Effect, Matcher, Model, key, rule_columns};
+use crate::model::{Context, Effect, Matcher, Model, key};
 use crate::pg::Quote;
+use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::{FromDatum, Internal, JsonB, PgList};
@@ -642,31 +643,29 @@ impl Model {
         })
     }
 
-    /// The rules of policy definition `rules` as FROM item `p`(id, v0, .., v5). Without rules,
-    /// casbin-go evaluates the matcher once against an empty rule, as it does when there are no
-    /// rules: a single all-empty allow rule.
+    /// The rules of policy definition `rules` as FROM item `p`(id, v0, v1, ...), its fields by
+    /// position. Without rules, casbin-go evaluates the matcher once against an empty rule, as it
+    /// does when there are no rules: a single all-empty allow rule.
     fn rules_sql(&self, rules: Option<u8>) -> String {
-        let no_fields = vec![];
-        let policy = rules.map_or(&no_fields, |p| &self.policies[usize::from(p)]);
-        let eft = policy.iter().position(|f| f == "eft");
-        let empty = format!(
-            "select null::bigint, {}",
-            rule_columns(", ", |i| if Some(i) == eft {
-                "'allow'".into()
-            } else {
-                "''".into()
-            })
-        );
-        let columns = rule_columns(", ", |i| format!("v{i}"));
-        match rules {
-            Some(rules) => {
-                let p = self.rule_leaf_name(&key("p", rules));
-                format!(
-                    "(select id, {columns} from {p} union all {empty} where not exists (select 1 from {p})) p"
-                )
-            }
-            None => format!("({empty}) p(id, {columns})"),
-        }
+        let Some(rules) = rules else {
+            return "(select null::bigint) p(id)".into();
+        };
+        let ptype = key("p", rules);
+        let policy = &self.policies[usize::from(rules)];
+        let empty = policy
+            .iter()
+            .map(|f| if f == "eft" { "'allow'" } else { "''" })
+            .join(", ");
+        let columns = self
+            .columns(&ptype)
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c} as v{i}"))
+            .join(", ");
+        let p = self.rule_leaf_name(&ptype);
+        format!(
+            "(select id, {columns} from {p} union all select null, {empty} where not exists (select 1 from {p})) p"
+        )
     }
 
     /// `select v from ...`: values of request field `field` that matcher `m` with `effect` may

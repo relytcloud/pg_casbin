@@ -80,16 +80,16 @@ $$, 'err');
 
 select pgcasbin.create_model(conf, 'err') from pgcasbin.model where name = 'err';
 select pgcasbin.enforce(array['alice', 'data'], 'err');
--- Rules are checked against the model's definitions.
-select pgcasbin.add_policy(array['alice', 'data', 'read'], 'g', 'err');
-select pgcasbin.add_role(array['alice', 'admin'], 'g', 'err');
-select pgcasbin.add_policy(array['alice', 'data', 'read', 'extra'], model => 'err');
-select pgcasbin.add_policy(array['alice', null, 'read'], model => 'err');
-select pgcasbin.remove_filtered_policy(2, array['read', 'x'], model => 'err');
-select pgcasbin.add_policy(array['alice', 'data', 'read'], model => 'missing');
-select pgcasbin.add_policy(array['alice', 'data', 'read'], model => 'err');
-select p from pgcasbin.get_policy('p', 'err') p where p->>'subject' = 'alice';
-insert into pgcasbin.rule (model, ptype, v0) values ('err', 'g', 'alice');
+-- Rule tables have the model's rule types and fields only, which must not be NULL.
+insert into pgcasbin.rule_err__g (member, role) values ('alice', 'admin');
+insert into pgcasbin.rule_err__p (sub, obj, act, extra) values ('alice', 'data', 'read', 'x');
+insert into pgcasbin.rule_err__p (sub, obj, act) values ('alice', null, 'read');
+-- The views are read-only.
+insert into pgcasbin.rule_err (ptype, v0) values ('p', 'alice');
+insert into pgcasbin.rule (model, ptype, v0) values ('err', 'p', 'alice');
+-- A policy field cannot be named id, the column of insertion order.
+select pgcasbin.create_model(replace(conf, 'p = sub, obj, act', 'p = id, obj, act'), 'err2')
+from pgcasbin.model where name = 'err';
 
 select pgcasbin.drop_model('err');
 select pgcasbin.drop_model('err');

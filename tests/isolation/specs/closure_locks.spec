@@ -18,13 +18,13 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub) && r.obj == p.obj
 $$, 'iso');
   -- root <- d <- f, root <- e
-  select pgcasbin.add_roles(array[array['d', 'root'], array['f', 'd'], array['e', 'root']], model => 'iso');
+  insert into pgcasbin.rule_iso__g (member, role) values ('d', 'root'), ('f', 'd'), ('e', 'root');
   -- Whether the maintained closure equals the closure computed from the links.
   create function closure_ok() returns bool language sql as $$
     with recursive paths(member, role, depth) as (
-      select v0, v1, 1 from pgcasbin.rule_iso__g where v0 <> v1
+      select member, role, 1 from pgcasbin.rule_iso__g where member <> role
       union
-      select p.member, l.v1, p.depth + 1 from paths p join pgcasbin.rule_iso__g l on l.v0 = p.role
+      select p.member, l.role, p.depth + 1 from paths p join pgcasbin.rule_iso__g l on l.member = p.role
       where p.depth < 10
     )
     select coalesce(array_agg(row(member, role, depth)::text order by member, role), array[]::text[]) =
@@ -42,19 +42,19 @@ teardown
 
 session s1
 step s1_begin { begin; }
-step s1_file { select pgcasbin.add_role(array['f1', 'd'], model => 'iso'); }
-step s1_move { select pgcasbin.update_role(array['d', 'root'], array['d', 'e'], model => 'iso'); }
-step s1_link { select pgcasbin.add_role(array['a', 'b'], model => 'iso'); }
+step s1_file { insert into pgcasbin.rule_iso__g (member, role) values ('f1', 'd'); }
+step s1_move { update pgcasbin.rule_iso__g set role = 'e' where (member, role) = ('d', 'root'); }
+step s1_link { insert into pgcasbin.rule_iso__g (member, role) values ('a', 'b'); }
 step s1_commit { commit; }
 
 session s2
 step s2_begin { begin; }
 step s2_rr { begin isolation level repeatable read; }
-step s2_file { select pgcasbin.add_role(array['f2', 'd'], model => 'iso'); }
-step s2_file_in_moved { select pgcasbin.add_role(array['f3', 'f'], model => 'iso'); }
-step s2_file_at_target { select pgcasbin.add_role(array['f4', 'e'], model => 'iso'); }
-step s2_link { select pgcasbin.add_role(array['b', 'root'], model => 'iso'); }
-step s2_policy { select pgcasbin.add_policy(array['root', 'doc'], model => 'iso'); }
+step s2_file { insert into pgcasbin.rule_iso__g (member, role) values ('f2', 'd'); }
+step s2_file_in_moved { insert into pgcasbin.rule_iso__g (member, role) values ('f3', 'f'); }
+step s2_file_at_target { insert into pgcasbin.rule_iso__g (member, role) values ('f4', 'e'); }
+step s2_link { insert into pgcasbin.rule_iso__g (member, role) values ('b', 'root'); }
+step s2_policy { insert into pgcasbin.rule_iso__p (sub, obj) values ('root', 'doc'); }
 step s2_commit { commit; }
 
 session s3

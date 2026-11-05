@@ -19,16 +19,10 @@ $$, 'drive', max_hierarchy_level => 64);
  
 (1 row)
 
-select pgcasbin.add_roles(array[
-  array['viewer', 'read'], array['editor', 'viewer'], array['editor', 'update'],
-  array['editor', 'create'], array['editor', 'delete'], array['manager', 'editor'],
-  array['manager', 'manage']
-], 'g', 'drive');
- add_roles 
------------
- t
-(1 row)
-
+insert into pgcasbin.rule_drive__g (member, role) values
+  ('viewer', 'read'), ('editor', 'viewer'), ('editor', 'update'),
+  ('editor', 'create'), ('editor', 'delete'), ('manager', 'editor'),
+  ('manager', 'manage');
 -- root
 -- |- team (stops inheritance) - doc
 -- |- shared - file
@@ -37,38 +31,21 @@ create table inode (id text primary key, parent text);
 insert into inode values ('root', null), ('team', 'root'), ('doc', 'team'), ('shared', 'root'),
   ('file', 'shared'), ('homes', 'root');
 insert into inode select 'home' || j, 'homes' from generate_series(0, 1999) j;
-select pgcasbin.add_roles(array[array['doc', 'team'], array['shared', 'root'],
-  array['file', 'shared'], array['homes', 'root']], 'g2', 'drive');
- add_roles 
------------
- t
-(1 row)
-
-select pgcasbin.add_policies(array[
-  array['tenant', 'd', 'root', 'viewer', ''],
-  array['team1', 'd', 'team', 'editor', ''],
-  array['u3', 'd', 'team', 'manager', ''],
-  array['u2', 'd', 'shared', 'editor', '2026-01-01T00:00:00Z'],
-  array['u6', 'd', 'shared', 'editor', '2027-01-01T00:00:00Z']
-], model => 'drive');
- add_policies 
---------------
- t
-(1 row)
-
+insert into pgcasbin.rule_drive__g2 (member, role) values
+  ('doc', 'team'), ('shared', 'root'), ('file', 'shared'), ('homes', 'root');
+insert into pgcasbin.rule_drive__p (sub, dom, obj, act, exp) values
+  ('tenant', 'd', 'root', 'viewer', ''),
+  ('team1', 'd', 'team', 'editor', ''),
+  ('u3', 'd', 'team', 'manager', ''),
+  ('u2', 'd', 'shared', 'editor', '2026-01-01T00:00:00Z'),
+  ('u6', 'd', 'shared', 'editor', '2027-01-01T00:00:00Z');
 -- Each home directory has its owner; u1 may read every 100th.
-select pgcasbin.add_policies(array(
-  select array['u' || (j + 100), 'd', 'home' || j, 'manager', ''] from generate_series(0, 1999) j
+insert into pgcasbin.rule_drive__p (sub, dom, obj, act)
+  select 'u' || (j + 100), 'd', 'home' || j, 'manager' from generate_series(0, 1999) j
   union all
-  select array['u1', 'd', 'home' || j, 'viewer', ''] from generate_series(0, 1999, 100) j
-), model => 'drive');
- add_policies 
---------------
- t
-(1 row)
-
+  select 'u1', 'd', 'home' || j, 'viewer' from generate_series(0, 1999, 100) j;
 analyze inode;
-analyze pgcasbin.rule;
+analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
 analyze pgcasbin.role_closure;
 -- Permission bits (read 1, update 2, create 4, delete 8, manage 16) of each subject set on each
 -- node, as of 2026-06-01: a subject set holds an action if any of its subjects does.
@@ -136,8 +113,8 @@ where i.parent = 'homes' and exists (
   select 1 from unnest(array['u1', 'tenant']) s
   where pgcasbin.enforce(array[s, 'd', i.id, 'read', '2026-06-01T00:00:00Z'], 'drive'))
 order by i.id limit 100;
-                                                                   QUERY PLAN                                                                    
--------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                     QUERY PLAN                                                                      
+-----------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    InitPlan 2
      ->  Nested Loop
@@ -149,15 +126,15 @@ order by i.id limit 100;
            ->  Nested Loop
                  ->  Function Scan on unnest known0
                  ->  Append
-                       ->  Index Scan using rule_drive__p_v1_v0_v2_v3_idx on rule_drive__p
-                             Index Cond: ((v1 = 'd'::text) AND (v0 = known0.v) AND (v3 = ANY ((InitPlan 1).col1)))
-                             Filter: ((v4 = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < v4))
+                       ->  Index Scan using rule_drive__p_casbin2 on rule_drive__p
+                             Index Cond: ((dom = 'd'::text) AND (sub = known0.v) AND (act = ANY ((InitPlan 1).col1)))
+                             Filter: ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp))
                        ->  Subquery Scan on "*SELECT* 2"
-                             Filter: (known0.v = "*SELECT* 2"."?column?")
+                             Filter: (known0.v = "*SELECT* 2"."?column?_1")
                              ->  Result
                                    One-Time Filter: false
-           ->  Index Only Scan using role_closure_drive__g2_role_dom_member_idx on role_closure_drive__g2 c_1
-                 Index Cond: ((role = rule_drive__p.v2) AND (dom = ''::text))
+           ->  Index Only Scan using role_closure_drive__g2_casbin2 on role_closure_drive__g2 c_1
+                 Index Cond: ((role = rule_drive__p.obj) AND (dom = ''::text))
    ->  Sort
          Sort Key: i.id
          ->  Nested Loop Semi Join
@@ -174,16 +151,16 @@ order by i.id limit 100;
                        InitPlan 3
                          ->  Append
                                ->  Result
-                               ->  Index Only Scan using role_closure_drive__g2_member_dom_role_idx on role_closure_drive__g2 c_2
+                               ->  Index Only Scan using role_closure_drive__g2_casbin1 on role_closure_drive__g2 c_2
                                      Index Cond: ((member = i.id) AND (dom = ''::text))
                        InitPlan 4
                          ->  Append
                                ->  Result
                                ->  Seq Scan on role_closure_drive__g c_3
                                      Filter: ((role = 'read'::text) AND (dom = ''::text))
-                       ->  Index Scan using rule_drive__p_v3_v0_v1_v2_idx on rule_drive__p rule_drive__p_1
-                             Index Cond: ((v3 = ANY ((InitPlan 4).col1)) AND (v0 = s.s) AND (v1 = 'd'::text) AND (v2 = ANY ((InitPlan 3).col1)))
-                             Filter: ((v4 = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < v4))
+                       ->  Index Scan using rule_drive__p_casbin4 on rule_drive__p rule_drive__p_1
+                             Index Cond: ((act = ANY ((InitPlan 4).col1)) AND (sub = s.s) AND (dom = 'd'::text) AND (obj = ANY ((InitPlan 3).col1)))
+                             Filter: ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp))
                        ->  Subquery Scan on "*SELECT* 2_1"
                              ->  Result
                                    One-Time Filter: false
@@ -219,36 +196,21 @@ order by i.id limit 100;
 (20 rows)
 
 -- Moving a directory, stopping and restoring inheritance update what its subtree inherits.
-select pgcasbin.update_role(array['file', 'shared'], array['file', 'team'], 'g2', 'drive');
- update_role 
--------------
- t
-(1 row)
-
+update pgcasbin.rule_drive__g2 set role = 'team' where (member, role) = ('file', 'shared');
 select bits(array['team1'], 'file') as moved_to_team, bits(array['u6'], 'file') as from_shared;
  moved_to_team | from_shared 
 ---------------+-------------
             15 |           0
 (1 row)
 
-select pgcasbin.remove_role(array['shared', 'root'], 'g2', 'drive');
- remove_role 
--------------
- t
-(1 row)
-
+delete from pgcasbin.rule_drive__g2 where (member, role) = ('shared', 'root');
 select bits(array['tenant'], 'shared') as stopped;
  stopped 
 ---------
        0
 (1 row)
 
-select pgcasbin.add_role(array['shared', 'root'], 'g2', 'drive');
- add_role 
-----------
- t
-(1 row)
-
+insert into pgcasbin.rule_drive__g2 (member, role) values ('shared', 'root');
 select bits(array['tenant'], 'shared') as restored;
  restored 
 ----------
