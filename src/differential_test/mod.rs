@@ -90,9 +90,9 @@ fn array(vals: &[Option<&str>]) -> String {
     format!("array[{}]::text[]", items.join(", "))
 }
 
-/// pgcasbin.enforce inlined by the planner hook (constant model), both with constant request
-/// fields and with fields read from a row, and run as the C function (non-constant model); all
-/// three must agree.
+/// pgcasbin.enforce inlined by the planner hook (constant model), with constant request fields,
+/// with all fields read from a row and with each field alone read from a row (which may list the
+/// values that field can take), and run as the C function (non-constant model); all must agree.
 fn pg_enforce(model: &str, req: &[&str]) -> bool {
     pg_enforce_in(model, "", req)
 }
@@ -105,24 +105,47 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
         a = array(&req)
     ))
     .unwrap();
-    let columns: Vec<String> = (0..req.len()).map(|i| format!("r.f{i}")).collect();
-    let from_row = Spi::get_one::<bool>(&format!(
-        "select pgcasbin.enforce(array[{}], '{model}'{ctx}) from (values ({})) r({})",
-        columns.join(", "),
+    assert_eq!(
+        inlined, called,
+        "inlined and called enforce disagree on {req:?}"
+    );
+    let enforce = |fields: Vec<String>| {
+        format!(
+            "pgcasbin.enforce(array[{}]::text[], '{model}'{ctx})",
+            fields.join(", ")
+        )
+    };
+    let from_row = |i: Option<usize>| {
+        enforce(
+            (0..req.len())
+                .map(|j| {
+                    if i.is_none_or(|i| i == j) {
+                        format!("r.f{j}")
+                    } else {
+                        lit(req[j])
+                    }
+                })
+                .collect(),
+        )
+    };
+    let calls: Vec<String> = std::iter::once(from_row(None))
+        .chain((0..req.len()).map(|i| from_row(Some(i))))
+        .collect();
+    let answers = texts(&format!(
+        "select concat_ws(' ', {}) from (values ({})) r({})",
+        calls.join(", "),
         req.iter().map(|v| lit(*v)).collect::<Vec<_>>().join(", "),
         (0..req.len())
             .map(|i| format!("f{i}"))
             .collect::<Vec<_>>()
             .join(", ")
-    ))
-    .unwrap();
+    ));
+    let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert_eq!(
-        inlined, called,
-        "inlined and called enforce disagree on {req:?}"
-    );
-    assert_eq!(
-        inlined, from_row,
-        "enforce of constants and of a row disagree on {req:?}"
+        answers[0], want,
+        "enforce of constants and of fields from a row disagree on {req:?}"
     );
     inlined.unwrap()
 }

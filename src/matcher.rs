@@ -259,12 +259,23 @@ impl Bound<'_> {
     }
 
     /// Role call `f` as conditions on the closure rows `alias` of its role definition, whose
-    /// reflexive rows (depth 0) hold in every domain.
-    fn closure_row_sql(&self, f: &FnCallExpr, alias: &str) -> Result<String, Error> {
-        let text_arg = |i: usize| f.args[i].deparse(self).and_then(Sql::into_text);
-        let (member, role) = (text_arg(0)?, text_arg(1)?);
+    /// reflexive rows (depth 0) hold in every domain; without the condition on argument `omit`
+    /// (0 for the member, 1 for the role), if given.
+    fn closure_row_sql(
+        &self,
+        f: &FnCallExpr,
+        alias: &str,
+        omit: Option<usize>,
+    ) -> Result<String, Error> {
+        let mut conds = vec![];
+        for (i, column) in ["member", "role"].into_iter().enumerate() {
+            if omit != Some(i) {
+                let arg = f.args[i].deparse(self)?.into_text()?;
+                conds.push(format!("{alias}.{column} = {arg}"));
+            }
+        }
         let dom = if f.args.len() == 3 {
-            let d = text_arg(2)?;
+            let d = f.args[2].deparse(self)?.into_text()?;
             match self.model.wildcard(f.name.as_str()) {
                 Some(w) => format!(
                     "({alias}.depth = 0 or {alias}.dom in ({d}, {}))",
@@ -275,9 +286,15 @@ impl Bound<'_> {
         } else {
             format!("{alias}.dom = ''")
         };
-        Ok(format!(
-            "({alias}.member = {member} and {alias}.role = {role} and {dom})"
-        ))
+        conds.push(dom);
+        Ok(format!("({})", conds.join(" and ")))
+    }
+
+    /// Whether `e` reads request field `R(i)`.
+    fn reads(&self, e: &Expr, i: usize) -> bool {
+        let mut found = false;
+        walk(e, &mut |x| found |= self.resolve(x) == Some(Operand::R(i)));
+        found
     }
 }
 
@@ -528,6 +545,98 @@ impl Model {
         })
     }
 
+    /// The rules of policy definition `rules` as FROM item `p`(id, v0, .., v5). Without rules,
+    /// casbin-go evaluates the matcher once against an empty rule, as it does when there are no
+    /// rules: a single all-empty allow rule.
+    fn rules_sql(&self, rules: Option<u8>) -> String {
+        let no_fields = vec![];
+        let policy = rules.map_or(&no_fields, |p| &self.policies[usize::from(p)]);
+        let eft = policy.iter().position(|f| f == "eft");
+        let empty = format!(
+            "select null::bigint, {}",
+            rule_columns(", ", |i| if Some(i) == eft {
+                "'allow'".into()
+            } else {
+                "''".into()
+            })
+        );
+        let columns = rule_columns(", ", |i| format!("v{i}"));
+        match rules {
+            Some(rules) => {
+                let p = self.rule_leaf_name(&key("p", rules));
+                format!(
+                    "(select id, {columns} from {p} union all {empty} where not exists (select 1 from {p})) p"
+                )
+            }
+            None => format!("({empty}) p(id, {columns})"),
+        }
+    }
+
+    /// `select v from ...`: values of request field `field` that matcher `m` with `effect` may
+    /// allow over the rules of policy definition `rules`, given the other request fields as
+    /// $1..$n: a superset of the values `compile_check_sql` allows, possibly with duplicates.
+    /// None if they cannot be listed from the rules: when the field is read other than by a
+    /// top-level role call or equality with a rule field, or the effect allows requests that no
+    /// rule matches.
+    pub(crate) fn compile_candidates_sql(
+        &self,
+        m: &Matcher,
+        effect: Effect,
+        rules: Option<u8>,
+        field: usize,
+    ) -> Result<Option<String>, Error> {
+        let Some(p) = rules.filter(|_| effect != Effect::DenyOverride) else {
+            return Ok(None);
+        };
+        let bound = Bound {
+            model: self,
+            r: m.r,
+            p: m.p,
+        };
+        let root = parse(&m.expr)?;
+        let (mut value, mut join, mut terms) = (None, String::new(), vec![]);
+        for term in conjuncts(&root) {
+            if let Some((f, i, _)) = bound.role_join(term)
+                && i == field
+            {
+                // The first term reading the field lists its values; skipping the others only
+                // lists more.
+                if value.is_none() {
+                    let arg = usize::from(bound.resolve(&f.args[0]) != Some(Operand::R(field)));
+                    value = Some(format!("c.{}", ["member", "role"][arg]));
+                    join = format!(", {} c", self.closure_leaf_name(f.name.as_str()));
+                    terms.push(bound.closure_row_sql(f, "c", Some(arg))?);
+                }
+            } else if let Some((l, r)) = equality(term)
+                && let (Some(Operand::R(i)), Some(o @ Operand::P(_)))
+                | (Some(o @ Operand::P(_)), Some(Operand::R(i))) =
+                    (bound.resolve(l), bound.resolve(r))
+                && i == field
+            {
+                value.get_or_insert(o.deparse(&bound)?.sql);
+            } else if bound.reads(term, field) {
+                return Ok(None);
+            } else {
+                terms.push(term.deparse(&bound)?.into_bool()?);
+            }
+        }
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if let Some(eft) = self.policies[usize::from(p)]
+            .iter()
+            .position(|f| f == "eft")
+        {
+            terms.push(format!("p.v{eft} = 'allow'"));
+        }
+        terms.push("true".into());
+        Ok(Some(format!(
+            "select {value} from {}{join} where {}",
+            self.rules_sql(rules),
+            terms.join(" and ")
+        )))
+    }
+
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
     /// the planner hook inlines in its place. Bit i of `varying` marks request field i as varying
@@ -557,36 +666,15 @@ impl Model {
                         ", {} {alias}",
                         self.closure_leaf_name(f.name.as_str())
                     ));
-                    bound.closure_row_sql(f, &alias)
+                    bound.closure_row_sql(f, &alias, None)
                 }
                 _ => term.deparse(&bound)?.into_bool(),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let matched = format!("({})", terms.join(" and "));
-        // Without rules, casbin-go evaluates the matcher once against an empty rule, as it does
-        // when there are no rules: a single all-empty allow rule.
         let no_fields = vec![];
         let policy = rules.map_or(&no_fields, |p| &self.policies[usize::from(p)]);
-        let eft = policy.iter().position(|f| f == "eft");
-        let empty = format!(
-            "select null::bigint, {}",
-            rule_columns(", ", |i| if Some(i) == eft {
-                "'allow'".into()
-            } else {
-                "''".into()
-            })
-        );
-        let columns = rule_columns(", ", |i| format!("v{i}"));
-        let rows = match rules {
-            Some(rules) => {
-                let p = self.rule_leaf_name(&key("p", rules));
-                format!(
-                    "(select id, {columns} from {p} union all {empty} where not exists (select 1 from {p})) p"
-                )
-            }
-            None => format!("({empty}) p(id, {columns})"),
-        };
-        let rows = format!("{rows}{}", joins.concat());
+        let rows = format!("{}{}", self.rules_sql(rules), joins.concat());
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
         let column = |name: &str| {

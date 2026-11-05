@@ -42,8 +42,9 @@ select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
 select 'u01', i from generate_series(1001, 1010) i;
 
--- The plan is the same at every selectivity: the scan returns all 4364 matches for u50 and u01
--- alike, and a hash join keeps those the user may read.
+-- For u50 and u10 the scan returns all 4364 matches, and a hash join keeps those the user may
+-- read. The items of u1 and u01 are few enough for enforce to list them, so pg_search filters
+-- its matches by their keys inside the index.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')

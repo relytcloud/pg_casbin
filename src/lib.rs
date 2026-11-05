@@ -31,6 +31,7 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     model::register_gucs();
+    rewrite::register_gucs();
     model::register_relcache_callback();
     rewrite::register_syscache_callback();
     rewrite::register_planner_hook();

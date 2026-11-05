@@ -202,11 +202,18 @@ pub struct Matcher {
     /// `rules`) and the request fields varying per row, compiled on first use; run by
     /// `enforce()` and inlined by the planner hook.
     pub checks: RefCell<Checks>,
+    /// `compile_candidates_sql()` by effect, the policy definition whose rules it evaluates and
+    /// the request field, compiled on first use; None where they cannot be listed.
+    pub candidates: RefCell<Candidates>,
 }
 
 /// Compiled checks by effect, the policy definition whose rules they evaluate and the request
 /// fields varying per row.
 type Checks = HashMap<(Effect, Option<u8>, u64), Rc<str>>;
+
+/// Compiled candidate lists by effect, the policy definition whose rules they evaluate and the
+/// request field; None where they cannot be listed.
+type Candidates = HashMap<(Effect, Option<u8>, usize), Option<Rc<str>>>;
 
 impl Matcher {
     /// The policy definition whose rules the matcher is evaluated against in a context with
@@ -351,6 +358,7 @@ impl Model {
                 p: None,
                 bindable: false,
                 checks: RefCell::default(),
+                candidates: RefCell::default(),
             })
             .collect();
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
@@ -488,6 +496,23 @@ impl Model {
         let m = &self.matchers[usize::from(ctx.m)];
         self.compiled_check(m, self.effects[usize::from(ctx.e)], m.rules(ctx.p), varying)
             .expect("a bindable matcher compiles with every effect and rules")
+    }
+
+    /// The values request field `field` may take to be allowed in context `ctx`, given the other
+    /// fields as $1..$n (see `compile_candidates_sql`); None if they cannot be listed.
+    pub fn candidates(&self, ctx: Context, field: usize) -> Option<Rc<str>> {
+        let m = &self.matchers[usize::from(ctx.m)];
+        let (effect, rules) = (self.effects[usize::from(ctx.e)], m.rules(ctx.p));
+        let key = (effect, rules, field);
+        if let Some(sql) = m.candidates.borrow().get(&key) {
+            return sql.clone();
+        }
+        let sql = self
+            .compile_candidates_sql(m, effect, rules, field)
+            .expect("a bindable matcher compiles")
+            .map(Rc::from);
+        m.candidates.borrow_mut().insert(key, sql.clone());
+        sql
     }
 
     /// The model `name` from this backend's cache, compiled from pgcasbin.model on first use; None
@@ -952,6 +977,41 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.role("g3"), None);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g", "g2"]);
         assert!(c.check(Context::default(), 0).contains("not exists"));
+    }
+
+    #[test]
+    fn lists_candidates_of_fields_read_by_rule_comparisons() {
+        let c = compile(RBAC_DOM, 10, None).unwrap();
+        let candidates = |field| c.candidates(Context::default(), field);
+        // r.obj through g2's closure and r.sub through g's in domain $2; only allow rules can
+        // allow. r.dom is also g's domain, which lists nothing.
+        let obj = candidates(2).unwrap();
+        assert!(obj.starts_with("select c.member from"), "{obj}");
+        assert!(
+            obj.contains("c.role = p.v2") && obj.contains("p.v4 = 'allow'"),
+            "{obj}"
+        );
+        assert!(candidates(1).is_none());
+        assert!(candidates(0).unwrap().contains("c.dom = $2"));
+        // keyMatch is no comparison the rules can list values from.
+        let keys = compile(
+            &RBAC_DOM.replace("g2(r.obj, p.obj)", "keyMatch(r.obj, p.obj)"),
+            10,
+            None,
+        )
+        .unwrap();
+        assert!(keys.candidates(Context::default(), 2).is_none());
+        // Without a deny, a deny-override model allows what no rule names.
+        let deny = compile(
+            &RBAC_DOM.replace(
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+                "!some(where (p.eft == deny))",
+            ),
+            10,
+            None,
+        )
+        .unwrap();
+        assert!(deny.candidates(Context::default(), 2).is_none());
     }
 
     #[test]

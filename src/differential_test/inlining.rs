@@ -85,6 +85,49 @@ mod tests {
         assert_eq!(texts(q), texts(&called));
     }
 
+    /// With the subject known and few objects allowed, the inlined check lists them, so the plan
+    /// starts from them (here by the integer key the object field casts to text); with many, or
+    /// with pgcasbin.candidate_limit = 0, it does not. Denied objects stay out either way.
+    #[pg_test]
+    fn enforce_lists_few_allowed_objects() {
+        setup(
+            "few",
+            RBAC_DOM,
+            "p, reader, d1, f1, read, allow\np, reader, d1, 41, read, deny\n\
+             p, admin, d1, all, read, allow\ng, alice, reader, d1\ng, root, admin, d1",
+        );
+        Spi::run(
+            "create table few_docs as select g as id, g % 20 as folder from generate_series(1, 2000) g;
+             alter table few_docs add primary key (id);
+             select pgcasbin.add_roles(array(select array[id::text, 'f' || folder] from few_docs),
+               'g2', 'few');
+             select pgcasbin.add_roles(array(select array['f' || f, 'all'] from generate_series(0, 19) f),
+               'g2', 'few');
+             analyze few_docs;
+             set local pgcasbin.candidate_limit = 1000;",
+        )
+        .unwrap();
+        let q = |user: &str| {
+            format!(
+                "select id::text from few_docs d \
+                 where pgcasbin.enforce(array['{user}', 'd1', d.id::text, 'read'], 'few') order by d.id"
+            )
+        };
+        let plan = |user: &str| texts(&format!("explain (costs off) {}", q(user))).join("\n");
+        let listed = "Index Cond: (id = ANY";
+        assert!(plan("alice").contains(listed), "{}", plan("alice"));
+        assert!(!plan("root").contains(listed), "{}", plan("root"));
+        let alice: Vec<String> = (1..=2000)
+            .filter(|i| i % 20 == 1 && *i != 41)
+            .map(|i| i.to_string())
+            .collect();
+        assert_eq!(texts(&q("alice")), alice);
+        assert_eq!(texts(&q("root")).len(), 2000);
+        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
+        assert!(!plan("alice").contains(listed), "{}", plan("alice"));
+        assert_eq!(texts(&q("alice")), alice);
+    }
+
     #[pg_test]
     fn runs_in_parallel_workers() {
         setup("par", RBAC, "p, reader, data, read\ng, alice, reader");

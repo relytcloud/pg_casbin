@@ -42,9 +42,9 @@ select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
 select 'u01', 'i' || i from generate_series(1001, 1010) i;
 
--- The plan is the same at every selectivity: the index scan reads about k / selectivity rows,
--- from a few more than k for u50 to nearly every item for u01, whose 10 items a plan starting
--- from the rules would find directly.
+-- u50 and u10 read many items: the index scan streams, reading about k / selectivity rows. The
+-- 100 items of u1 and the 10 of u01 are few enough for enforce to list them (see
+-- pgcasbin.candidate_limit), so the plan looks them up by key and ranks them.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u50', item.id, 'read'], 'docs')

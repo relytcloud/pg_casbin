@@ -112,28 +112,39 @@ where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
-                                               QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
+                                                                      QUERY PLAN                                                                      
+------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   InitPlan 1
+   InitPlan 2
+     ->  Append
+           InitPlan 1
+             ->  Append
+                   ->  Result
+                   ->  Seq Scan on role_closure_rbac__g c
+                         Filter: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Index Only Scan using rule_rbac__p_v2_v0_v1_idx on rule_rbac__p rule_rbac__p_1
+                 Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+           ->  Subquery Scan on "*SELECT* 2_1"
+                 ->  Result
+                       One-Time Filter: false
+   InitPlan 3
      ->  Append
            ->  Result
-           ->  Seq Scan on role_closure_rbac__g c
+           ->  Seq Scan on role_closure_rbac__g c_1
                  Filter: ((member = 'alice'::text) AND (dom = ''::text))
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
          ->  Nested Loop Semi Join
                Join Filter: (vec.datasource_id = rule_rbac__p.v1)
                ->  Seq Scan on vec
-                     Filter: ((datasource_id IS NOT NULL) AND (dataset_id = ANY ('{ds1,ds2}'::text[])))
-               ->  Materialize
-                     ->  Append
-                           ->  Index Only Scan using rule_rbac__p_v2_v0_v1_idx on rule_rbac__p
-                                 Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 1).col1)))
-                           ->  Subquery Scan on "*SELECT* 2"
-                                 ->  Result
-                                       One-Time Filter: false
-(19 rows)
+                     Filter: ((datasource_id IS NOT NULL) AND (dataset_id = ANY ('{ds1,ds2}'::text[])) AND (datasource_id = ANY ((InitPlan 2).col1)))
+               ->  Append
+                     ->  Index Only Scan using rule_rbac__p_v2_v0_v1_idx on rule_rbac__p
+                           Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 3).col1)))
+                     ->  Subquery Scan on "*SELECT* 2"
+                           ->  Result
+                                 One-Time Filter: false
+(30 rows)
 
 select datasource_id, dataset_id from vec
 where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')

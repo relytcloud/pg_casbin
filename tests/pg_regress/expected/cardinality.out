@@ -1,7 +1,8 @@
 -- Plans for inlined enforce(): the user's roles come from the role closure (index on member), once
 -- per query as an array, and their rules from one index scan over that array (one index led by
--- each rule column bound to a request field). Neither the number of roles nor of their rules,
--- which the estimates cannot see, changes the plan.
+-- each rule column bound to a request field). The estimates cannot see the number of roles or of
+-- their rules; when the documents allowed are at most pgcasbin.candidate_limit, enforce lists
+-- them for the plan to look up by key instead.
 set max_parallel_workers_per_gather = 0;
 select pgcasbin.create_model($$
 [request_definition]
@@ -65,33 +66,50 @@ select pgcasbin.add_roles(array(select array['dave', 'team' || t] from generate_
 analyze docs;
 analyze pgcasbin.rule;
 analyze pgcasbin.role_closure;
--- alice's role grants 5 documents and bob's 15000, yet both get the same plan: roles, then an
--- index lookup of their rules, hashed against docs.
+-- alice's role grants 5 documents, which are listed and looked up by key; bob's 15000 are too
+-- many: roles, then an index lookup of their rules, hashed against docs.
 explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], 'card');
                                               QUERY PLAN                                              
 ------------------------------------------------------------------------------------------------------
  Hash Join
    Hash Cond: (d.id = rule_card__p.v1)
-   InitPlan 1
+   InitPlan 2
+     ->  Append
+           InitPlan 1
+             ->  Append
+                   ->  Result
+                   ->  Bitmap Heap Scan on role_closure_card__g c
+                         Recheck Cond: ((member = 'alice'::text) AND (dom = ''::text))
+                         ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
+                               Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
+                 Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                 ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
+                       Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+           ->  Subquery Scan on "*SELECT* 2_1"
+                 ->  Result
+                       One-Time Filter: false
+   InitPlan 3
      ->  Append
            ->  Result
-           ->  Bitmap Heap Scan on role_closure_card__g c
+           ->  Bitmap Heap Scan on role_closure_card__g c_1
                  Recheck Cond: ((member = 'alice'::text) AND (dom = ''::text))
                  ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
                        Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
-   ->  Seq Scan on docs d
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = ANY ((InitPlan 2).col1))
    ->  Hash
          ->  HashAggregate
                Group Key: rule_card__p.v1
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
-                           Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                           Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 3).col1)))
                            ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
-                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
                                  One-Time Filter: false
-(21 rows)
+(38 rows)
 
 explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card');
                                               QUERY PLAN                                              
@@ -119,32 +137,49 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.
                                  One-Time Filter: false
 (21 rows)
 
--- So do carol's one role and dave's 200.
+-- So do carol's one role (50 documents) and dave's 200 (10000).
 explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', d.id, 'write'], 'card');
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
  Hash Join
    Hash Cond: (d.id = rule_card__p.v1)
-   InitPlan 1
+   InitPlan 2
+     ->  Append
+           InitPlan 1
+             ->  Append
+                   ->  Result
+                   ->  Bitmap Heap Scan on role_closure_card__g c
+                         Recheck Cond: ((member = 'carol'::text) AND (dom = ''::text))
+                         ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
+                               Index Cond: ((member = 'carol'::text) AND (dom = ''::text))
+           ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
+                 Recheck Cond: (('write'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                 ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
+                       Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+           ->  Subquery Scan on "*SELECT* 2_1"
+                 ->  Result
+                       One-Time Filter: false
+   InitPlan 3
      ->  Append
            ->  Result
-           ->  Bitmap Heap Scan on role_closure_card__g c
+           ->  Bitmap Heap Scan on role_closure_card__g c_1
                  Recheck Cond: ((member = 'carol'::text) AND (dom = ''::text))
                  ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
                        Index Cond: ((member = 'carol'::text) AND (dom = ''::text))
-   ->  Seq Scan on docs d
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = ANY ((InitPlan 2).col1))
    ->  Hash
          ->  HashAggregate
                Group Key: rule_card__p.v1
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
-                           Recheck Cond: (('write'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                           Recheck Cond: (('write'::text = v2) AND (v0 = ANY ((InitPlan 3).col1)))
                            ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
-                                 Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+                                 Index Cond: ((v2 = 'write'::text) AND (v0 = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
                                  One-Time Filter: false
-(21 rows)
+(38 rows)
 
 explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d.id, 'write'], 'card');
                                               QUERY PLAN                                               
@@ -176,26 +211,43 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', 
 ------------------------------------------------------------------------------------------------------
  Hash Join
    Hash Cond: (d.id = rule_card__p.v1)
-   InitPlan 1
+   InitPlan 2
+     ->  Append
+           InitPlan 1
+             ->  Append
+                   ->  Result
+                   ->  Bitmap Heap Scan on role_closure_card__g c
+                         Recheck Cond: ((member = 'alice'::text) AND (dom = ''::text))
+                         ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
+                               Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
+                 Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                 ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
+                       Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+           ->  Subquery Scan on "*SELECT* 2_1"
+                 ->  Result
+                       One-Time Filter: false
+   InitPlan 3
      ->  Append
            ->  Result
-           ->  Bitmap Heap Scan on role_closure_card__g c
+           ->  Bitmap Heap Scan on role_closure_card__g c_1
                  Recheck Cond: ((member = 'alice'::text) AND (dom = ''::text))
                  ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
                        Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
-   ->  Seq Scan on docs d
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = ANY ((InitPlan 2).col1))
    ->  Hash
          ->  HashAggregate
                Group Key: rule_card__p.v1
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
-                           Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                           Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 3).col1)))
                            ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
-                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
                                  One-Time Filter: false
-(21 rows)
+(38 rows)
 
 explain (costs off) select p from pgcasbin.get_policy(model => 'card') p where p->>'sub' = 'reader';
                                               QUERY PLAN                                              
@@ -214,26 +266,43 @@ explain (costs off) execute readable('alice');
 ------------------------------------------------------------------------------------------------------
  Hash Join
    Hash Cond: (d.id = rule_card__p.v1)
-   InitPlan 1
+   InitPlan 2
+     ->  Append
+           InitPlan 1
+             ->  Append
+                   ->  Result
+                   ->  Bitmap Heap Scan on role_closure_card__g c
+                         Recheck Cond: ((member = 'alice'::text) AND (dom = ''::text))
+                         ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
+                               Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
+                 Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                 ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
+                       Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+           ->  Subquery Scan on "*SELECT* 2_1"
+                 ->  Result
+                       One-Time Filter: false
+   InitPlan 3
      ->  Append
            ->  Result
-           ->  Bitmap Heap Scan on role_closure_card__g c
+           ->  Bitmap Heap Scan on role_closure_card__g c_1
                  Recheck Cond: ((member = 'alice'::text) AND (dom = ''::text))
                  ->  Bitmap Index Scan on role_closure_card__g_member_dom_role_idx
                        Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
-   ->  Seq Scan on docs d
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = ANY ((InitPlan 2).col1))
    ->  Hash
          ->  HashAggregate
                Group Key: rule_card__p.v1
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
-                           Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                           Recheck Cond: (('read'::text = v2) AND (v0 = ANY ((InitPlan 3).col1)))
                            ->  Bitmap Index Scan on rule_card__p_v2_v0_v1_idx
-                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)))
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
                                  One-Time Filter: false
-(21 rows)
+(38 rows)
 
 explain (costs off) execute readable('bob');
                                               QUERY PLAN                                              

@@ -1,7 +1,8 @@
 -- Plans for inlined enforce(): the user's roles come from the role closure (index on member), once
 -- per query as an array, and their rules from one index scan over that array (one index led by
--- each rule column bound to a request field). Neither the number of roles nor of their rules,
--- which the estimates cannot see, changes the plan.
+-- each rule column bound to a request field). The estimates cannot see the number of roles or of
+-- their rules; when the documents allowed are at most pgcasbin.candidate_limit, enforce lists
+-- them for the plan to look up by key instead.
 set max_parallel_workers_per_gather = 0;
 
 select pgcasbin.create_model($$
@@ -36,12 +37,12 @@ analyze docs;
 analyze pgcasbin.rule;
 analyze pgcasbin.role_closure;
 
--- alice's role grants 5 documents and bob's 15000, yet both get the same plan: roles, then an
--- index lookup of their rules, hashed against docs.
+-- alice's role grants 5 documents, which are listed and looked up by key; bob's 15000 are too
+-- many: roles, then an index lookup of their rules, hashed against docs.
 explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], 'card');
 explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card');
 
--- So do carol's one role and dave's 200.
+-- So do carol's one role (50 documents) and dave's 200 (10000).
 explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', d.id, 'write'], 'card');
 explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d.id, 'write'], 'card');
 

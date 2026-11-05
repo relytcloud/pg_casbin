@@ -58,9 +58,9 @@ select 'u50', id from item where folder < 50 union all
 select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
 select 'u01', 'i' || i from generate_series(1001, 1010) i;
--- The plan is the same at every selectivity: the index scan reads about k / selectivity rows,
--- from a few more than k for u50 to nearly every item for u01, whose 10 items a plan starting
--- from the rules would find directly.
+-- u50 and u10 read many items: the index scan streams, reading about k / selectivity rows. The
+-- 100 items of u1 and the 10 of u01 are few enough for enforce to list them (see
+-- pgcasbin.candidate_limit), so the plan looks them up by key and ranks them.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u50', item.id, 'read'], 'docs')
@@ -128,62 +128,108 @@ select id from item
 where pgcasbin.enforce(array['u1', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                                               QUERY PLAN                                                                
------------------------------------------------------------------------------------------------------------------------------------------
+                                                                  QUERY PLAN                                                                   
+-----------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
-   InitPlan 1
+   InitPlan 2
+     ->  Hash Join (actual rows=101 loops=1)
+           Hash Cond: (c_1.role = rule_docs__p_1.v1)
+           InitPlan 1
+             ->  Append (actual rows=2 loops=1)
+                   ->  Result (actual rows=1 loops=1)
+                   ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
+                         Filter: ((member = 'u1'::text) AND (dom = ''::text))
+                         Rows Removed by Filter: 4
+           ->  Seq Scan on role_closure_docs__g2 c_1 (actual rows=10061 loops=1)
+                 Filter: (dom = ''::text)
+           ->  Hash (actual rows=1 loops=1)
+                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                 ->  Append (actual rows=1 loops=1)
+                       ->  Seq Scan on rule_docs__p rule_docs__p_1 (actual rows=1 loops=1)
+                             Filter: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                             Rows Removed by Filter: 70
+                       ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=1)
+                             ->  Result (actual rows=0 loops=1)
+                                   One-Time Filter: false
+   InitPlan 3
      ->  Append (actual rows=2 loops=1)
            ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
+           ->  Seq Scan on role_closure_docs__g c_2 (actual rows=1 loops=1)
                  Filter: ((member = 'u1'::text) AND (dom = ''::text))
                  Rows Removed by Filter: 4
-   ->  Nested Loop Semi Join (actual rows=10 loops=1)
-         ->  Index Scan using item_emb_idx on item (actual rows=777 loops=1)
-               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
-         ->  Nested Loop (actual rows=0 loops=777)
-               ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c1 (actual rows=1 loops=777)
-                     Index Cond: ((member = item.id) AND (dom = ''::text))
-                     Heap Fetches: 777
-               ->  Append (actual rows=0 loops=777)
-                     ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=777)
-                           Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = c1.role))
-                           Heap Fetches: 10
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=767)
-                           Filter: (c1.role = "*SELECT* 2"."?column?_1")
-                           ->  Result (actual rows=0 loops=767)
-                                 One-Time Filter: false
-(22 rows)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Nested Loop Semi Join (actual rows=100 loops=1)
+               ->  Index Scan using item_pkey on item (actual rows=100 loops=1)
+                     Index Cond: (id = ANY ((InitPlan 2).col1))
+               ->  Nested Loop (actual rows=1 loops=100)
+                     ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c1 (actual rows=1 loops=100)
+                           Index Cond: ((member = item.id) AND (dom = ''::text))
+                           Heap Fetches: 100
+                     ->  Append (actual rows=1 loops=100)
+                           ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=1 loops=100)
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 3).col1)) AND (v1 = c1.role))
+                                 Heap Fetches: 100
+                           ->  Subquery Scan on "*SELECT* 2" (never executed)
+                                 Filter: (c1.role = "*SELECT* 2"."?column?_1")
+                                 ->  Result (never executed)
+                                       One-Time Filter: false
+(45 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                                                QUERY PLAN                                                                
-------------------------------------------------------------------------------------------------------------------------------------------
+                                                                  QUERY PLAN                                                                  
+----------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
-   InitPlan 1
+   InitPlan 2
+     ->  Hash Join (actual rows=10 loops=1)
+           Hash Cond: (c_1.role = rule_docs__p_1.v1)
+           InitPlan 1
+             ->  Append (actual rows=2 loops=1)
+                   ->  Result (actual rows=1 loops=1)
+                   ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
+                         Filter: ((member = 'u01'::text) AND (dom = ''::text))
+                         Rows Removed by Filter: 4
+           ->  Seq Scan on role_closure_docs__g2 c_1 (actual rows=10061 loops=1)
+                 Filter: (dom = ''::text)
+           ->  Hash (actual rows=10 loops=1)
+                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                 ->  Append (actual rows=10 loops=1)
+                       ->  Seq Scan on rule_docs__p rule_docs__p_1 (actual rows=10 loops=1)
+                             Filter: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                             Rows Removed by Filter: 61
+                       ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=1)
+                             ->  Result (actual rows=0 loops=1)
+                                   One-Time Filter: false
+   InitPlan 3
      ->  Append (actual rows=2 loops=1)
            ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
+           ->  Seq Scan on role_closure_docs__g c_2 (actual rows=1 loops=1)
                  Filter: ((member = 'u01'::text) AND (dom = ''::text))
                  Rows Removed by Filter: 4
-   ->  Nested Loop Semi Join (actual rows=10 loops=1)
-         ->  Index Scan using item_emb_idx on item (actual rows=9800 loops=1)
-               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
-         ->  Nested Loop (actual rows=0 loops=9800)
-               ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c1 (actual rows=1 loops=9800)
-                     Index Cond: ((member = item.id) AND (dom = ''::text))
-                     Heap Fetches: 9810
-               ->  Append (actual rows=0 loops=9810)
-                     ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=9810)
-                           Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = c1.role))
-                           Heap Fetches: 10
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=9800)
-                           Filter: (c1.role = "*SELECT* 2"."?column?_1")
-                           ->  Result (actual rows=0 loops=9800)
-                                 One-Time Filter: false
-(22 rows)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
+         Sort Method: quicksort  Memory: 25kB
+         ->  Nested Loop Semi Join (actual rows=10 loops=1)
+               ->  Index Scan using item_pkey on item (actual rows=10 loops=1)
+                     Index Cond: (id = ANY ((InitPlan 2).col1))
+               ->  Nested Loop (actual rows=1 loops=10)
+                     ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c1 (actual rows=2 loops=10)
+                           Index Cond: ((member = item.id) AND (dom = ''::text))
+                           Heap Fetches: 20
+                     ->  Append (actual rows=0 loops=20)
+                           ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=20)
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 3).col1)) AND (v1 = c1.role))
+                                 Heap Fetches: 10
+                           ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=10)
+                                 Filter: (c1.role = "*SELECT* 2"."?column?_1")
+                                 ->  Result (actual rows=0 loops=10)
+                                       One-Time Filter: false
+(45 rows)
 
 -- Every result is permitted, and the results are the exact top 10 of the permitted items, up to
 -- the index's approximation.

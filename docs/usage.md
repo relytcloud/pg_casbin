@@ -74,7 +74,8 @@ Supported:
 `enforce(request, model, context, r, p, e, m)` returns whether the model allows the request.
 
 - Use it in `WHERE` or `JOIN ... ON` with request fields from columns to filter rows by permission (top-k search, pagination, joins).
-- With literal model and context arguments, the planner inlines it into joins with the rule tables. A role call such as `g2(r.obj, p.obj)` on a request field read from a column joins the role closure, so the planner can start from the rows or from the rules. Otherwise it runs per row and raises a NOTICE. Check with `explain`: no `Filter: pgcasbin.enforce(...)` should remain. `set client_min_messages = debug1` logs the SQL a query was rewritten to.
+- With literal model and context arguments, the planner inlines it into joins with the rule tables. A role call such as `g2(r.obj, p.obj)` on a request field read from a column joins the role closure, so the planner can start from the rows or from the rules.
+- When only one request field is read from a column and the others are literals or bound parameters, enforce counts the values that field can be allowed while planning. If there are at most `pgcasbin.candidate_limit` (default 1000; 0 disables this), it adds `field = any(array(<those values>))`, listed when the query runs, so the plan can look the few rows up by key. An integer or other key cast to text is compared in its own type. Otherwise it runs per row and raises a NOTICE. Check with `explain`: no `Filter: pgcasbin.enforce(...)` should remain. `set client_min_messages = debug1` logs the SQL a query was rewritten to.
 - A NULL request field gives false. No privileges are needed.
 
 ```sql
