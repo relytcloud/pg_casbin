@@ -60,6 +60,16 @@ mod tests {
         assert_closure_matches_rebuild("reflexive", "rule changes");
     }
 
+    /// A member reaching a role through a wildcard link reaches that role's new links of a
+    /// concrete domain in that domain.
+    #[pg_test]
+    fn wildcard_links_lead_to_new_links_of_a_domain() {
+        setup_with("wild", RBAC_DOM, "g, a1, a3, *", Some("*"));
+        Spi::run("select pgcasbin.add_role(array['a3', 'a4', 'd2'], model => 'wild')").unwrap();
+        assert!(bools("select pgcasbin.has_link('a1', 'a4', 'd2', model => 'wild')"));
+        assert_closure_matches_rebuild("wild", "a link below a wildcard one");
+    }
+
     /// The closures the change triggers maintain must equal a full rebuild.
     fn assert_closure_matches_rebuild(model: &str, step: &str) {
         let maintained = closure_rows(model);

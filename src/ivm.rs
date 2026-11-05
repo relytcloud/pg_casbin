@@ -555,9 +555,13 @@ impl Model {
 
     /// The `changed` and `affected` CTEs of a closure update, as (member, dom): the members of the
     /// links a statement changed in their links' domains ('' without one), and in each domain those
-    /// members with every member that reaches one of them there.
+    /// members with every member that reaches one of them there or through wildcard links.
     fn affected_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
         let closure_leaf = self.closure_leaf_name(gtype);
+        let reaching = match self.wildcard(gtype) {
+            Some(w) => format!("IN (changed.dom, {})", w.quoted()),
+            None => "= changed.dom".to_owned(),
+        };
         let (model, quoted_gtype) = (self.name.quoted(), gtype.quoted());
         let changed = transition_tables
             .iter()
@@ -575,7 +579,7 @@ impl Model {
                 UNION
                 SELECT c.member, changed.dom FROM changed, LATERAL (
                     SELECT member FROM {closure_leaf} c
-                    WHERE c.role = changed.member AND c.dom = changed.dom OFFSET 0
+                    WHERE c.role = changed.member AND c.dom {reaching} OFFSET 0
                 ) c
             )"
         )
