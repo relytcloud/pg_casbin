@@ -214,18 +214,29 @@ impl Model {
                 p: m.p,
             }
             .bound_columns(&root);
+            let primary_key = self.columns(&key("p", p));
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
+            // The primary key, on the fields in order, serves one whose columns lead it.
             for i in 0..bound_columns.len() {
                 let rest = bound_columns
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != i)
-                    .map(|(_, c)| c.as_str());
-                let index_columns = std::iter::once(bound_columns[i].as_str())
-                    .chain(rest)
-                    .join(", ");
-                yield (policy_leaf.clone(), Suggested::Index, index_columns);
+                    .map(|(_, c)| c);
+                let index_columns: Vec<&String> =
+                    std::iter::once(&bound_columns[i]).chain(rest).collect();
+                let covered = primary_key
+                    .iter()
+                    .take(index_columns.len())
+                    .eq(index_columns.iter().copied());
+                if !covered {
+                    yield (
+                        policy_leaf.clone(),
+                        Suggested::Index,
+                        index_columns.iter().join(", "),
+                    );
+                }
             }
             if bound_columns.len() > 1 {
                 yield (policy_leaf, Suggested::Statistics, bound_columns.join(", "));

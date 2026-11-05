@@ -72,7 +72,7 @@ limit 10;
                      Index Cond: (member = item.id)
                      Heap Fetches: 22
                ->  Append (actual rows=0 loops=22)
-                     ->  Index Only Scan using rule_docs__p_casbin3 on rule_docs__p (actual rows=0 loops=22)
+                     ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=0 loops=22)
                            Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (obj = c1.role))
                            Heap Fetches: 10
                      ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=12)
@@ -103,7 +103,7 @@ limit 10;
                      Index Cond: (member = item.id)
                      Heap Fetches: 98
                ->  Append (actual rows=0 loops=98)
-                     ->  Index Only Scan using rule_docs__p_casbin3 on rule_docs__p (actual rows=0 loops=98)
+                     ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=0 loops=98)
                            Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (obj = c1.role))
                            Heap Fetches: 10
                      ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=88)
@@ -156,7 +156,7 @@ limit 10;
                            Index Cond: (member = item.id)
                            Heap Fetches: 100
                      ->  Append (actual rows=1 loops=100)
-                           ->  Index Only Scan using rule_docs__p_casbin3 on rule_docs__p (actual rows=1 loops=100)
+                           ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=1 loops=100)
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 3).col1)) AND (obj = c1.role))
                                  Heap Fetches: 100
                            ->  Subquery Scan on "*SELECT* 2" (never executed)
@@ -209,7 +209,7 @@ limit 10;
                            Index Cond: (member = item.id)
                            Heap Fetches: 20
                      ->  Append (actual rows=0 loops=20)
-                           ->  Index Only Scan using rule_docs__p_casbin3 on rule_docs__p (actual rows=0 loops=20)
+                           ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=0 loops=20)
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 3).col1)) AND (obj = c1.role))
                                  Heap Fetches: 10
                            ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=10)
@@ -251,7 +251,7 @@ limit 10;
                            Index Cond: (member = item.id)
                            Heap Fetches: 20
                      ->  Append (actual rows=0 loops=20)
-                           ->  Index Only Scan using rule_docs__p_casbin3 on rule_docs__p (actual rows=0 loops=20)
+                           ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=0 loops=20)
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (obj = c1.role))
                                  Heap Fetches: 10
                            ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=10)

@@ -126,7 +126,7 @@ order by i.id limit 100;
            ->  Nested Loop
                  ->  Function Scan on unnest known0
                  ->  Append
-                       ->  Index Scan using rule_drive__p_casbin2 on rule_drive__p
+                       ->  Index Scan using rule_drive__p_casbin1 on rule_drive__p
                              Index Cond: ((dom = 'd'::text) AND (sub = known0.v) AND (act = ANY ((InitPlan 1).col1)))
                              Filter: ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp))
                        ->  Subquery Scan on "*SELECT* 2"
@@ -158,7 +158,7 @@ order by i.id limit 100;
                                ->  Result
                                ->  Seq Scan on _role_closure_drive__g c_3
                                      Filter: (role = 'read'::text)
-                       ->  Index Scan using rule_drive__p_casbin4 on rule_drive__p rule_drive__p_1
+                       ->  Index Scan using rule_drive__p_casbin3 on rule_drive__p rule_drive__p_1
                              Index Cond: ((act = ANY ((InitPlan 4).col1)) AND (sub = s.s) AND (dom = 'd'::text) AND (obj = ANY ((InitPlan 3).col1)))
                              Filter: ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp))
                        ->  Subquery Scan on "*SELECT* 2_1"

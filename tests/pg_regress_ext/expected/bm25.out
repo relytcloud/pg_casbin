@@ -318,7 +318,7 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                            Index Cond: (member = (item.id)::text)
                            Heap Fetches: 4
                      ->  Append (actual rows=1 loops=4)
-                           ->  Index Only Scan using rule_docs__p_casbin3 on rule_docs__p (actual rows=1 loops=4)
+                           ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=1 loops=4)
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (obj = c1.role))
                                  Heap Fetches: 4
                            ->  Subquery Scan on "*SELECT* 2" (never executed)

@@ -51,7 +51,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', 
                          Filter: (member = 'alice'::text)
            ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
                  Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Bitmap Index Scan on rule_card__p_casbin3
+                 ->  Bitmap Index Scan on rule_card__p_casbin2
                        Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)))
            ->  Subquery Scan on "*SELECT* 2_1"
                  ->  Result
@@ -69,7 +69,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', 
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
                            Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 3).col1)))
-                           ->  Bitmap Index Scan on rule_card__p_casbin3
+                           ->  Bitmap Index Scan on rule_card__p_casbin2
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
@@ -93,7 +93,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
                            Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                           ->  Bitmap Index Scan on rule_card__p_casbin3
+                           ->  Bitmap Index Scan on rule_card__p_casbin2
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
@@ -115,7 +115,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', 
                          Filter: (member = 'carol'::text)
            ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
                  Recheck Cond: (('write'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Bitmap Index Scan on rule_card__p_casbin3
+                 ->  Bitmap Index Scan on rule_card__p_casbin2
                        Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
            ->  Subquery Scan on "*SELECT* 2_1"
                  ->  Result
@@ -133,7 +133,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', 
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
                            Recheck Cond: (('write'::text = act) AND (sub = ANY ((InitPlan 3).col1)))
-                           ->  Bitmap Index Scan on rule_card__p_casbin3
+                           ->  Bitmap Index Scan on rule_card__p_casbin2
                                  Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
@@ -157,7 +157,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
                            Recheck Cond: (('write'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                           ->  Bitmap Index Scan on rule_card__p_casbin3
+                           ->  Bitmap Index Scan on rule_card__p_casbin2
                                  Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
@@ -179,7 +179,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', 
                          Filter: (member = 'alice'::text)
            ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
                  Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Bitmap Index Scan on rule_card__p_casbin3
+                 ->  Bitmap Index Scan on rule_card__p_casbin2
                        Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)))
            ->  Subquery Scan on "*SELECT* 2_1"
                  ->  Result
@@ -197,7 +197,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', 
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
                            Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 3).col1)))
-                           ->  Bitmap Index Scan on rule_card__p_casbin3
+                           ->  Bitmap Index Scan on rule_card__p_casbin2
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
@@ -220,7 +220,7 @@ explain (costs off) execute readable('alice');
                          Filter: (member = 'alice'::text)
            ->  Bitmap Heap Scan on rule_card__p rule_card__p_1
                  Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Bitmap Index Scan on rule_card__p_casbin3
+                 ->  Bitmap Index Scan on rule_card__p_casbin2
                        Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)))
            ->  Subquery Scan on "*SELECT* 2_1"
                  ->  Result
@@ -238,7 +238,7 @@ explain (costs off) execute readable('alice');
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
                            Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 3).col1)))
-                           ->  Bitmap Index Scan on rule_card__p_casbin3
+                           ->  Bitmap Index Scan on rule_card__p_casbin2
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
@@ -262,7 +262,7 @@ explain (costs off) execute readable('bob');
                ->  Append
                      ->  Bitmap Heap Scan on rule_card__p
                            Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                           ->  Bitmap Index Scan on rule_card__p_casbin3
+                           ->  Bitmap Index Scan on rule_card__p_casbin2
                                  Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result

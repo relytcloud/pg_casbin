@@ -1626,11 +1626,14 @@ m5 = r.sub == \"p3_admin\"
         );
         let ddl: Vec<String> = m.create_suggested_index_sql_iter().collect();
         for stmt in [
-            r#"CREATE INDEX rule_test__p_casbin2 ON pgcasbin.rule_test__p ("obj", "sub", "act")"#,
-            r#"CREATE INDEX rule_test__p2_casbin1 ON pgcasbin.rule_test__p2 ("sub", "obj")"#,
-            r#"CREATE INDEX rule_test__p2_casbin2 ON pgcasbin.rule_test__p2 ("obj", "sub")"#,
+            r#"CREATE INDEX rule_test__p_casbin1 ON pgcasbin.rule_test__p ("obj", "sub", "act")"#,
+            r#"CREATE INDEX rule_test__p2_casbin1 ON pgcasbin.rule_test__p2 ("obj", "sub")"#,
         ] {
             assert!(ddl.iter().any(|s| s == stmt), "missing {stmt}: {ddl:#?}");
+        }
+        // The primary key, on the fields in order, serves indexes they lead.
+        for columns in [r#"("sub", "obj", "act")"#, r#"("sub", "obj")"#] {
+            assert!(!ddl.iter().any(|s| s.ends_with(columns)), "{ddl:#?}");
         }
         assert_eq!(
             ddl.len(),

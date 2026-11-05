@@ -34,11 +34,10 @@ $$, 'meta');
  created_at   | timestamp with time zone |           | not null | now()
 Indexes:
     "rule_meta__p_pkey" PRIMARY KEY, btree (sub, obj, act)
-    "rule_meta__p_casbin1" btree (sub, obj, act)
-    "rule_meta__p_casbin2" btree (obj, sub, act)
-    "rule_meta__p_casbin3" btree (act, sub, obj)
+    "rule_meta__p_casbin1" btree (obj, sub, act)
+    "rule_meta__p_casbin2" btree (act, sub, obj)
 Statistics objects:
-    "pgcasbin.rule_meta__p_casbin4" ON sub, obj, act FROM pgcasbin.rule_meta__p
+    "pgcasbin.rule_meta__p_casbin3" ON sub, obj, act FROM pgcasbin.rule_meta__p
 Triggers:
     rule_delete AFTER DELETE ON pgcasbin.rule_meta__p REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('meta', 'p')
     rule_insert AFTER INSERT ON pgcasbin.rule_meta__p REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('meta', 'p')
@@ -116,7 +115,7 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
                          Filter: (member = 'alice'::text)
            ->  Seq Scan on _role_closure_meta__g2 c_1
            ->  Append
-                 ->  Index Only Scan using rule_meta__p_casbin3 on rule_meta__p rule_meta__p_1
+                 ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p rule_meta__p_1
                        Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
                  ->  Subquery Scan on "*SELECT* 2_1"
                        ->  Result
@@ -133,7 +132,7 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
                Join Filter: (rule_meta__p.obj = c1.role)
                ->  Seq Scan on _role_closure_meta__g2 c1
                ->  Append
-                     ->  Index Only Scan using rule_meta__p_casbin3 on rule_meta__p
+                     ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p
                            Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
@@ -155,7 +154,7 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
                          Filter: (member = 'alice'::text)
            ->  Seq Scan on _role_closure_plain2__g2 c_1
            ->  Append
-                 ->  Index Only Scan using rule_plain2__p_casbin3 on rule_plain2__p rule_plain2__p_1
+                 ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p rule_plain2__p_1
                        Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
                  ->  Subquery Scan on "*SELECT* 2_1"
                        ->  Result
@@ -172,7 +171,7 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
                Join Filter: (rule_plain2__p.obj = c1.role)
                ->  Seq Scan on _role_closure_plain2__g2 c1
                ->  Append
-                     ->  Index Only Scan using rule_plain2__p_casbin3 on rule_plain2__p
+                     ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p
                            Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 3).col1)))
                      ->  Subquery Scan on "*SELECT* 2"
                            ->  Result
