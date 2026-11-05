@@ -49,7 +49,7 @@ A model is Casbin `.conf` text registered under a name of up to 32 lowercase let
 
 - `create_model(conf, model, max_hierarchy_level, role_domain_wildcard)`: register a model and create its rule tables.
 - `drop_model(model)`: drop a model and its rule tables. To change a model, drop and re-create it.
-- `refresh_model(model)`: rebuild a model's indexes and role closures, keeping its rules.
+- `refresh_model(model)`: rebuild a model's indexes and role closures, keeping its rules. Run it for each model after restoring a dump, which loses the dependencies that let `DROP EXTENSION` drop the models' tables.
 - Table `pgcasbin.model`: registered models, their `.conf` text and options. Each session compiles a model on first use and keeps up to `pgcasbin.model_cache_size` (default 64) compiled models.
 
 Supported:

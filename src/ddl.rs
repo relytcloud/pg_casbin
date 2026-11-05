@@ -79,7 +79,6 @@ impl Model {
     /// tables, with the reflexive closure rows of value ''.
     pub fn create_stmt_iter(&self) -> impl Iterator<Item = String> {
         gen move {
-            let model = self.name.quoted();
             for ptype in self.ptypes() {
                 let rule_table = self.rule_table(&ptype);
                 let field_columns = self.field_columns(&ptype);
@@ -101,23 +100,8 @@ impl Model {
                     )",
                     primary_key = field_columns.join(", ")
                 );
-                let ptype = ptype.quoted();
-                // One trigger per event: Postgres allows transition tables only on such triggers.
-                for (event, transition_tables) in [
-                    ("INSERT", "REFERENCING NEW TABLE AS new_rows"),
-                    (
-                        "UPDATE",
-                        "REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows",
-                    ),
-                    ("DELETE", "REFERENCING OLD TABLE AS old_rows"),
-                    ("TRUNCATE", ""),
-                ] {
-                    let trigger = format!("rule_{}", event.to_lowercase());
-                    yield format!(
-                        "CREATE TRIGGER {trigger}
-                        AFTER {event} ON {rule_table} {transition_tables}
-                        FOR EACH STATEMENT EXECUTE FUNCTION {EXTSCHEMA}._rule_changed({model}, {ptype})"
-                    );
+                for stmt in self.create_trigger_stmt_iter(&ptype) {
+                    yield stmt;
                 }
             }
             yield self.create_view_stmt();
@@ -130,6 +114,31 @@ impl Model {
             let values_query = self.reflexive_values_query(&gtype)?;
             Some(self.reflexive_insert_stmt(&gtype, &values_query))
         }))
+    }
+
+    /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables
+    /// current. One per event: Postgres allows transition tables only on such triggers.
+    pub fn create_trigger_stmt_iter(&self, ptype: &str) -> impl Iterator<Item = String> + use<> {
+        let rule_table = self.rule_table(ptype);
+        let (model, ptype) = (self.name.quoted(), ptype.quoted());
+        [
+            ("INSERT", "REFERENCING NEW TABLE AS new_rows"),
+            (
+                "UPDATE",
+                "REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows",
+            ),
+            ("DELETE", "REFERENCING OLD TABLE AS old_rows"),
+            ("TRUNCATE", ""),
+        ]
+        .into_iter()
+        .map(move |(event, transition_tables)| {
+            let trigger = format!("rule_{}", event.to_lowercase());
+            format!(
+                "CREATE TRIGGER {trigger}
+                AFTER {event} ON {rule_table} {transition_tables}
+                FOR EACH STATEMENT EXECUTE FUNCTION {EXTSCHEMA}._rule_changed({model}, {ptype})"
+            )
+        })
     }
 
     /// Creates or replaces view `rule_view`: id, ptype and the fields as v0..v5, '' where a

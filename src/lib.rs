@@ -23,6 +23,7 @@ mod model;
 mod pg;
 mod rewrite;
 mod rules;
+mod upgrade;
 
 ::pgrx::pg_module_magic!(name, version);
 
