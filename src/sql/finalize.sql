@@ -9,7 +9,7 @@ create function @extschema@.get_policy(ptype text default 'p', model text defaul
   returns setof jsonb language sql stable
   as $$
     select pg_catalog.jsonb_object(f.names, (array[r.v0, r.v1, r.v2, r.v3, r.v4, r.v5])[1:cardinality(f.names)])
-    from @extschema@.rule r, (select @extschema@.field_names(get_policy.ptype, get_policy.model) as names) f
+    from @extschema@.rule r, (select @extschema@._field_names(get_policy.ptype, get_policy.model) as names) f
     where r.model = get_policy.model and r.ptype = get_policy.ptype
     order by r.id
   $$;
@@ -19,7 +19,7 @@ create function @extschema@.get_role(gtype text default 'g', model text default 
   returns setof jsonb language sql stable
   as $$
     select pg_catalog.jsonb_object(f.names, (array[r.v0, r.v1, r.v2])[1:cardinality(f.names)])
-    from @extschema@.rule r, (select @extschema@.field_names(get_role.gtype, get_role.model) as names) f
+    from @extschema@.rule r, (select @extschema@._field_names(get_role.gtype, get_role.model) as names) f
     where r.model = get_role.model and r.ptype = get_role.gtype
     order by r.id
   $$;
@@ -29,15 +29,15 @@ create function @extschema@.get_role(gtype text default 'g', model text default 
 -- set to @extschema@.rule_<model> and its leaves.
 create trigger rule_insert after insert on @extschema@.rule
   referencing new table as new_rows
-  for each statement execute function @extschema@.rule_changed();
+  for each statement execute function @extschema@._rule_changed();
 create trigger rule_update after update on @extschema@.rule
   referencing old table as old_rows new table as new_rows
-  for each statement execute function @extschema@.rule_changed();
+  for each statement execute function @extschema@._rule_changed();
 create trigger rule_delete after delete on @extschema@.rule
   referencing old table as old_rows
-  for each statement execute function @extschema@.rule_changed();
+  for each statement execute function @extschema@._rule_changed();
 create trigger rule_truncate after truncate on @extschema@.rule
-  for each statement execute function @extschema@.rule_changed();
+  for each statement execute function @extschema@._rule_changed();
 
 grant usage on schema @extschema@ to public;
 grant select on @extschema@.model to public;
@@ -101,8 +101,8 @@ comment on function @extschema@.has_link(text, text, text, text, text) is
 'has_link(member, role, dom => '''', gtype => ''g'', model => ''default''): Casbin HasLink. True if member reaches role directly or through other roles, in domain dom, up to max_hierarchy_level links. Needs SELECT on pgcasbin.role_closure.';
 comment on function @extschema@.get_role(text, text) is
 'get_role(gtype => ''g'', model => ''default'') returns setof jsonb: Casbin GetGroupingPolicy, one object per link keyed member, role[, dom]. Filters r->>''field'' = ... and r @> ''{...}'' use the rule indexes. Needs SELECT on pgcasbin.rule.';
-comment on function @extschema@.field_names(text, text) is
-'field_names(ptype, model => ''default'') returns text[]: field names of a rule type in column order; NULL if the model or type does not exist.';
+comment on function @extschema@._field_names(text, text) is
+'Internal, for get_policy and get_role: field names of a rule type in column order; NULL if the model or type does not exist.';
 
 comment on function @extschema@.key_match(text, text) is 'Casbin keyMatch(key, pattern): * matches any suffix, e.g. /foo/* matches /foo/bar.';
 comment on function @extschema@.key_match2(text, text) is 'Casbin keyMatch2(key, pattern): * and :name segments, e.g. /res/:id.';

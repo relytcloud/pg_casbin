@@ -30,7 +30,7 @@ enum CandidateForm {
     /// the planner assumes 10 values.
     #[name = c"array"]
     Array,
-    /// `field in (select from pgcasbin.candidates(...))`, whose row count the planner knows.
+    /// `field in (select from pgcasbin._candidates(...))`, whose row count the planner knows.
     #[name = c"srf"]
     Srf,
 }
@@ -52,7 +52,7 @@ pub fn register_gucs() {
     GucRegistry::define_enum_guc(
         c"pgcasbin.candidate_form",
         c"How an inlined enforce lists the values of a per-row request field: array or srf.",
-        c"array compares the field with an array, which index scans and pg_search use as a key filter, but whose length the planner guesses as 10. srf joins pgcasbin.candidates(), whose row count the planner knows.",
+        c"array compares the field with an array, which index scans and pg_search use as a key filter, but whose length the planner guesses as 10. srf joins pgcasbin._candidates(), whose row count the planner knows.",
         &CANDIDATE_FORM,
         GucContext::Userset,
         GucFlags::default(),
@@ -342,7 +342,6 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         }
         let fields = (0..arity)
             .map(|k| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]"))
-            .collect::<Vec<_>>()
             .join(", ");
         let call_args = [model.name.as_str(), context, r, p, e, m]
             .map(Quote::quoted)
@@ -413,14 +412,14 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
     // Fields reading columns of this query level vary per row.
-    let varying = fields
+    let varying: Vec<usize> = (0..fields.len())
+        .filter(|&i| pg_sys::contain_var_clause(fields[i]))
+        .collect();
+    let varying_rindex_bitmap = varying
         .iter()
-        .enumerate()
-        .filter(|&(_, &e)| pg_sys::contain_var_clause(e))
-        .fold(0u64, |mask, (i, _)| {
-            mask | 1u64.checked_shl(i as u32).unwrap_or(0)
-        });
-    let sql = model.check(ctx, varying);
+        .filter(|&&i| i < 8)
+        .fold(0u8, |bitmap, &i| bitmap | 1 << i);
+    let sql = model.check(ctx, varying_rindex_bitmap);
     let expr = parse_select(&sql, &types)[0];
     let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, (&raw mut owner).cast());
@@ -429,7 +428,10 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
         depth: 0,
     };
     let expr = substitute(expr, (&raw mut substitution).cast());
-    let candidates = candidate_filter(&model, ctx, &fields, varying);
+    let candidates = match varying[..] {
+        [field] => candidate_filter(&model, ctx, &fields, field),
+        _ => None,
+    };
     // enforce() is false, never NULL, when a request field is NULL.
     let not_null = fields
         .iter()
@@ -452,7 +454,7 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
     ))
 }
 
-/// When exactly one request field varies per row, the others are known when planning, and at
+/// When request field `field` alone varies per row, the others are known when planning, and at
 /// most `pgcasbin.candidate_limit` values of it can be allowed: `field = any(array(<those
 /// values>))`, listed from the rules when the query runs, so that it holds whatever rules that
 /// sees. The check still decides; this lets the planner start from the few rows it can match
@@ -461,13 +463,12 @@ unsafe fn candidate_filter(
     model: &Model,
     ctx: Context,
     fields: &[*mut pg_sys::Node],
-    varying: u64,
+    field: usize,
 ) -> Option<*mut pg_sys::Node> {
     let limit = i64::from(CANDIDATE_LIMIT.get());
-    if limit == 0 || varying.count_ones() != 1 || !pg_sys::ActiveSnapshotSet() {
+    if limit == 0 || !pg_sys::ActiveSnapshotSet() {
         return None;
     }
-    let field = varying.trailing_zeros() as usize;
     let sql = model.candidates(ctx, field)?;
     let values = fields
         .iter()
@@ -537,7 +538,7 @@ unsafe fn candidate_filter(
                 })
                 .join(", ");
             format!(
-                "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}.candidates({}, ARRAY['', {context}], \
+                "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}._candidates({}, ARRAY['', {context}], \
                  {field}, ARRAY[{request}]::text[], {}, {count}) candidates(v))",
                 model.name.quoted(),
                 t.quoted()
@@ -678,14 +679,13 @@ unsafe fn rewrite_list_rte(rte: *mut pg_sys::RangeTblEntry) -> Option<Vec<String
         .unwrap_or_pg_error()?
         .field_names(&ptype)?;
     let columns: Vec<String> = (0..fields.len()).map(|i| format!("v{i}")).collect();
-    let sql =
-        format!(
+    let sql = format!(
         "SELECT pg_catalog.jsonb_object(ARRAY[{keys}]::text[], ARRAY[{columns}]::text[]), {columns}
         FROM {EXTSCHEMA}.rule
         WHERE model OPERATOR(pg_catalog.=) {model}
         AND ptype OPERATOR(pg_catalog.=) {ptype}
         ORDER BY id",
-        keys = fields.iter().map(|f| f.quoted()).collect::<Vec<_>>().join(", "),
+        keys = fields.iter().map(|f| f.quoted()).join(", "),
         columns = columns.join(", "),
         model = model.quoted(),
         ptype = ptype.quoted(),

@@ -129,7 +129,7 @@ mod tests {
         Spi::run("set local pgcasbin.candidate_form = srf").unwrap();
         let srf = texts(&format!("explain {}", q("alice"))).join("\n");
         assert!(
-            srf.contains("Function Scan on candidates") && srf.contains("rows=101 "),
+            srf.contains("Function Scan on _candidates") && srf.contains("rows=101 "),
             "{srf}"
         );
         assert_eq!(texts(&q("alice")), alice);

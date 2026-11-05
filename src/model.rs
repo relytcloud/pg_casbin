@@ -37,7 +37,7 @@ pub const RULE_COLUMNS: usize = 6;
 /// The rule columns joined by `sep`, column i written by `f`: `rule_columns(", ", |i| format!("v{i}"))`
 /// is `v0, v1, v2, v3, v4, v5`.
 pub fn rule_columns(sep: &str, f: impl Fn(usize) -> String) -> String {
-    (0..RULE_COLUMNS).map(f).collect::<Vec<_>>().join(sep)
+    (0..RULE_COLUMNS).map(f).join(sep)
 }
 
 /// Why a model config, with its options, cannot be compiled.
@@ -209,7 +209,7 @@ pub struct Matcher {
 
 /// Compiled checks by effect, the policy definition whose rules they evaluate and the request
 /// fields varying per row.
-type Checks = HashMap<(Effect, Option<u8>, u64), Rc<str>>;
+type Checks = HashMap<(Effect, Option<u8>, u8), Rc<str>>;
 
 /// Compiled candidate lists by effect, the policy definition whose rules they evaluate and the
 /// request field; None where they cannot be listed.
@@ -386,27 +386,27 @@ impl Model {
                 // role calls join closures.
                 let matcher = &m.matchers[i];
                 m.compiled_check(matcher, m.effects[0], matcher.p, 0)?;
-                m.compiled_check(matcher, m.effects[0], matcher.p, u64::MAX)?;
+                m.compiled_check(matcher, m.effects[0], matcher.p, u8::MAX)?;
             }
         }
         Ok(m)
     }
 
     /// The check of `matcher` with `effect` over the rules of policy definition `rules`, for
-    /// request fields varying per row as marked in `varying`, compiled on first use.
+    /// request fields varying per row as marked in `varying_rindex_bitmap`, compiled on first use.
     fn compiled_check(
         &self,
         matcher: &Matcher,
         effect: Effect,
         rules: Option<u8>,
-        varying: u64,
+        varying_rindex_bitmap: u8,
     ) -> Result<Rc<str>, Error> {
-        let key = (effect, rules, varying);
+        let key = (effect, rules, varying_rindex_bitmap);
         if let Some(sql) = matcher.checks.borrow().get(&key) {
             return Ok(sql.clone());
         }
         let sql: Rc<str> = self
-            .compile_check_sql(matcher, effect, rules, varying)?
+            .compile_check_sql(matcher, effect, rules, varying_rindex_bitmap)?
             .into();
         matcher.checks.borrow_mut().insert(key, sql.clone());
         Ok(sql)
@@ -491,11 +491,16 @@ impl Model {
     }
 
     /// The check of context `ctx`, which `context()` returned, for request fields varying per row
-    /// as marked in `varying`.
-    pub fn check(&self, ctx: Context, varying: u64) -> Rc<str> {
+    /// as marked in `varying_rindex_bitmap`.
+    pub fn check(&self, ctx: Context, varying_rindex_bitmap: u8) -> Rc<str> {
         let m = &self.matchers[usize::from(ctx.m)];
-        self.compiled_check(m, self.effects[usize::from(ctx.e)], m.rules(ctx.p), varying)
-            .expect("a bindable matcher compiles with every effect and rules")
+        self.compiled_check(
+            m,
+            self.effects[usize::from(ctx.e)],
+            m.rules(ctx.p),
+            varying_rindex_bitmap,
+        )
+        .expect("a bindable matcher compiles with every effect and rules")
     }
 
     /// The values request field `field` may take to be allowed in context `ctx`, given the other
@@ -1274,7 +1279,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         let policies = |n: usize| {
             (0..n)
                 .map(|i| format!("{} = sub, obj, act", key("p", i)))
-                .collect::<Vec<_>>()
                 .join("\n")
         };
         assert!(compile(&RBAC.replace("p = sub, obj, act", &policies(256)), 10, None).is_ok());
@@ -1338,7 +1342,7 @@ m5 = r.sub == \"p3_admin\"
         use Effect::{Allow, DenyOverride};
         // Creating the model compiles two checks per matcher, which validates it: with every
         // request field fixed, and with every one varying per row.
-        let all = u64::MAX;
+        let all = u8::MAX;
         assert_eq!(
             compiled(),
             [

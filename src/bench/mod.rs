@@ -27,6 +27,7 @@ mod rbac;
 mod topk;
 
 use casbin::{CoreApi, DefaultModel, Enforcer, MgmtApi, StringAdapter};
+use itertools::Itertools;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, PreparedStatement};
 use pgrx_bench::{BatchSize, Bencher, black_box};

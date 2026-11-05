@@ -66,7 +66,7 @@ where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
 
--- With pgcasbin.candidate_form = 'srf', the items come from pgcasbin.candidates(), whose row
+-- With pgcasbin.candidate_form = 'srf', the items come from pgcasbin._candidates(), whose row
 -- count the planner knows.
 set pgcasbin.candidate_form = 'srf';
 explain (analyze, costs off, timing off, summary off)

@@ -19,7 +19,11 @@ use std::rc::Rc;
 /// Keeps role closures and subject levels current after a statement on rule tables. Changes are
 /// read from the transition tables; TRUNCATE has none and rebuilds the model (the trigger's
 /// argument) or, on pgcasbin.rule itself, every model.
-#[pg_trigger]
+// Named with a leading underscore like pg_casbin's other internal functions; pg_trigger has no
+// name option.
+#[pg_trigger(
+    sql = "CREATE FUNCTION \"_rule_changed\"() RETURNS TRIGGER LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';"
+)]
 fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, Error> {
@@ -52,7 +56,6 @@ fn rule_changed<'a>(
         let changed_types = tables
             .iter()
             .map(|t| format!("SELECT model, ptype FROM {t}"))
-            .collect::<Vec<_>>()
             .join(" UNION ");
         let changes = client
             .select(
@@ -222,7 +225,6 @@ fn lock_closure(
                     wildcard.quoted()
                 )
             })
-            .collect::<Vec<_>>()
             .join(" UNION ALL ");
         let wildcard_changed = client
             .select(&format!("SELECT EXISTS ({changed})"), Some(1), &[])?
@@ -503,7 +505,6 @@ impl Model {
                     "SELECT v0, v2 FROM {table} WHERE model = {model} AND ptype = {quoted_gtype}"
                 )
             })
-            .collect::<Vec<_>>()
             .join(" UNION ");
         format!(
             "changed(member, dom) AS (

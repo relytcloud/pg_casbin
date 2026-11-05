@@ -66,7 +66,7 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'],
 order by pdb.score(id) desc, id
 limit 10;
 
--- As pgcasbin.candidates(), the items are joined rather than filtered inside the index.
+-- As pgcasbin._candidates(), the items are joined rather than filtered inside the index.
 set pgcasbin.candidate_form = 'srf';
 explain (analyze, costs off, timing off, summary off)
 select id from item

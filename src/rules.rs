@@ -479,7 +479,7 @@ fn has_role(
 /// Field names of a rule type in column order: `p`'s from the model's policy definition,
 /// [member, role] or [member, role, dom] for role definitions. NULL if the model or type does
 /// not exist. Used by get_policy/get_role to key rules by name.
-#[pg_extern(stable)]
+#[pg_extern(stable, name = "_field_names")]
 fn field_names(
     ptype: &str,
     model: default!(&str, "'default'"),

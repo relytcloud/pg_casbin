@@ -52,10 +52,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         let p = (0..rules).map(|i| format!("p, r{}, o{i}, read", i % roles));
         let hierarchy = (1..roles).map(|r| format!("g, r{r}, r{}", (r - 1) / 4));
         let members = (0..USERS).map(|u| format!("g, u{u}, r{}", u % roles));
-        p.chain(hierarchy)
-            .chain(members)
-            .collect::<Vec<_>>()
-            .join("\n")
+        p.chain(hierarchy).chain(members).join("\n")
     }
 
     /// A rule no cell holds yet, for the `i`th iteration of a write benchmark.

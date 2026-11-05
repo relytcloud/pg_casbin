@@ -13,6 +13,7 @@ mod samples;
 
 use casbin::function_map::key_match;
 use casbin::{CoreApi, DefaultModel, EnforceContext, Enforcer, StringAdapter};
+use itertools::Itertools;
 use pgrx::prelude::*;
 
 const ACL: &str = "
@@ -135,15 +136,10 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
     let query = format!(
         "select concat_ws(' ', {}) from (values ({})) r({})",
         calls.join(", "),
-        req.iter().map(|v| lit(*v)).collect::<Vec<_>>().join(", "),
-        (0..req.len())
-            .map(|i| format!("f{i}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        req.iter().map(|v| lit(*v)).join(", "),
+        (0..req.len()).map(|i| format!("f{i}")).join(", ")
     );
-    let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len()).join(" ");
     for form in ["array", "srf"] {
         Spi::run(&format!("set pgcasbin.candidate_form = '{form}'")).unwrap();
         assert_eq!(

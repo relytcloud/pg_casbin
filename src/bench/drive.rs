@@ -234,9 +234,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
                          then {} else 0 end)",
                         1 << bit
                     )
-                })
-                .collect::<Vec<_>>()
-                .join(" | ");
+                }).join(" | ");
             Spi::get_one::<i32>(&format!("select {bits}")).unwrap()
         });
     }

@@ -292,7 +292,7 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                                                    One-Time Filter: false
 (58 rows)
 
--- As pgcasbin.candidates(), the items are joined rather than filtered inside the index.
+-- As pgcasbin._candidates(), the items are joined rather than filtered inside the index.
 set pgcasbin.candidate_form = 'srf';
 explain (analyze, costs off, timing off, summary off)
 select id from item
@@ -327,7 +327,7 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                            Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
                      ->  Hash (actual rows=10 loops=1)
                            Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                           ->  Function Scan on candidates (actual rows=10 loops=1)
+                           ->  Function Scan on _candidates candidates (actual rows=10 loops=1)
                ->  Nested Loop (actual rows=1 loops=4)
                      ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c1 (actual rows=1 loops=4)
                            Index Cond: ((member = (item.id)::text) AND (dom = ''::text))

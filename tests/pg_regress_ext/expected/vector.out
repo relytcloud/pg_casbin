@@ -231,7 +231,7 @@ limit 10;
                                        One-Time Filter: false
 (45 rows)
 
--- With pgcasbin.candidate_form = 'srf', the items come from pgcasbin.candidates(), whose row
+-- With pgcasbin.candidate_form = 'srf', the items come from pgcasbin._candidates(), whose row
 -- count the planner knows.
 set pgcasbin.candidate_form = 'srf';
 explain (analyze, costs off, timing off, summary off)
@@ -256,7 +256,7 @@ limit 10;
                      ->  HashAggregate (actual rows=10 loops=1)
                            Group Key: candidates.v
                            Batches: 1  Memory Usage: 24kB
-                           ->  Function Scan on candidates (actual rows=10 loops=1)
+                           ->  Function Scan on _candidates candidates (actual rows=10 loops=1)
                      ->  Index Scan using item_pkey on item (actual rows=1 loops=10)
                            Index Cond: (id = candidates.v)
                ->  Nested Loop (actual rows=1 loops=10)

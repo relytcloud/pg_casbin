@@ -66,7 +66,7 @@ fn enforce(
 }
 
 /// ```sql
-/// pgcasbin.candidates(
+/// pgcasbin._candidates(
 ///   model text, context text[], field int, request text[], valid_for text, estimate bigint
 /// ) returns setof text
 /// ```
@@ -77,7 +77,7 @@ fn enforce(
 /// 'text', only those valid as that type. Inlined enforce reads it when
 /// pgcasbin.candidate_form is 'srf'. The planner expects `estimate` rows, the count when the
 /// query was planned.
-#[pg_extern(stable, parallel_safe, support = candidates_support)]
+#[pg_extern(stable, parallel_safe, name = "_candidates", support = candidates_support)]
 fn candidates(
     model: &str,
     context: Vec<String>,
@@ -118,8 +118,8 @@ fn candidates(
     Ok(SetOfIterator::new(values.into_iter().flatten()))
 }
 
-/// Planner support for pgcasbin.candidates: its rows are its constant `estimate` argument.
-#[pg_extern(immutable, parallel_safe)]
+/// Planner support for pgcasbin._candidates: its rows are its constant `estimate` argument.
+#[pg_extern(immutable, parallel_safe, name = "_candidates_support")]
 fn candidates_support(request: Internal) -> Internal {
     // SAFETY: Postgres passes a planner support request node.
     let handled = unsafe {
@@ -133,7 +133,7 @@ fn candidates_support(request: Internal) -> Internal {
     )))
 }
 
-/// Sets the rows of a SupportRequestRows for a pgcasbin.candidates call to its constant
+/// Sets the rows of a SupportRequestRows for a pgcasbin._candidates call to its constant
 /// `estimate` argument; returns the request if it did.
 unsafe fn set_candidate_rows(node: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
     if (*node).type_ != pg_sys::NodeTag::T_SupportRequestRows {
@@ -727,14 +727,14 @@ impl Model {
 
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
-    /// the planner hook inlines in its place. Bit i of `varying` marks request field i as varying
-    /// per row of the enclosing query.
+    /// the planner hook inlines in its place. Bit i of `varying_rindex_bitmap` marks request field
+    /// i as varying per row of the enclosing query; fields from 8 on are compiled as fixed.
     pub(crate) fn compile_check_sql(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<u8>,
-        varying: u64,
+        varying_rindex_bitmap: u8,
     ) -> Result<String, Error> {
         let bound = Bound {
             model: self,
@@ -748,7 +748,9 @@ impl Model {
         let terms = conjuncts(&root)
             .into_iter()
             .map(|term| match bound.role_join(term) {
-                Some((f, i, _)) if varying.checked_shr(i as u32).unwrap_or(0) & 1 == 1 => {
+                Some((f, i, _))
+                    if varying_rindex_bitmap.checked_shr(i as u32).unwrap_or(0) & 1 == 1 =>
+                {
                     let alias = format!("c{}", joins.len() + 1);
                     joins.push(format!(
                         ", {} {alias}",

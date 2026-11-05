@@ -98,7 +98,7 @@ impl Model {
                     yield format!(
                         "CREATE TRIGGER {trigger}
                         AFTER {event} ON {table} {transition_tables}
-                        FOR EACH STATEMENT EXECUTE FUNCTION {EXTSCHEMA}.rule_changed({model})"
+                        FOR EACH STATEMENT EXECUTE FUNCTION {EXTSCHEMA}._rule_changed({model})"
                     );
                 }
             }
