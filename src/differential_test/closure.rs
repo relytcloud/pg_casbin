@@ -70,6 +70,46 @@ mod tests {
         assert_closure_matches_rebuild("wild", "a link below a wildcard one");
     }
 
+    /// Rows of the closure tables of model `model` inserted, updated and deleted by this
+    /// transaction so far, per role definition.
+    fn closure_writes(model: &str) -> Vec<String> {
+        texts(&format!(
+            "select relname || ' ' || pg_stat_get_xact_tuples_inserted(oid) || ' ' \
+             || pg_stat_get_xact_tuples_updated(oid) || ' ' || pg_stat_get_xact_tuples_deleted(oid) \
+             from pg_class where relname like '\\_role\\_closure\\_{model}\\_\\_%' order by 1"
+        ))
+    }
+
+    /// Updates that leave the fields of every row as they were do not touch the closures; others
+    /// recompute those of the rows whose fields changed.
+    #[pg_test]
+    fn updates_of_extra_columns_leave_closures_alone() {
+        let conf = RBAC_RESOURCES.replace(
+            "g = _, _\n",
+            "g = _, _\n#[pg_casbin.extra_columns] note text\n",
+        );
+        setup(
+            "notes",
+            &conf,
+            "p, reader, data, read\ng, alice, reader\ng, bob, reader\ng2, d1, data",
+        );
+        let before = closure_writes("notes");
+        Spi::run(
+            "update pgcasbin.rule_notes__g set note = 'reviewed';
+             update pgcasbin.rule_notes__g set member = member;
+             insert into pgcasbin.rule_notes__g (member, role) values ('alice', 'reader')
+               on conflict (member, role) do update set note = 'again'",
+        )
+        .unwrap();
+        assert_eq!(closure_writes("notes"), before);
+        Spi::run("update pgcasbin.rule_notes__g set role = 'writer', note = 'moved' where member = 'bob'")
+            .unwrap();
+        assert_ne!(closure_writes("notes"), before);
+        assert!(!pg_enforce("notes", &["bob", "d1", "read"]));
+        assert!(pg_enforce("notes", &["alice", "d1", "read"]));
+        assert_closure_matches_rebuild("notes", "updates");
+    }
+
     /// The closures the change triggers maintain must equal a full rebuild.
     fn assert_closure_matches_rebuild(model: &str, step: &str) {
         let maintained = closure_rows(model);

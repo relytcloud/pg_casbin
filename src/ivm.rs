@@ -16,8 +16,8 @@ use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use std::rc::Rc;
 
 /// Keeps role closures and subject levels current after a statement on the rule table of the
-/// model and rule type the trigger's arguments name. Changes are read from the transition tables;
-/// TRUNCATE has none and rebuilds the model.
+/// model and rule type the trigger's arguments name. Changes are read from the transition tables,
+/// of an UPDATE only the rows whose fields changed; TRUNCATE has none and rebuilds the model.
 // Named with a leading underscore like pg_casbin's other internal functions; pg_trigger has no
 // name option.
 #[pg_trigger(
@@ -29,9 +29,28 @@ fn rule_changed<'a>(
     let [model, ptype] = &trigger.extra_args()?[..] else {
         unreachable!("rule triggers name their model and rule type");
     };
-    let new_rows = trigger.new_transition_table_name()?;
-    let old_rows = trigger.old_transition_table_name()?;
-    let tables: Vec<&str> = [new_rows, old_rows].into_iter().flatten().collect();
+    let Some(c) = Model::new_from_cached(model)? else {
+        return Ok(None);
+    };
+    let (new_rows, old_rows) = (
+        trigger.new_transition_table_name()?,
+        trigger.old_transition_table_name()?,
+    );
+    // An UPDATE that leaves rows' fields as they were, of extra columns say, changes nothing that
+    // checks read.
+    let fields = c.field_columns(ptype).join(", ");
+    let rows_not_in = |rows: &str, other: &str| {
+        format!("(SELECT {fields} FROM {rows} EXCEPT SELECT {fields} FROM {other})")
+    };
+    let (new_rows, old_rows) = match (new_rows, old_rows) {
+        (Some(new), Some(old)) => (Some(rows_not_in(new, old)), Some(rows_not_in(old, new))),
+        (new, old) => (new.map(str::to_owned), old.map(str::to_owned)),
+    };
+    let tables: Vec<&str> = [&new_rows, &old_rows]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
             return refresh(client, model, None);
@@ -56,8 +75,8 @@ fn rule_changed<'a>(
         let changes = Changes {
             ptypes: &[ptype],
             tables: &tables,
-            new_rows,
-            old_rows,
+            new_rows: new_rows.as_deref(),
+            old_rows: old_rows.as_deref(),
         };
         refresh(client, model, Some(changes))
     })?;
