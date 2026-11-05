@@ -92,9 +92,9 @@ fn array(vals: &[Option<&str>]) -> String {
 }
 
 /// pgcasbin.enforce inlined by the planner hook (constant model), with constant request fields,
-/// with all fields read from a row and with each field alone read from a row (which may list the
-/// values that field can take, in either pgcasbin.candidate_form), and run as the C function
-/// (non-constant model); all must agree.
+/// with all fields read from a row, with each field alone read from a row (which may list the
+/// values that field can take, in either pgcasbin.candidate_form) and with a neighbor of that field
+/// taken from a known set, and run as the C function (non-constant model); all must agree.
 fn pg_enforce(model: &str, req: &[&str]) -> bool {
     pg_enforce_in(model, "", req)
 }
@@ -117,27 +117,37 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
             fields.join(", ")
         )
     };
-    let from_row = |i: Option<usize>| {
+    // Field j as a column of a row (r.fj), as one of a known set (kj.v) or as a literal.
+    let call = |column: &dyn Fn(usize) -> Option<String>| {
         enforce(
             (0..req.len())
-                .map(|j| {
-                    if i.is_none_or(|i| i == j) {
-                        format!("r.f{j}")
-                    } else {
-                        lit(req[j])
-                    }
-                })
+                .map(|j| column(j).unwrap_or_else(|| lit(req[j])))
                 .collect(),
         )
     };
-    let calls: Vec<String> = std::iter::once(from_row(None))
-        .chain((0..req.len()).map(|i| from_row(Some(i))))
+    let n = req.len();
+    let calls: Vec<String> = std::iter::once(call(&|j| Some(format!("r.f{j}"))))
+        .chain((0..n).map(|i| call(&|j| (j == i).then(|| format!("r.f{j}")))))
+        .chain((0..n).filter(|_| n > 1).map(|i| {
+            call(&|j| {
+                if j == i {
+                    Some(format!("r.f{j}"))
+                } else {
+                    (j == (i + 1) % n).then(|| format!("k{j}.v"))
+                }
+            })
+        }))
         .collect();
+    // A subquery of constants, unlike VALUES, is no known set.
     let query = format!(
-        "select concat_ws(' ', {}) from (values ({})) r({})",
+        "select concat_ws(' ', {}) from (select {}) r{}",
         calls.join(", "),
-        req.iter().map(|v| lit(*v)).join(", "),
-        (0..req.len()).map(|i| format!("f{i}")).join(", ")
+        (0..n)
+            .map(|i| format!("{} as f{i}", lit(req[i])))
+            .join(", "),
+        (0..n)
+            .map(|i| format!(", unnest(array[{}]) k{i}(v)", lit(req[i])))
+            .join("")
     );
     let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len()).join(" ");
     for form in ["array", "srf"] {

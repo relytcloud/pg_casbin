@@ -127,42 +127,67 @@ order by 1, 2;
  {u6}              | team    |    0
 (40 rows)
 
--- Listing a directory where few children are visible looks up each child's grants by its
--- ancestors (an array, one index probe each), however many grants the subjects hold elsewhere.
+-- Listing a directory where few children are visible: the subjects are a known set, so enforce
+-- lists the nodes they may read, and the plan looks those up by key before checking each one's
+-- grants by its ancestors (an array, one index probe each).
 explain (costs off)
 select i.id from inode i
 where i.parent = 'homes' and exists (
   select 1 from unnest(array['u1', 'tenant']) s
   where pgcasbin.enforce(array[s, 'd', i.id, 'read', '2026-06-01T00:00:00Z'], 'drive'))
 order by i.id limit 100;
-                                                                QUERY PLAN                                                                 
--------------------------------------------------------------------------------------------------------------------------------------------
+                                                                   QUERY PLAN                                                                    
+-------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   ->  Nested Loop Semi Join
-         Join Filter: EXISTS(SubPlan 3)
-         ->  Index Scan using inode_pkey on inode i
-               Filter: (parent = 'homes'::text)
-         ->  Function Scan on unnest s
-               Filter: (s IS NOT NULL)
-         SubPlan 3
-           ->  Append
-                 InitPlan 1
-                   ->  Append
-                         ->  Result
-                         ->  Index Only Scan using role_closure_drive__g2_member_dom_role_idx on role_closure_drive__g2 c
-                               Index Cond: ((member = i.id) AND (dom = ''::text))
-                 InitPlan 2
-                   ->  Append
-                         ->  Result
-                         ->  Seq Scan on role_closure_drive__g c_1
-                               Filter: ((role = 'read'::text) AND (dom = ''::text))
-                 ->  Index Scan using rule_drive__p_v3_v0_v1_v2_idx on rule_drive__p
-                       Index Cond: ((v3 = ANY ((InitPlan 2).col1)) AND (v0 = s.s) AND (v1 = 'd'::text) AND (v2 = ANY ((InitPlan 1).col1)))
-                       Filter: ((v4 = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < v4))
-                 ->  Subquery Scan on "*SELECT* 2"
-                       ->  Result
-                             One-Time Filter: false
-(25 rows)
+   InitPlan 2
+     ->  Nested Loop
+           InitPlan 1
+             ->  Append
+                   ->  Result
+                   ->  Seq Scan on role_closure_drive__g c
+                         Filter: ((role = 'read'::text) AND (dom = ''::text))
+           ->  Nested Loop
+                 ->  Function Scan on unnest known0
+                 ->  Append
+                       ->  Index Scan using rule_drive__p_v1_v0_v2_v3_idx on rule_drive__p
+                             Index Cond: ((v1 = 'd'::text) AND (v0 = known0.v) AND (v3 = ANY ((InitPlan 1).col1)))
+                             Filter: ((v4 = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < v4))
+                       ->  Subquery Scan on "*SELECT* 2"
+                             Filter: (known0.v = "*SELECT* 2"."?column?")
+                             ->  Result
+                                   One-Time Filter: false
+           ->  Index Only Scan using role_closure_drive__g2_role_dom_member_idx on role_closure_drive__g2 c_1
+                 Index Cond: ((role = rule_drive__p.v2) AND (dom = ''::text))
+   ->  Sort
+         Sort Key: i.id
+         ->  Nested Loop Semi Join
+               Join Filter: EXISTS(SubPlan 5)
+               ->  Bitmap Heap Scan on inode i
+                     Recheck Cond: (id = ANY ((InitPlan 2).col1))
+                     Filter: (parent = 'homes'::text)
+                     ->  Bitmap Index Scan on inode_pkey
+                           Index Cond: (id = ANY ((InitPlan 2).col1))
+               ->  Function Scan on unnest s
+                     Filter: (s IS NOT NULL)
+               SubPlan 5
+                 ->  Append
+                       InitPlan 3
+                         ->  Append
+                               ->  Result
+                               ->  Index Only Scan using role_closure_drive__g2_member_dom_role_idx on role_closure_drive__g2 c_2
+                                     Index Cond: ((member = i.id) AND (dom = ''::text))
+                       InitPlan 4
+                         ->  Append
+                               ->  Result
+                               ->  Seq Scan on role_closure_drive__g c_3
+                                     Filter: ((role = 'read'::text) AND (dom = ''::text))
+                       ->  Index Scan using rule_drive__p_v3_v0_v1_v2_idx on rule_drive__p rule_drive__p_1
+                             Index Cond: ((v3 = ANY ((InitPlan 4).col1)) AND (v0 = s.s) AND (v1 = 'd'::text) AND (v2 = ANY ((InitPlan 3).col1)))
+                             Filter: ((v4 = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < v4))
+                       ->  Subquery Scan on "*SELECT* 2_1"
+                             ->  Result
+                                   One-Time Filter: false
+(49 rows)
 
 select i.id from inode i
 where i.parent = 'homes' and exists (

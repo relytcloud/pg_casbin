@@ -1,6 +1,7 @@
 //! Top-k search over the items a user may read: 10000 items in 100 folders (g2), ranked by a
 //! btree-indexed score standing in for a vector or BM25 index, for users reading 50%, 10%, 1% and
-//! 0.1% of the items; `_srf` list few allowed items with pgcasbin.candidate_form = 'srf'.
+//! 0.1% of the items; `_srf` list few allowed items with pgcasbin.candidate_form = 'srf', and
+//! `known_set` asks for items u01 or u1 may read.
 
 use pgrx::prelude::*;
 
@@ -47,14 +48,19 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
     /// The 10 best-scored items `user` may read, with enforce listing few allowed items as
     /// pgcasbin.candidate_form `form`.
     fn topk(b: &mut Bencher, user: &str, form: &str) {
+        topk_where(
+            b,
+            &format!("pgcasbin.enforce(array['{user}', item.id, 'read'], 'topk')"),
+            form,
+        );
+    }
+
+    /// The 10 best-scored items for which `condition` holds.
+    fn topk_where(b: &mut Bencher, condition: &str, form: &str) {
         items();
         Spi::run(&format!("set pgcasbin.candidate_form = '{form}'")).unwrap();
         let stmt = prepare(
-            &format!(
-                "select id from item
-                 where pgcasbin.enforce(array['{user}', item.id, 'read'], 'topk')
-                 order by score limit 10"
-            ),
+            &format!("select id from item where {condition} order by score limit 10"),
             &[],
         );
         b.iter(move || {
@@ -91,5 +97,16 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn topk_01pct_10k_items_srf(b: &mut Bencher) {
         topk(b, "u01", "srf");
+    }
+
+    /// u01 and u1 together, given as a set of subjects.
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn topk_known_set_10k_items(b: &mut Bencher) {
+        topk_where(
+            b,
+            "exists (select 1 from unnest(array['u01', 'u1']) s \
+             where pgcasbin.enforce(array[s, item.id, 'read'], 'topk'))",
+            "array",
+        );
     }
 }

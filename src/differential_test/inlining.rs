@@ -138,6 +138,65 @@ mod tests {
         assert_eq!(texts(&q("alice")), alice);
     }
 
+    /// Subjects from `unnest` over literals or from VALUES are a known set: the objects any of
+    /// them may read are listed, and the plan looks them up by key. A set allowing too many is
+    /// not listed.
+    #[pg_test]
+    fn enforce_lists_objects_of_a_known_subject_set() {
+        setup(
+            "kset",
+            "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+",
+            "p, reader, f1, read\np, editor, f2, read\np, admin, all, read\n\
+             g, alice, reader\ng, bob, editor\ng, root, admin",
+        );
+        Spi::run(
+            "create table kset_docs as select g as id, g % 20 as folder from generate_series(1, 2000) g;
+             alter table kset_docs add primary key (id);
+             select pgcasbin.add_roles(array(
+               select array[id::text, 'f' || folder] from kset_docs
+               union all
+               select array['f' || f, 'all'] from generate_series(0, 19) f
+             ), 'g2', 'kset');
+             analyze kset_docs;",
+        )
+        .unwrap();
+        let q = |subjects: &str| {
+            format!(
+                "select d.id::text from kset_docs d where exists (select 1 from {subjects} \
+                 where pgcasbin.enforce(array[s, d.id::text, 'read'], 'kset')) order by d.id"
+            )
+        };
+        let plan =
+            |subjects: &str| texts(&format!("explain (costs off) {}", q(subjects))).join("\n");
+        let listed = "Index Cond: (id = ANY";
+        let want: Vec<String> = (1..=2000)
+            .filter(|i| i % 20 == 1 || i % 20 == 2)
+            .map(|i| i.to_string())
+            .collect();
+        for subjects in [
+            "unnest(array['alice', 'bob']) s",
+            "(values ('alice'), ('bob')) v(s)",
+        ] {
+            assert!(plan(subjects).contains(listed), "{}", plan(subjects));
+            assert_eq!(texts(&q(subjects)), want, "{subjects}");
+        }
+        let all = "unnest(array['alice', 'root']) s";
+        assert!(!plan(all).contains(listed), "{}", plan(all));
+        assert_eq!(texts(&q(all)).len(), 2000);
+    }
+
     /// ipMatch rejects the empty rule's '' network, yet with rules that rule is never read, also
     /// when the planner sees the other request fields as constants.
     #[pg_test]

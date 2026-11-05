@@ -6,7 +6,7 @@ use crate::model::{Context, Effect, Matcher, Model, key, rule_columns};
 use crate::pg::Quote;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
-use pgrx::{FromDatum, Internal, PgList};
+use pgrx::{FromDatum, Internal, JsonB, PgList};
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
 /// ```sql
@@ -67,26 +67,27 @@ fn enforce(
 
 /// ```sql
 /// pgcasbin._candidates(
-///   model text, context text[], field int, request text[], valid_for text, estimate bigint
+///   model text, context text[], field int, request jsonb, valid_for text, estimate bigint
 /// ) returns setof text
 /// ```
 ///
 /// The values that request field `field` (from 0) may take to be allowed in enforce context
-/// `context` (`[context, r, p, e, m]` as enforce takes them), given the other fields of
-/// `request`, listed from the rules (see `compile_candidates_sql`); with `valid_for` other than
-/// 'text', only those valid as that type. Inlined enforce reads it when
-/// pgcasbin.candidate_form is 'srf'. The planner expects `estimate` rows, the count when the
-/// query was planned.
+/// `context` (`[context, r, p, e, m]` as enforce takes them), listed from the rules (see
+/// `compile_candidates_sql`), given the other fields in `request`: a string for a value, an array
+/// for one of a few values. With `valid_for` other than 'text', only those valid as that type.
+/// Inlined enforce reads it when pgcasbin.candidate_form is 'srf'. The planner expects `estimate`
+/// rows, the count when the query was planned.
 #[pg_extern(stable, parallel_safe, name = "_candidates", support = candidates_support)]
 fn candidates(
     model: &str,
     context: Vec<String>,
     field: i32,
-    request: Vec<Option<String>>,
+    request: JsonB,
     valid_for: &str,
     estimate: i64,
 ) -> Result<SetOfIterator<'static, String>, crate::Error> {
     let _ = estimate;
+    let known = crate::candidates::request_from_json(&request);
     let values = crate::pg::privileged(|| {
         let c = Model::new_from_cached(model)?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
@@ -95,11 +96,11 @@ fn candidates(
             panic!("context lists context, r, p, e and m");
         };
         let ctx = c.context(context, [r, p, e, m])?;
-        let sql = c
-            .candidates(ctx, usize::try_from(field).expect("a field index"))
+        let field = usize::try_from(field).expect("a field index");
+        let sql = crate::candidates::listed_sql(&c, ctx, field, &known)
             .expect("enforce lists only fields it can list");
         let sql = if valid_for == "text" {
-            sql.to_string()
+            sql
         } else {
             format!(
                 "SELECT v FROM ({sql}) candidates(v) WHERE pg_catalog.pg_input_is_valid(v, {})",
@@ -107,7 +108,13 @@ fn candidates(
             )
         };
         Spi::connect(|client| {
-            let args: Vec<DatumWithOid> = request.iter().map(|v| v.as_deref().into()).collect();
+            let args: Vec<DatumWithOid> = known
+                .iter()
+                .map(|k| match k {
+                    Some(crate::candidates::Known::Value(v)) => Some(v.as_str()).into(),
+                    _ => None::<&str>.into(),
+                })
+                .collect();
             client
                 .select(&sql, None, &args)?
                 .map(|row| row.get::<String>(1))

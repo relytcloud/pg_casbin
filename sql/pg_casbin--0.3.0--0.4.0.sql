@@ -25,7 +25,7 @@ CREATE FUNCTION @extschema@."_candidates"(
 	"model" TEXT,
 	"context" TEXT[],
 	"field" INT,
-	"request" TEXT[],
+	"request" jsonb,
 	"valid_for" TEXT,
 	"estimate" bigint
 ) RETURNS SETOF TEXT

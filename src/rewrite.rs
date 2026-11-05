@@ -6,63 +6,18 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::model::{Context, Model, key};
+use crate::model::{Context, Model};
 use crate::pg::{OkOrPgError, Quote, UnwrapOrPgError, is_node, text_const};
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
-use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, IntoDatum, JsonB, PgList};
+use pgrx::{FromDatum, IntoDatum, JsonB, PgList};
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
 static mut PREV_PLANNER_HOOK: pg_sys::planner_hook_type = None;
-
-/// `pgcasbin.candidate_limit`: the most values of a per-row request field that an inlined check
-/// lists for the planner to start from.
-static CANDIDATE_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(1000);
-
-/// `pgcasbin.candidate_form`: how an inlined check lists the values of a per-row request field.
-#[derive(Clone, Copy, PartialEq, pgrx::PostgresGucEnum)]
-enum CandidateForm {
-    /// `field = any(array(<values>))`, which index scans and pg_search take as a key filter;
-    /// the planner assumes 10 values.
-    #[name = c"array"]
-    Array,
-    /// `field in (select from pgcasbin._candidates(...))`, whose row count the planner knows.
-    #[name = c"srf"]
-    Srf,
-}
-
-static CANDIDATE_FORM: GucSetting<CandidateForm> =
-    GucSetting::<CandidateForm>::new(CandidateForm::Array);
-
-pub fn register_gucs() {
-    GucRegistry::define_int_guc(
-        c"pgcasbin.candidate_limit",
-        c"Values of a per-row request field that an inlined enforce lists, at most.",
-        c"When one request field varies per row and the others are known when planning, and at most this many values of it can be allowed, enforce is inlined with a condition that the field is one of them, so the planner can start from the rows they match. 0 disables it.",
-        &CANDIDATE_LIMIT,
-        0,
-        i32::MAX,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_enum_guc(
-        c"pgcasbin.candidate_form",
-        c"How an inlined enforce lists the values of a per-row request field: array or srf.",
-        c"array compares the field with an array, which index scans and pg_search use as a key filter, but whose length the planner guesses as 10. srf joins pgcasbin._candidates(), whose row count the planner knows.",
-        &CANDIDATE_FORM,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-}
-
-thread_local! {
-    /// The parameters bound for the plan being made, if any.
-    static BOUND_PARAMS: Cell<pg_sys::ParamListInfo> = const { Cell::new(null_mut()) };
-}
 
 pub fn register_planner_hook() {
     unsafe {
@@ -79,9 +34,8 @@ unsafe extern "C-unwind" fn planner_hook(
     bound_params: pg_sys::ParamListInfo,
 ) -> *mut pg_sys::PlannedStmt {
     if should_rewrite(parse.cast(), null_mut()) {
-        let outer_params = BOUND_PARAMS.replace(bound_params);
-        let rewritten = rewrite_query(parse, &[]);
-        BOUND_PARAMS.set(outer_params);
+        let rewritten =
+            crate::candidates::with_bound_params(bound_params, || rewrite_query(parse, &[], &[]));
         if rewritten && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
             let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
             debug1!(
@@ -174,15 +128,21 @@ struct ListRte {
 
 struct Rewrite {
     list_rtes: Vec<ListRte>,
+    /// This query and those enclosing it, innermost last.
+    queries: Vec<*mut pg_sys::Query>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
     /// Set when a call was replaced at this level or in its subqueries.
     rewritten: bool,
 }
 
-/// Rewrites query `q`, given the rewritten FROM items of the queries enclosing it; whether it
-/// replaced a call.
-unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[ListRte]) -> bool {
+/// Rewrites query `q`, given the queries enclosing it (innermost last) and their rewritten FROM
+/// items; whether it replaced a call.
+unsafe fn rewrite_query(
+    q: *mut pg_sys::Query,
+    outer: &[ListRte],
+    outer_queries: &[*mut pg_sys::Query],
+) -> bool {
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable);
     let mut list_rtes = rtable
         .iter_ptr()
@@ -204,6 +164,7 @@ unsafe fn rewrite_query(q: *mut pg_sys::Query, outer: &[ListRte]) -> bool {
 
     let mut rewrite = Rewrite {
         list_rtes,
+        queries: outer_queries.iter().copied().chain([q]).collect(),
         sublinks: false,
         rewritten,
     };
@@ -227,11 +188,11 @@ unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> 
     let rewrite = &mut *cx.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
-            rewrite.rewritten |= rewrite_query(node.cast(), &rewrite.list_rtes);
+            rewrite.rewritten |= rewrite_query(node.cast(), &rewrite.list_rtes, &rewrite.queries);
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => {
-            rewrite_enforce(node.cast()).inspect(|_| {
+            rewrite_enforce(node.cast(), &rewrite.queries).inspect(|_| {
                 rewrite.sublinks = true;
                 rewrite.rewritten = true;
             })
@@ -389,8 +350,12 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
 
 /// Replaces pgcasbin.enforce(request, 'model', ...) by the context's decision expression, so the planner
 /// can join it with the rest of the query. A call that cannot be inlined is left as is and runs as
-/// a function call per row, with a NOTICE saying why.
-unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+/// a function call per row, with a NOTICE saying why. `queries` are the call's query and those
+/// enclosing it, innermost last.
+unsafe fn rewrite_enforce(
+    call: *mut pg_sys::FuncExpr,
+    queries: &[*mut pg_sys::Query],
+) -> Option<*mut pg_sys::Node> {
     let Inlinable {
         model,
         ctx,
@@ -428,10 +393,7 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
         depth: 0,
     };
     let expr = substitute(expr, (&raw mut substitution).cast());
-    let candidates = match varying[..] {
-        [field] => candidate_filter(&model, ctx, &fields, field),
-        _ => None,
-    };
+    let candidates = crate::candidates::filter(&model, ctx, &fields, queries);
     // enforce() is false, never NULL, when a request field is NULL.
     let not_null = fields
         .iter()
@@ -454,151 +416,12 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
     ))
 }
 
-/// When request field `field` alone varies per row, the others are known when planning, and at
-/// most `pgcasbin.candidate_limit` values of it can be allowed: `field = any(array(<those
-/// values>))`, listed from the rules when the query runs, so that it holds whatever rules that
-/// sees. The check still decides; this lets the planner start from the few rows it can match
-/// instead of checking rows until it finds them.
-unsafe fn candidate_filter(
-    model: &Model,
-    ctx: Context,
-    fields: &[*mut pg_sys::Node],
-    field: usize,
-) -> Option<*mut pg_sys::Node> {
-    let limit = i64::from(CANDIDATE_LIMIT.get());
-    if limit == 0 || !pg_sys::ActiveSnapshotSet() {
-        return None;
-    }
-    let sql = model.candidates(ctx, field)?;
-    let values = fields
-        .iter()
-        .enumerate()
-        .map(|(i, &e)| {
-            if i == field {
-                Some(None)
-            } else {
-                known_text(e).map(Some)
-            }
-        })
-        .collect::<Option<Vec<Option<String>>>>()?;
-    let count = crate::pg::privileged(|| {
-        Spi::connect(|client| {
-            let args: Vec<_> = values.iter().map(|v| v.as_deref().into()).collect();
-            client
-                .select(
-                    &format!(
-                        "SELECT count(*) FROM ({sql} LIMIT {}) candidates",
-                        limit + 1
-                    ),
-                    Some(1),
-                    &args,
-                )?
-                .first()
-                .get_one::<i64>()
-        })
-    })
-    .unwrap_or_pg_error()
-    .unwrap_or_default();
-    if count > limit {
-        return None;
-    }
-    // A field cast to text, such as an integer key, is compared in its own type, so that an index
-    // or an index-aware scan on it applies; values not of that type cannot match it.
-    let target = fields[field];
-    let (column, type_oid) = match (*target).type_ {
-        NodeTag::T_CoerceViaIO => {
-            let arg = (*target.cast::<pg_sys::CoerceViaIO>())
-                .arg
-                .cast::<pg_sys::Node>();
-            (arg, pg_sys::exprType(arg))
-        }
-        _ => (target, pg_sys::TEXTOID),
-    };
-    let n = fields.len() + 1;
-    let t = CStr::from_ptr(pg_sys::format_type_be(type_oid)).to_string_lossy();
-    let filter = match (CANDIDATE_FORM.get(), type_oid == pg_sys::TEXTOID) {
-        (CandidateForm::Array, true) => format!("SELECT ${n} = ANY (ARRAY({sql}))"),
-        (CandidateForm::Array, false) => format!(
-            "SELECT ${n} = ANY (ARRAY(SELECT v::{t} FROM ({sql}) candidates(v) \
-             WHERE pg_catalog.pg_input_is_valid(v, {})))",
-            t.quoted()
-        ),
-        (CandidateForm::Srf, _) => {
-            let context = [("r", ctx.r), ("p", ctx.p), ("e", ctx.e), ("m", ctx.m)]
-                .into_iter()
-                .map(|(sec, i)| key(sec, i).quoted())
-                .join(", ");
-            let request = (1..n)
-                .map(|i| {
-                    if i == field + 1 {
-                        "NULL".to_owned()
-                    } else {
-                        format!("${i}")
-                    }
-                })
-                .join(", ");
-            format!(
-                "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}._candidates({}, ARRAY['', {context}], \
-                 {field}, ARRAY[{request}]::text[], {}, {count}) candidates(v))",
-                model.name.quoted(),
-                t.quoted()
-            )
-        }
-    };
-    let mut types = vec![pg_sys::TEXTOID; fields.len()];
-    types.push(type_oid);
-    let expr = parse_select(&filter, &types)[0];
-    let (_, mut owner) = crate::model::model_relid_and_owner();
-    check_as_owner(expr, (&raw mut owner).cast());
-    let elems: Vec<_> = fields.iter().copied().chain([column]).collect();
-    let mut substitution = Substitution {
-        elems: &elems,
-        depth: 0,
-    };
-    Some(substitute(expr, (&raw mut substitution).cast()))
-}
-
-/// The value of request field `e` when known at planning: a text constant, or a parameter bound
-/// as a constant for this plan.
-unsafe fn known_text(e: *mut pg_sys::Node) -> Option<String> {
-    let (value, isnull) = match (*e).type_ {
-        NodeTag::T_Const => {
-            let c = e.cast::<pg_sys::Const>();
-            if (*c).consttype != pg_sys::TEXTOID {
-                return None;
-            }
-            ((*c).constvalue, (*c).constisnull)
-        }
-        NodeTag::T_Param => {
-            let p = e.cast::<pg_sys::Param>();
-            let params = BOUND_PARAMS.get();
-            if (*p).paramkind != pg_sys::ParamKind::PARAM_EXTERN
-                || params.is_null()
-                || !(1..=(*params).numParams).contains(&(*p).paramid)
-            {
-                return None;
-            }
-            let mut workspace = pg_sys::ParamExternData::default();
-            let param = match (*params).paramFetch {
-                Some(fetch) => fetch(params, (*p).paramid, false, &mut workspace),
-                None => (*params).params.as_mut_ptr().add((*p).paramid as usize - 1),
-            };
-            if param.is_null()
-                || (*param).ptype != pg_sys::TEXTOID
-                || u32::from((*param).pflags) & pg_sys::PARAM_FLAG_CONST == 0
-            {
-                return None;
-            }
-            ((*param).value, (*param).isnull)
-        }
-        _ => return None,
-    };
-    String::from_datum(value, isnull)
-}
-
 /// Rule tables read by the inserted subqueries are checked as the extension owner, as
 /// pgcasbin.enforce() itself reads them.
-unsafe extern "C-unwind" fn check_as_owner(node: *mut pg_sys::Node, owner: *mut c_void) -> bool {
+pub(crate) unsafe extern "C-unwind" fn check_as_owner(
+    node: *mut pg_sys::Node,
+    owner: *mut c_void,
+) -> bool {
     node.as_ref().is_some_and(|n| match n.type_ {
         NodeTag::T_Query => {
             let q = node.cast::<pg_sys::Query>();
@@ -611,15 +434,15 @@ unsafe extern "C-unwind" fn check_as_owner(node: *mut pg_sys::Node, owner: *mut 
     })
 }
 
-struct Substitution<'a> {
-    elems: &'a [*mut pg_sys::Node],
-    depth: u32,
+pub(crate) struct Substitution<'a> {
+    pub elems: &'a [*mut pg_sys::Node],
+    pub depth: u32,
 }
 
 /// Replaces parameters $1..$n by the request expressions, adjusting their outer references
 /// for the subquery level they land in.
 #[pg_guard]
-unsafe extern "C-unwind" fn substitute(
+pub(crate) unsafe extern "C-unwind" fn substitute(
     node: *mut pg_sys::Node,
     cx: *mut c_void,
 ) -> *mut pg_sys::Node {
@@ -783,7 +606,7 @@ unsafe fn parse_query(sql: &str, types: &[Oid]) -> *mut pg_sys::Query {
 }
 
 /// The target list expressions of `sql`, a SELECT with parameters of `types`.
-unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
+pub(crate) unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
     PgList::<pg_sys::TargetEntry>::from_pg((*parse_query(sql, types)).targetList)
         .iter_ptr()
         .map(|entry| (*entry).expr.cast())

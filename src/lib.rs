@@ -13,6 +13,7 @@ use pgrx::prelude::*;
 
 #[cfg(feature = "pg_bench")]
 mod bench;
+mod candidates;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential_test;
@@ -31,7 +32,7 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     model::register_gucs();
-    rewrite::register_gucs();
+    candidates::register_gucs();
     model::register_relcache_callback();
     rewrite::register_syscache_callback();
     rewrite::register_planner_hook();
