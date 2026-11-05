@@ -17,7 +17,8 @@ use std::rc::Rc;
 
 /// Keeps role closures and subject levels current after a statement on the rule table of the
 /// model and rule type the trigger's arguments name. Changes are read from the transition tables,
-/// of an UPDATE only the rows whose fields changed; TRUNCATE has none and rebuilds the model.
+/// of an UPDATE only the rows whose fields changed; TRUNCATE has none and rebuilds what the rule
+/// type's rules derive.
 // Named with a leading underscore like pg_casbin's other internal functions; pg_trigger has no
 // name option.
 #[pg_trigger(
@@ -51,9 +52,15 @@ fn rule_changed<'a>(
         .flatten()
         .map(String::as_str)
         .collect();
+    let truncated = Changes {
+        ptypes: &[ptype],
+        tables: &[],
+        new_rows: None,
+        old_rows: None,
+    };
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
-            return refresh(client, model, None);
+            return refresh(client, model, Some(truncated));
         }
         unsafe {
             pg_sys::SPI_register_trigger_data(
@@ -83,8 +90,8 @@ fn rule_changed<'a>(
     Ok(None)
 }
 
-/// What a statement on rule tables changed: the rule types, its transition tables, and of those
-/// the ones of new and of old rows.
+/// What a statement on rule tables changed: the rule types, its transition tables (none for
+/// TRUNCATE), and of those the ones of new and of old rows.
 #[derive(Clone, Copy)]
 pub(crate) struct Changes<'a> {
     ptypes: &'a [&'a str],
@@ -94,7 +101,8 @@ pub(crate) struct Changes<'a> {
 }
 
 /// Brings `model`'s role closures and subject levels up to date and notifies listeners. Only the
-/// closure rows `changed` can affect are recomputed; None rebuilds everything.
+/// closure rows `changed` can affect are recomputed; changes without transition tables rebuild
+/// the closures of their rule types, and None rebuilds everything.
 pub(crate) fn refresh(
     client: &mut SpiClient,
     model: &str,
@@ -107,12 +115,21 @@ pub(crate) fn refresh(
     for gtype in c
         .role_types()
         .map(|(gtype, _)| gtype)
-        .filter(|gtype| changed.is_none_or(|c| c.ptypes.contains(&gtype.as_str())))
+        .filter(|gtype| {
+            changed.is_none_or(|ch| {
+                // A truncated policy table leaves self rows of its values to drop.
+                let truncated_values = ch.tables.is_empty()
+                    && c.reflexive_columns(gtype)
+                        .iter()
+                        .any(|(ptype, _)| ch.ptypes.contains(&ptype.as_str()));
+                ch.ptypes.contains(&gtype.as_str()) || truncated_values
+            })
+        })
         .inspect(|gtype| {
             g_changed |= gtype == "g";
         })
     {
-        let tables = changed.map(|c| c.tables);
+        let tables = changed.map(|c| c.tables).filter(|t| !t.is_empty());
         let rebuild = lock_closure(client, &c, &gtype, tables)?;
         match tables.filter(|_| !rebuild) {
             Some(tables) => {

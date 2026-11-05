@@ -110,6 +110,26 @@ mod tests {
         assert_closure_matches_rebuild("notes", "updates");
     }
 
+    /// TRUNCATE rebuilds the closure of its own role definition only.
+    #[pg_test]
+    fn truncate_rebuilds_its_role_definition() {
+        setup(
+            "trunc",
+            RBAC_RESOURCES,
+            "p, reader, data, read\ng, alice, reader\ng2, d1, data",
+        );
+        let g_writes = || closure_writes("trunc")[0].clone();
+        let before = g_writes();
+        Spi::run("truncate pgcasbin.rule_trunc__g2").unwrap();
+        assert_eq!(g_writes(), before);
+        assert!(!pg_enforce("trunc", &["alice", "d1", "read"]));
+        assert!(pg_enforce("trunc", &["alice", "data", "read"]));
+        assert_closure_matches_rebuild("trunc", "truncate g2");
+        // Truncating rules drops the self rows of their values with them.
+        Spi::run("truncate pgcasbin.rule_trunc__p").unwrap();
+        assert_closure_matches_rebuild("trunc", "truncate p");
+    }
+
     /// The closures the change triggers maintain must equal a full rebuild.
     fn assert_closure_matches_rebuild(model: &str, step: &str) {
         let maintained = closure_rows(model);
