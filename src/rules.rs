@@ -27,7 +27,7 @@ fn has_link(
     let allowed = Spi::connect(|client| {
         client
             .select(
-                m.has_link_sql(gtype).as_str(),
+                m.has_link_query(gtype).as_str(),
                 None,
                 &[member.into(), role.into(), dom.into(), wildcard.into()],
             )?

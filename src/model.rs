@@ -209,11 +209,11 @@ pub struct Matcher {
     /// False when it reads fields of two request or two policy definitions, which no context
     /// binds.
     pub bindable: bool,
-    /// `compile_check_sql()` by effect, the policy definition whose rules it evaluates (see
+    /// `compile_check_query()` by effect, the policy definition whose rules it evaluates (see
     /// `rules`) and the request fields varying per row, compiled on first use; run by
     /// `enforce()` and inlined by the planner hook.
     pub checks: RefCell<Checks>,
-    /// `compile_candidates_sql()` by effect, the policy definition whose rules it evaluates and
+    /// `compile_candidates_query()` by effect, the policy definition whose rules it evaluates and
     /// the request field, compiled on first use; None where they cannot be listed.
     pub candidates: RefCell<Candidates>,
 }
@@ -470,7 +470,7 @@ impl Model {
             return Ok(sql.clone());
         }
         let sql: Rc<str> = self
-            .compile_check_sql(matcher, effect, rules, varying_rindex_bitmap)?
+            .compile_check_query(matcher, effect, rules, varying_rindex_bitmap)?
             .into();
         matcher.checks.borrow_mut().insert(key, sql.clone());
         Ok(sql)
@@ -568,7 +568,7 @@ impl Model {
     }
 
     /// The values request field `field` may take to be allowed in context `ctx`, given the other
-    /// fields as $1..$n (see `compile_candidates_sql`); None if they cannot be listed.
+    /// fields as $1..$n (see `compile_candidates_query`); None if they cannot be listed.
     pub fn candidates(&self, ctx: Context, field: usize) -> Option<Rc<str>> {
         let m = &self.matchers[usize::from(ctx.m)];
         let (effect, rules) = (self.effects[usize::from(ctx.e)], m.rules(ctx.p));
@@ -577,7 +577,7 @@ impl Model {
             return sql.clone();
         }
         let sql = self
-            .compile_candidates_sql(m, effect, rules, field)
+            .compile_candidates_query(m, effect, rules, field)
             .expect("a bindable matcher compiles")
             .map(Rc::from);
         m.candidates.borrow_mut().insert(key, sql.clone());
@@ -594,7 +594,7 @@ impl Model {
         }
         let m = Spi::connect(|client| -> Result<Option<Model>, crate::Error> {
             #[allow(deprecated)]
-            let t = client.select(&stored_model_sql(""), Some(1), &[name.into()])?;
+            let t = client.select(&stored_model_query(""), Some(1), &[name.into()])?;
             if t.is_empty() {
                 return Ok(None);
             }
@@ -733,14 +733,14 @@ impl fmt::Display for Model {
     since = "0.4.0",
     note = "remove in 1.0.0 with upgrades from before 0.4.0; read `options` directly"
 )]
-fn stored_model_sql(locking: &str) -> String {
+fn stored_model_query(locking: &str) -> String {
     let option = |key: &str| {
         format!("(coalesce(to_jsonb(m)->'options', to_jsonb(m)->'compiled')->>'{key}')")
     };
     format!(
-        "SELECT m.conf, {}::int, {} FROM {EXTSCHEMA}.model m WHERE m.name = $1 {locking}",
-        option("max_hierarchy_level"),
-        option("role_domain_wildcard"),
+        "SELECT m.conf, {level}::int, {wildcard} FROM {EXTSCHEMA}.model m WHERE m.name = $1 {locking}",
+        level = option("max_hierarchy_level"),
+        wildcard = option("role_domain_wildcard"),
     )
 }
 
@@ -900,8 +900,8 @@ fn create_model(
             .len();
         (inserted > 0).ok_or_else(|| crate::Error::ModelExists(model.to_owned()))?;
         for sql in c
-            .create_sql_iter()
-            .chain(c.create_suggested_index_sql_iter())
+            .create_stmt_iter()
+            .chain(c.create_suggested_index_stmt_iter())
         {
             client.update(sql.as_str(), None, &[])?;
         }
@@ -912,19 +912,20 @@ fn create_model(
     Ok(())
 }
 
-/// Makes DROP EXTENSION drop model `name`'s tables and views and pgcasbin.rule. They are not members of the extension, so pg_dump
-/// dumps them, without this dependency, which refresh_model adds back.
+/// Makes DROP EXTENSION drop model `name`'s tables and views and pgcasbin.rule. They are not
+/// members of the extension, so pg_dump dumps them, without this dependency, which refresh_model
+/// adds back.
 fn depend_on_extension(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
     let relations = client
         .select(
             &format!(
-                "SELECT r.oid FROM ({} UNION ALL SELECT pg_catalog.to_regclass($1)
+                "SELECT r.oid FROM ({tables} UNION ALL SELECT pg_catalog.to_regclass($1)
                     UNION ALL SELECT pg_catalog.to_regclass('{EXTSCHEMA}.rule')) r(oid)
                 WHERE r.oid IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_depend d
                     WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = r.oid
                     AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass)",
-                Model::tables_sql(name, "oid::pg_catalog.regclass")
+                tables = Model::tables_query(name, "oid::pg_catalog.regclass")
             ),
             None,
             &[format!("{EXTSCHEMA}.rule_{name}").into()],
@@ -963,7 +964,7 @@ fn create_rule_view(client: &mut SpiClient) -> Result<(), crate::Error> {
         )?
         .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
         .collect::<Result<Vec<_>, _>>()?;
-    client.update(&Model::create_rule_view_sql(&models), None, &[])?;
+    client.update(&Model::create_rule_view_stmt(&models), None, &[])?;
     Ok(())
 }
 
@@ -988,7 +989,7 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
         )?;
         let tables = client
             .select(
-                &Model::tables_sql(model, "oid::pg_catalog.regclass::text"),
+                &Model::tables_query(model, "oid::pg_catalog.regclass::text"),
                 None,
                 &[],
             )?
@@ -1011,7 +1012,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         #[allow(deprecated)]
-        let stored = client.update(&stored_model_sql("FOR UPDATE"), Some(1), &[model.into()])?;
+        let stored = client.update(&stored_model_query("FOR UPDATE"), Some(1), &[model.into()])?;
         if stored.is_empty() {
             return Err(crate::Error::ModelNotFound(model.to_owned()));
         }
@@ -1028,7 +1029,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
         })?;
         MODELS.with(|ms| ms.borrow_mut().remove(model));
         let drops = client
-            .select(c.drop_index_sql().as_str(), None, &[])?
+            .select(c.drop_suggested_index_stmts_query().as_str(), None, &[])?
             .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
             .collect::<Result<Vec<_>, _>>()?;
         // A model's tables are its own, not members of the extension, also when an upgrade script
@@ -1043,7 +1044,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                 (false, pg_sys::InvalidOid),
                 || {
                     // Adds those an older pg_casbin did not create.
-                    for (table, sql) in c.create_materialized_table_sql_iter() {
+                    for (table, sql) in c.create_materialized_table_stmt_iter() {
                         let missing = client
                             .select(
                                 "SELECT pg_catalog.to_regclass($1) IS NULL",
@@ -1057,10 +1058,13 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                             client.update(sql.as_str(), None, &[])?;
                         }
                     }
-                    for sql in drops.into_iter().chain(c.create_suggested_index_sql_iter()) {
+                    for sql in drops
+                        .into_iter()
+                        .chain(c.create_suggested_index_stmt_iter())
+                    {
                         client.update(sql.as_str(), None, &[])?;
                     }
-                    client.update(&c.create_view_sql(), None, &[])?;
+                    client.update(&c.create_view_stmt(), None, &[])?;
                     create_rule_view(client)?;
                     depend_on_extension(client, model)
                 },
@@ -1177,7 +1181,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             "{check_sql}"
         );
         assert!(check_sql.contains("pgcasbin.rule_test__p"), "{check_sql}");
-        let ddl: Vec<String> = c.create_suggested_index_sql_iter().collect();
+        let ddl: Vec<String> = c.create_suggested_index_stmt_iter().collect();
         for stmt in [
             r#"CREATE INDEX rule_test__p_casbin1 ON pgcasbin.rule_test__p ("tenant", "act", "sub")"#,
             r#"CREATE INDEX rule_test__p_casbin2 ON pgcasbin.rule_test__p ("act", "tenant", "sub")"#,
@@ -1624,7 +1628,7 @@ m5 = r.sub == \"p3_admin\"
             ],
             "m3 in contexts with p, p2, p3 and e, e2"
         );
-        let ddl: Vec<String> = m.create_suggested_index_sql_iter().collect();
+        let ddl: Vec<String> = m.create_suggested_index_stmt_iter().collect();
         for stmt in [
             r#"CREATE INDEX rule_test__p_casbin1 ON pgcasbin.rule_test__p ("obj", "sub", "act")"#,
             r#"CREATE INDEX rule_test__p2_casbin1 ON pgcasbin.rule_test__p2 ("obj", "sub")"#,

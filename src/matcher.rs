@@ -74,7 +74,7 @@ fn enforce(
 ///
 /// The values that request field `field` (from 0) may take to be allowed in enforce context
 /// `context` (`[context, r, p, e, m]` as enforce takes them), listed from the rules (see
-/// `compile_candidates_sql`), given the other fields in `request`: a string for a value, an array
+/// `compile_candidates_query`), given the other fields in `request`: a string for a value, an array
 /// for one of a few values. With `valid_for` other than 'text', only those valid as that type.
 /// Inlined enforce reads it when pgcasbin.candidate_form is 'srf'. The planner expects `estimate`
 /// rows, the count when the query was planned.
@@ -104,8 +104,8 @@ fn candidates(
             sql
         } else {
             format!(
-                "SELECT v FROM ({sql}) candidates(v) WHERE pg_catalog.pg_input_is_valid(v, {})",
-                valid_for.quoted()
+                "SELECT v FROM ({sql}) candidates(v) WHERE pg_catalog.pg_input_is_valid(v, {type_name})",
+                type_name = valid_for.quoted()
             )
         };
         Spi::connect(|client| {
@@ -357,7 +357,7 @@ impl Bound<'_> {
     /// Role call `f` as conditions on the closure rows `alias` of its role definition, whose
     /// reflexive rows (depth 0) hold in every domain; without the condition on argument `omit`
     /// (0 for the member, 1 for the role), if given.
-    fn closure_row_sql(
+    fn closure_row_filter(
         &self,
         f: &FnCallExpr,
         alias: &str,
@@ -375,8 +375,8 @@ impl Bound<'_> {
             let d = f.args[2].deparse(self)?.into_text()?;
             conds.push(match self.model.wildcard(f.name.as_str()) {
                 Some(w) => format!(
-                    "({alias}.depth = 0 or {alias}.dom in ({d}, {}))",
-                    w.quoted()
+                    "({alias}.depth = 0 or {alias}.dom in ({d}, {wildcard}))",
+                    wildcard = w.quoted()
                 ),
                 None => format!("({alias}.depth = 0 or {alias}.dom = {d})"),
             });
@@ -491,8 +491,8 @@ impl Deparse for FnCallExpr {
             }
             let (member, role) = (text_arg(0)?, text_arg(1)?);
             let dom = if arity == 3 { Some(text_arg(2)?) } else { None };
-            let closure = m.model.closure_leaf_name(g);
-            let dom = match (dom, m.model.wildcard(g)) {
+            let closure_table = m.model.closure_table(g);
+            let dom_filter = match (dom, m.model.wildcard(g)) {
                 (Some(d), Some(w)) => format!(" and c.dom in ({d}, {})", w.quoted()),
                 (Some(d), None) => format!(" and c.dom = {d}"),
                 (None, _) => String::new(),
@@ -503,13 +503,13 @@ impl Deparse for FnCallExpr {
             // they probe the rule indexes, where an IN join could scan every rule of the other fields.
             let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
                 (false, true) => format!(
-                    "({role} = any (array(select {member} union all select c.role from {closure} c where c.member = {member}{dom})))"
+                    "({role} = any (array(select {member} union all select c.role from {closure_table} c where c.member = {member}{dom_filter})))"
                 ),
                 (true, false) => format!(
-                    "({member} = any (array(select {role} union all select c.member from {closure} c where c.role = {role}{dom})))"
+                    "({member} = any (array(select {role} union all select c.member from {closure_table} c where c.role = {role}{dom_filter})))"
                 ),
                 _ => format!(
-                    "({member} = {role} or exists (select 1 from {closure} c where c.member = {member} and c.role = {role}{dom}))"
+                    "({member} = {role} or exists (select 1 from {closure_table} c where c.member = {member} and c.role = {role}{dom_filter}))"
                 ),
             };
             return Ok(Sql::new(sql, Ty::Bool));
@@ -644,7 +644,7 @@ impl Model {
     /// The rules of policy definition `rules` as FROM item `p`(id, v0, v1, ...), its fields by
     /// position. Without rules, casbin-go evaluates the matcher once against an empty rule, as it
     /// does when there are no rules: a single all-empty allow rule.
-    fn rules_sql(&self, rules: Option<u8>) -> String {
+    fn rules_from_item(&self, rules: Option<u8>) -> String {
         let Some(rules) = rules else {
             return "(select null::bigint) p(id)".into();
         };
@@ -655,12 +655,12 @@ impl Model {
             .map(|f| if f == "eft" { "'allow'" } else { "''" })
             .join(", ");
         let columns = self
-            .columns(&ptype)
+            .field_columns(&ptype)
             .iter()
             .enumerate()
             .map(|(i, c)| format!("{c} as v{i}"))
             .join(", ");
-        let p = self.rule_leaf_name(&ptype);
+        let p = self.rule_table(&ptype);
         format!(
             "(select id, {columns} from {p} union all select null, {empty} where not exists (select 1 from {p})) p"
         )
@@ -668,11 +668,11 @@ impl Model {
 
     /// `select v from ...`: values of request field `field` that matcher `m` with `effect` may
     /// allow over the rules of policy definition `rules`, given the other request fields as
-    /// $1..$n: a superset of the values `compile_check_sql` allows, possibly with duplicates.
+    /// $1..$n: a superset of the values `compile_check_query` allows, possibly with duplicates.
     /// None if they cannot be listed from the rules: when the field is read other than by a
     /// top-level role call or equality with a rule field, or the effect allows requests that no
     /// rule matches.
-    pub(crate) fn compile_candidates_sql(
+    pub(crate) fn compile_candidates_query(
         &self,
         m: &Matcher,
         effect: Effect,
@@ -705,8 +705,8 @@ impl Model {
                         return Ok(None);
                     }
                     value = Some(format!("c.{}", ["member", "role"][arg]));
-                    join = format!(", {} c", self.closure_leaf_name(f.name.as_str()));
-                    terms.push(bound.closure_row_sql(f, "c", Some(arg))?);
+                    join = format!(", {} c", self.closure_table(f.name.as_str()));
+                    terms.push(bound.closure_row_filter(f, "c", Some(arg))?);
                 }
             } else if let Some((l, r)) = equality(term)
                 && let (Some(Operand::R(i)), Some(o @ Operand::P(_)))
@@ -732,9 +732,9 @@ impl Model {
         }
         terms.push("true".into());
         Ok(Some(format!(
-            "select {value} from {}{join} where {}",
-            self.rules_sql(rules),
-            terms.join(" and ")
+            "select {value} from {rules}{join} where {conds}",
+            rules = self.rules_from_item(rules),
+            conds = terms.join(" and ")
         )))
     }
 
@@ -742,7 +742,7 @@ impl Model {
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
     /// the planner hook inlines in its place. Bit i of `varying_rindex_bitmap` marks request field
     /// i as varying per row of the enclosing query; fields from 8 on are compiled as fixed.
-    pub(crate) fn compile_check_sql(
+    pub(crate) fn compile_check_query(
         &self,
         m: &Matcher,
         effect: Effect,
@@ -765,11 +765,8 @@ impl Model {
                     if varying_rindex_bitmap.checked_shr(i as u32).unwrap_or(0) & 1 == 1 =>
                 {
                     let alias = format!("c{}", joins.len() + 1);
-                    joins.push(format!(
-                        ", {} {alias}",
-                        self.closure_leaf_name(f.name.as_str())
-                    ));
-                    bound.closure_row_sql(f, &alias, None)
+                    joins.push(format!(", {} {alias}", self.closure_table(f.name.as_str())));
+                    bound.closure_row_filter(f, &alias, None)
                 }
                 _ => term.deparse(&bound)?.into_bool(),
             })
@@ -777,7 +774,7 @@ impl Model {
         let matched = format!("({})", terms.join(" and "));
         let no_fields = vec![];
         let policy = rules.map_or(&no_fields, |p| &self.policies[usize::from(p)]);
-        let rows = format!("{}{}", self.rules_sql(rules), joins.concat());
+        let rows = format!("{}{}", self.rules_from_item(rules), joins.concat());
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
         let column = |name: &str| {
@@ -788,8 +785,8 @@ impl Model {
         };
         let exists_matching = |eft_value: &str| match column("eft") {
             Some(e) => format!(
-                "exists (select 1 from {rows} where {e} = {} and {matched})",
-                eft_value.quoted()
+                "exists (select 1 from {rows} where {e} = {eft_value} and {matched})",
+                eft_value = eft_value.quoted()
             ),
             None => format!("exists (select 1 from {rows} where {matched})"),
         };
@@ -798,9 +795,9 @@ impl Model {
             (Effect::DenyOverride, None) => "true".into(),
             (Effect::AllowAndNotDeny, Some(_)) => {
                 format!(
-                    "{} and not {}",
-                    exists_matching("allow"),
-                    exists_matching("deny")
+                    "{allowed} and not {denied}",
+                    allowed = exists_matching("allow"),
+                    denied = exists_matching("deny")
                 )
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
@@ -809,19 +806,19 @@ impl Model {
                     keys.push(format!("nullif({pr}, '')::int nulls last"));
                 }
                 if effect == Effect::SubjectPriority {
-                    let dom = column("dom").unwrap_or_else(|| "''".into());
+                    let policy_dom = column("dom").unwrap_or_else(|| "''".into());
                     keys.push(format!(
-                        "coalesce((select l.level from {} l \
-                         where {} = {dom} and l.name = p.v0), 0) desc",
-                        self.subject_level_table_name(),
-                        self.dom_sql("g", "l")
+                        "coalesce((select l.level from {subject_levels} l \
+                         where {level_dom} = {policy_dom} and l.name = p.v0), 0) desc",
+                        subject_levels = self.subject_level_table(),
+                        level_dom = self.dom_column("g", "l")
                     ));
                 }
                 keys.push("p.id".into());
                 format!(
                     "coalesce((select {eft} = 'allow' from {rows} where {eft} in ('allow', 'deny') \
-                     and {matched} order by {} limit 1), false)",
-                    keys.join(", ")
+                     and {matched} order by {order} limit 1), false)",
+                    order = keys.join(", ")
                 )
             }
             _ => exists_matching("allow"),

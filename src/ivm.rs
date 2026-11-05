@@ -41,12 +41,12 @@ fn rule_changed<'a>(
                 trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData
             );
         }
-        let changed = tables
+        let changed_rows = tables
             .iter()
             .map(|t| format!("SELECT 1 FROM {t}"))
             .join(" UNION ALL ");
         let changed = client
-            .select(&format!("SELECT EXISTS ({changed})"), Some(1), &[])?
+            .select(&format!("SELECT EXISTS ({changed_rows})"), Some(1), &[])?
             .first()
             .get_one::<bool>()?
             .unwrap_or_default();
@@ -98,12 +98,12 @@ pub(crate) fn refresh(
         match tables.filter(|_| !rebuild) {
             Some(tables) => {
                 let update = c.ivm_plan(client, "update", &gtype, tables, &[], || {
-                    c.closure_update_sql(&gtype, tables)
+                    c.closure_update_stmt(&gtype, tables)
                 })?;
                 client.update(&*update, None, &[])?;
             }
             None => {
-                for sql in c.closure_rebuild_sql_iter(&gtype) {
+                for sql in c.closure_rebuild_stmt_iter(&gtype) {
                     client.update(sql.as_str(), None, &[])?;
                 }
             }
@@ -122,17 +122,17 @@ pub(crate) fn refresh(
             if changed_columns.is_empty() {
                 continue;
             }
-            let values = |table: &str| {
+            let values_query = |table: &str| {
                 changed_columns
                     .iter()
-                    .map(|(ptype, j)| format!("SELECT {} FROM {table}", c.columns(ptype)[*j]))
+                    .map(|(ptype, j)| format!("SELECT {} FROM {table}", c.field_columns(ptype)[*j]))
                     .join(" UNION ")
             };
             let kind = |what: &str| format!("{what} {}", changes.ptypes.join(","));
             if let Some(new_rows) = changes.new_rows {
                 let insert =
                     c.ivm_plan(client, &kind("reflexive"), &gtype, &[new_rows], &[], || {
-                        c.reflexive_insert_sql(&gtype, &values(new_rows))
+                        c.reflexive_insert_stmt(&gtype, &values_query(new_rows))
                     })?;
                 client.update(&*insert, None, &[])?;
             }
@@ -141,7 +141,8 @@ pub(crate) fn refresh(
             let fixed_snapshot =
                 unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
             if let Some(old_rows) = changes.old_rows.filter(|_| !fixed_snapshot) {
-                let [lock, delete] = c.reflexive_delete_sql(&gtype, &values(old_rows), &columns);
+                let [lock, delete] =
+                    c.reflexive_delete_stmts(&gtype, &values_query(old_rows), &columns);
                 for (what, sql) in [("reflexive lock", lock), ("reflexive delete", delete)] {
                     let plan = c.ivm_plan(client, &kind(what), &gtype, &[old_rows], &[], || sql)?;
                     client.update(&*plan, None, &[])?;
@@ -150,7 +151,7 @@ pub(crate) fn refresh(
         }
     }
     if g_changed && c.effects.contains(&Effect::SubjectPriority) {
-        for sql in c.subject_levels_sql_iter() {
+        for sql in c.subject_levels_stmt_iter() {
             client.update(sql.as_str(), None, &[])?;
         }
     }
@@ -192,7 +193,7 @@ fn lock_closure(
         .select(
             "SELECT $1::pg_catalog.regclass::pg_catalog.oid",
             Some(1),
-            &[c.closure_leaf_name(gtype).as_str().into()],
+            &[c.closure_table(gtype).as_str().into()],
         )?
         .first()
         .get_one::<pg_sys::Oid>()?
@@ -213,12 +214,12 @@ fn lock_closure(
         return Ok(true);
     };
     if let Some(wildcard) = c.wildcard(gtype) {
-        let changed = tables
+        let wildcard_links = tables
             .iter()
             .map(|t| format!("SELECT 1 FROM {t} WHERE dom = {}", wildcard.quoted()))
             .join(" UNION ALL ");
         let wildcard_changed = client
-            .select(&format!("SELECT EXISTS ({changed})"), Some(1), &[])?
+            .select(&format!("SELECT EXISTS ({wildcard_links})"), Some(1), &[])?
             .first()
             .get_one::<bool>()?
             .unwrap_or_default();
@@ -244,7 +245,7 @@ fn lock_closure(
         gtype,
         tables,
         &[PgOid::from(pg_sys::INT8OID)],
-        || c.lock_nodes_sql(gtype, tables, fixed_snapshot),
+        || c.lock_nodes_stmt(gtype, tables, fixed_snapshot),
     )?;
     let mut lock_round = |limit: i64| -> Result<(i64, Option<String>), Error> {
         let row = client.update(&*round, Some(1), &[limit.into()])?;
@@ -276,7 +277,7 @@ fn lock_closure(
 impl Model {
     /// The column list and the values of a row of role definition `gtype`'s closure: member, role
     /// and depth as `values` gives them, and the domain `dom` if the closure has one.
-    fn closure_row(&self, gtype: &str, values: &str, dom: &str) -> (&'static str, String) {
+    fn closure_insert_row(&self, gtype: &str, values: &str, dom: &str) -> (&'static str, String) {
         if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
             ("member, role, depth, dom", format!("{values}, {dom}"))
         } else {
@@ -308,62 +309,62 @@ impl Model {
 
     /// Creates the model's materialized tables, as (table, statement): per role definition, its
     /// closure and its lockable nodes, and the subject levels of a subjectPriority model.
-    pub fn create_materialized_table_sql_iter(&self) -> impl Iterator<Item = (String, String)> {
+    pub fn create_materialized_table_stmt_iter(&self) -> impl Iterator<Item = (String, String)> {
         gen move {
             for (gtype, role) in self.role_types() {
-                let (closure_leaf, node_leaf) =
-                    (self.closure_leaf_name(&gtype), self.node_leaf_name(&gtype));
-                let dom = if role.has_domain() {
+                let (closure_table, node_table) =
+                    (self.closure_table(&gtype), self.node_table(&gtype));
+                let dom_def = if role.has_domain() {
                     "dom text NOT NULL,"
                 } else {
                     ""
                 };
                 // Reflexive rows (depth 0) hold in every domain; they are stored in domain ''.
                 yield (
-                    closure_leaf.clone(),
+                    closure_table.clone(),
                     format!(
-                        "CREATE TABLE {closure_leaf} (
+                        "CREATE TABLE {closure_table} (
                         member text NOT NULL,
                         role text NOT NULL,
-                        {dom}
+                        {dom_def}
                         depth int NOT NULL CHECK (depth >= 0),
-                        PRIMARY KEY ({})
+                        PRIMARY KEY ({closure_key})
                     )",
-                        self.closure_key(&gtype)
+                        closure_key = self.closure_key_columns(&gtype)
                     ),
                 );
-                let key = if role.has_domain() {
+                let node_key = if role.has_domain() {
                     "dom, member"
                 } else {
                     "member"
                 };
                 yield (
-                    node_leaf.clone(),
+                    node_table.clone(),
                     format!(
-                        "CREATE TABLE {node_leaf} (
-                        {dom}
+                        "CREATE TABLE {node_table} (
+                        {dom_def}
                         member text NOT NULL,
-                        PRIMARY KEY ({key})
+                        PRIMARY KEY ({node_key})
                     )"
                     ),
                 );
             }
             if self.effects.contains(&Effect::SubjectPriority) {
-                let dom = self.dom_sql("g", "g");
-                let (dom, key) = if dom == "g.dom" {
+                let has_domain = self.role("g").is_some_and(RoleDefinition::has_domain);
+                let (dom_def, level_key) = if has_domain {
                     ("dom text NOT NULL,", "dom, name")
                 } else {
                     ("", "name")
                 };
-                let subject_levels = self.subject_level_table_name();
+                let subject_levels = self.subject_level_table();
                 yield (
                     subject_levels.clone(),
                     format!(
                         "CREATE TABLE {subject_levels} (
-                        {dom}
+                        {dom_def}
                         name text NOT NULL,
                         level int NOT NULL,
-                        PRIMARY KEY ({key})
+                        PRIMARY KEY ({level_key})
                     )"
                     ),
                 );
@@ -372,22 +373,23 @@ impl Model {
     }
 
     /// Statements that recompute the whole closure of role definition `gtype`.
-    pub fn closure_rebuild_sql_iter(&self, gtype: &str) -> impl Iterator<Item = String> {
+    pub fn closure_rebuild_stmt_iter(&self, gtype: &str) -> impl Iterator<Item = String> {
         gen move {
-            let closure_leaf = self.closure_leaf_name(gtype);
-            let paths = self.closure_paths_sql(gtype);
-            let (columns, values) = self.closure_row(gtype, "member, role, min(depth)", "dom");
-            yield format!("DELETE FROM {closure_leaf}");
+            let closure_table = self.closure_table(gtype);
+            let paths = self.closure_paths_cte(gtype);
+            let (insert_columns, insert_values) =
+                self.closure_insert_row(gtype, "member, role, min(depth)", "dom");
+            yield format!("DELETE FROM {closure_table}");
             yield format!(
-                "INSERT INTO {closure_leaf} ({columns})
+                "INSERT INTO {closure_table} ({insert_columns})
                 WITH RECURSIVE {paths}
-                SELECT {values}
+                SELECT {insert_values}
                 FROM paths
                 WHERE member <> role
                 GROUP BY dom, member, role"
             );
-            if let Some(values) = self.reflexive_values_sql(gtype) {
-                yield self.reflexive_insert_sql(gtype, &values);
+            if let Some(values_query) = self.reflexive_values_query(gtype) {
+                yield self.reflexive_insert_stmt(gtype, &values_query);
             }
         }
     }
@@ -395,15 +397,15 @@ impl Model {
     /// The values of role definition `gtype`'s reflexive columns in all rules, and '', the value
     /// of every field of the empty rule that checks read when there are no rules; None if it has
     /// no reflexive columns.
-    pub fn reflexive_values_sql(&self, gtype: &str) -> Option<String> {
+    pub fn reflexive_values_query(&self, gtype: &str) -> Option<String> {
         let columns = self.reflexive_columns(gtype);
         (!columns.is_empty()).then(|| {
             std::iter::once("SELECT ''".to_owned())
                 .chain(columns.iter().map(|(ptype, j)| {
                     format!(
-                        "SELECT {} FROM {}",
-                        self.columns(ptype)[*j],
-                        self.rule_leaf_name(ptype)
+                        "SELECT {column} FROM {rule_table}",
+                        column = self.field_columns(ptype)[*j],
+                        rule_table = self.rule_table(ptype)
                     )
                 }))
                 .join(" UNION ")
@@ -411,49 +413,49 @@ impl Model {
     }
 
     /// Adds reflexive closure rows (member = role, depth 0) of role definition `gtype` for the
-    /// values `values` selects: joined by a check, they let a request field equal to a rule field
+    /// values `values_query` selects: joined by a check, they let a request field equal to a rule field
     /// match it. They hold in every domain, so they are stored in domain ''. Existing ones are
-    /// locked against a concurrent delete (see `reflexive_delete_sql`); all in value order, as the
+    /// locked against a concurrent delete (see `reflexive_delete_stmts`); all in value order, as the
     /// delete locks them.
-    pub fn reflexive_insert_sql(&self, gtype: &str, values: &str) -> String {
-        let (columns, row) = self.closure_row(gtype, "v, v, 0", "''");
+    pub fn reflexive_insert_stmt(&self, gtype: &str, values_query: &str) -> String {
+        let (insert_columns, insert_values) = self.closure_insert_row(gtype, "v, v, 0", "''");
         format!(
-            "INSERT INTO {} ({columns})
-            SELECT DISTINCT {row} FROM ({values}) reflexive(v) ORDER BY 1
-            ON CONFLICT ({}) DO UPDATE SET depth = 0 WHERE false",
-            self.closure_leaf_name(gtype),
-            self.closure_key(gtype)
+            "INSERT INTO {closure_table} ({insert_columns})
+            SELECT DISTINCT {insert_values} FROM ({values_query}) reflexive(v) ORDER BY 1
+            ON CONFLICT ({closure_key}) DO UPDATE SET depth = 0 WHERE false",
+            closure_table = self.closure_table(gtype),
+            closure_key = self.closure_key_columns(gtype)
         )
     }
 
-    /// Statements that drop the reflexive rows of role definition `gtype` for the values `values`
-    /// selects that no rule holds in a reflexive column (`columns`) any more: one locking the rows
-    /// in value order, and one deleting them, which in READ COMMITTED sees the rules a concurrent
-    /// insert committed while it waited for the lock. '' stays.
-    pub fn reflexive_delete_sql(
+    /// Statements that drop the reflexive rows of role definition `gtype` for the values
+    /// `values_query` selects that no rule holds in a reflexive column (`columns`) any more: one
+    /// locking the rows in value order, and one deleting them, which in READ COMMITTED sees the
+    /// rules a concurrent insert committed while it waited for the lock. '' stays.
+    pub fn reflexive_delete_stmts(
         &self,
         gtype: &str,
-        values: &str,
+        values_query: &str,
         columns: &[(String, usize)],
     ) -> [String; 2] {
-        let closure_leaf = self.closure_leaf_name(gtype);
+        let closure_table = self.closure_table(gtype);
         let rows = format!(
-            "{} = '' AND c.depth = 0 AND c.member <> '' AND c.member IN ({values})",
-            self.dom_sql(gtype, "c")
+            "{closure_dom} = '' AND c.depth = 0 AND c.member <> '' AND c.member IN ({values_query})",
+            closure_dom = self.dom_column(gtype, "c")
         );
         let held = columns
             .iter()
             .map(|(ptype, j)| {
                 format!(
-                    " AND NOT EXISTS (SELECT 1 FROM {} p WHERE p.{} = c.member)",
-                    self.rule_leaf_name(ptype),
-                    self.columns(ptype)[*j]
+                    " AND NOT EXISTS (SELECT 1 FROM {rule_table} p WHERE p.{column} = c.member)",
+                    rule_table = self.rule_table(ptype),
+                    column = self.field_columns(ptype)[*j]
                 )
             })
             .join("");
         [
-            format!("SELECT 1 FROM {closure_leaf} c WHERE {rows} ORDER BY c.member FOR UPDATE"),
-            format!("DELETE FROM {closure_leaf} c WHERE {rows}{held}"),
+            format!("SELECT 1 FROM {closure_table} c WHERE {rows} ORDER BY c.member FOR UPDATE"),
+            format!("DELETE FROM {closure_table} c WHERE {rows}{held}"),
         ]
     }
 
@@ -465,17 +467,18 @@ impl Model {
     /// member they leave it at, so the cost follows the rows recomputed, not the size of the model.
     /// A path takes the domain of its first concrete link, so paths of wildcard links only stay
     /// wildcard rows, which do not change; `target` is the domain whose rows a path is for.
-    fn closure_update_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
-        let role_leaf = self.rule_leaf_name(gtype);
-        let closure_leaf = self.closure_leaf_name(gtype);
-        let closure_dom = self.dom_sql(gtype, "c");
-        let (columns, values) = self.closure_row(gtype, "member, role, depth", "dom");
-        let key = self.closure_key(gtype);
+    fn closure_update_stmt(&self, gtype: &str, transition_tables: &[&str]) -> String {
+        let role_table = self.rule_table(gtype);
+        let closure_table = self.closure_table(gtype);
+        let closure_dom = self.dom_column(gtype, "c");
+        let (insert_columns, insert_values) =
+            self.closure_insert_row(gtype, "member, role, depth", "dom");
+        let closure_key = self.closure_key_columns(gtype);
         let max_depth = self.max_hierarchy_level;
-        let affected = self.affected_sql(gtype, transition_tables);
+        let affected = self.affected_ctes(gtype, transition_tables);
         let wildcard = self.wildcard(gtype).map(Quote::quoted);
         // Domains a path for `target` may step through, and its domain after a step into `next`.
-        let dom_within = |target: &str| match &wildcard {
+        let dom_filter = |target: &str| match &wildcard {
             Some(w) => format!("IN ({target}, {w})"),
             None => format!("= {target}"),
         };
@@ -483,14 +486,14 @@ impl Model {
             Some(w) => format!("CASE WHEN {path} = {w} THEN {next} ELSE {path} END"),
             None => path.to_owned(),
         };
-        let dom = self.dom_sql(gtype, "l");
+        let link_dom = self.dom_column(gtype, "l");
         let links_of = |member: &str, target: &str| {
             format!(
                 "LATERAL (
-                    SELECT l.role, {dom} AS dom FROM {role_leaf} l
-                    WHERE l.member = {member} AND l.member <> l.role AND {dom} {} OFFSET 0
+                    SELECT l.role, {link_dom} AS dom FROM {role_table} l
+                    WHERE l.member = {member} AND l.member <> l.role AND {link_dom} {dom_filter} OFFSET 0
                 ) links",
-                dom_within(target)
+                dom_filter = dom_filter(target)
             )
         };
         let (start_links, walk_links) = (
@@ -502,7 +505,7 @@ impl Model {
             next_dom("paths.dom", "links.dom"),
             next_dom("paths.dom", "c.dom"),
         );
-        let reused = dom_within("paths.target");
+        let reused_dom_filter = dom_filter("paths.target");
         // Not top-level IN, which the planner would turn into joins on estimates that are poor for
         // transition tables; these stay hashed subplans.
         let in_affected = "((paths.role, paths.target) IN (SELECT member, dom FROM affected))";
@@ -523,27 +526,27 @@ impl Model {
                     UNION ALL
                     SELECT paths.target, {jump_dom}, paths.member, c.role, paths.depth + c.depth
                     FROM paths, LATERAL (
-                        SELECT c.role, {closure_dom} AS dom, c.depth FROM {closure_leaf} c
-                        WHERE c.member = paths.role AND {closure_dom} {reused} OFFSET 0
+                        SELECT c.role, {closure_dom} AS dom, c.depth FROM {closure_table} c
+                        WHERE c.member = paths.role AND {closure_dom} {reused_dom_filter} OFFSET 0
                     ) c
                     WHERE {in_affected} IS NOT TRUE AND paths.depth + c.depth <= {max_depth}
                 ) all_paths
                 WHERE dom = target AND member <> role
                 GROUP BY dom, member, role
             ), stale AS (
-                DELETE FROM {closure_leaf}
+                DELETE FROM {closure_table}
                 WHERE ctid = ANY (ARRAY(
                     SELECT c.ctid FROM affected, LATERAL (
-                        SELECT ctid, role FROM {closure_leaf} c
+                        SELECT ctid, role FROM {closure_table} c
                         WHERE c.member = affected.member AND {closure_dom} = affected.dom AND c.depth > 0
                         OFFSET 0
                     ) c
                     WHERE (affected.dom, affected.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
                 ))
             )
-            INSERT INTO {closure_leaf} AS closure ({columns})
-            SELECT {values} FROM fresh
-            ON CONFLICT ({key}) DO UPDATE SET depth = EXCLUDED.depth
+            INSERT INTO {closure_table} AS closure ({insert_columns})
+            SELECT {insert_values} FROM fresh
+            ON CONFLICT ({closure_key}) DO UPDATE SET depth = EXCLUDED.depth
             WHERE closure.depth <> EXCLUDED.depth"
         )
     }
@@ -551,27 +554,27 @@ impl Model {
     /// The `changed` and `affected` CTEs of a closure update, as (member, dom): the members of the
     /// links a statement changed in their links' domains ('' without one), and in each domain those
     /// members with every member that reaches one of them there or through wildcard links.
-    fn affected_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
-        let closure_leaf = self.closure_leaf_name(gtype);
-        let reaching = match self.wildcard(gtype) {
+    fn affected_ctes(&self, gtype: &str, transition_tables: &[&str]) -> String {
+        let closure_table = self.closure_table(gtype);
+        let reaching_dom_filter = match self.wildcard(gtype) {
             Some(w) => format!("IN (changed.dom, {})", w.quoted()),
             None => "= changed.dom".to_owned(),
         };
-        let dom = self.dom_sql(gtype, "t");
-        let closure_dom = self.dom_sql(gtype, "c");
-        let changed = transition_tables
+        let link_dom = self.dom_column(gtype, "t");
+        let closure_dom = self.dom_column(gtype, "c");
+        let changed_links = transition_tables
             .iter()
-            .map(|table| format!("SELECT t.member, {dom} FROM {table} t"))
+            .map(|table| format!("SELECT t.member, {link_dom} FROM {table} t"))
             .join(" UNION ");
         format!(
             "changed(member, dom) AS (
-                {changed}
+                {changed_links}
             ), affected(member, dom) AS (
                 SELECT member, dom FROM changed
                 UNION
                 SELECT c.member, changed.dom FROM changed, LATERAL (
-                    SELECT member FROM {closure_leaf} c
-                    WHERE c.role = changed.member AND {closure_dom} {reaching} OFFSET 0
+                    SELECT member FROM {closure_table} c
+                    WHERE c.role = changed.member AND {closure_dom} {reaching_dom_filter} OFFSET 0
                 ) c
             )"
         )
@@ -585,25 +588,30 @@ impl Model {
     /// others in (dom, member) order: FOR UPDATE if rewritten, else FOR KEY SHARE; with
     /// `skip_locked`, a row another transaction holds is skipped rather than waited for. Returns the
     /// node count, a digest of the node set and the rows locked or added.
-    fn lock_nodes_sql(&self, gtype: &str, transition_tables: &[&str], skip_locked: bool) -> String {
-        let role_leaf = self.rule_leaf_name(gtype);
-        let affected = self.affected_sql(gtype, transition_tables);
-        let node_leaf = self.node_leaf_name(gtype);
-        let node_dom = self.dom_sql(gtype, "n");
+    fn lock_nodes_stmt(
+        &self,
+        gtype: &str,
+        transition_tables: &[&str],
+        skip_locked: bool,
+    ) -> String {
+        let role_table = self.rule_table(gtype);
+        let affected = self.affected_ctes(gtype, transition_tables);
+        let node_table = self.node_table(gtype);
+        let node_dom = self.dom_column(gtype, "n");
         let node_columns = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
             "dom, member"
         } else {
             "member"
         };
         let wait = if skip_locked { " SKIP LOCKED" } else { "" };
-        let dom = self.dom_sql(gtype, "l");
-        let within = match self.wildcard(gtype) {
+        let link_dom = self.dom_column(gtype, "l");
+        let dom_filter = match self.wildcard(gtype) {
             Some(w) => format!("IN (affected.dom, {})", w.quoted()),
             None => "= affected.dom".to_owned(),
         };
         let lock_nodes = |rewritten: &str, strength: &str| {
             format!(
-                "SELECT 1 FROM {node_leaf} n
+                "SELECT 1 FROM {node_table} n
                 WHERE (SELECT small FROM size)
                 AND ({node_dom}, n.member) IN (SELECT dom, member FROM nodes WHERE rewritten = {rewritten})
                 ORDER BY {node_dom}, n.member FOR {strength}{wait}"
@@ -618,14 +626,14 @@ impl Model {
                 SELECT dom, member, true FROM affected
                 UNION
                 SELECT affected.dom, l.role, false FROM affected, LATERAL (
-                    SELECT l.role FROM {role_leaf} l
-                    WHERE l.member = affected.member AND l.member <> l.role AND {dom} {within} OFFSET 0
+                    SELECT l.role FROM {role_table} l
+                    WHERE l.member = affected.member AND l.member <> l.role AND {link_dom} {dom_filter} OFFSET 0
                 ) l
                 WHERE ((affected.dom, l.role) IN (SELECT dom, member FROM affected)) IS NOT TRUE
             ), size AS (
                 SELECT count(*) AS nodes, count(*) <= $1 AS small FROM nodes
             ), added AS (
-                INSERT INTO {node_leaf} ({node_columns})
+                INSERT INTO {node_table} ({node_columns})
                 SELECT {node_columns} FROM nodes WHERE (SELECT small FROM size)
                 ORDER BY dom, member
                 ON CONFLICT DO NOTHING
@@ -644,7 +652,7 @@ impl Model {
     /// Whether a path in domain `paths.dom` may continue with a link in domain `step_dom`, and its
     /// domain after the step. With a wildcard domain W, a path may mix W-links with links of one
     /// concrete domain.
-    fn path_step_sql(&self, gtype: &str, step_dom: &str) -> (String, String) {
+    fn path_step(&self, gtype: &str, step_dom: &str) -> (String, String) {
         match self.wildcard(gtype) {
             Some(wildcard) => {
                 let wildcard = wildcard.quoted();
@@ -663,19 +671,19 @@ impl Model {
     /// limit. Each step looks its links up per member in a LATERAL subquery the planner cannot
     /// flatten, so the walk costs an index probe per path, also when statistics are stale, as on a
     /// model loaded in the same transaction.
-    fn closure_paths_sql(&self, gtype: &str) -> String {
-        let role_leaf = self.rule_leaf_name(gtype);
+    fn closure_paths_cte(&self, gtype: &str) -> String {
+        let role_table = self.rule_table(gtype);
         let max_depth = self.max_hierarchy_level;
-        let (link_matches, next_dom) = self.path_step_sql(gtype, "links.dom");
-        let dom = self.dom_sql(gtype, "l");
+        let (link_matches, next_dom) = self.path_step(gtype, "links.dom");
+        let link_dom = self.dom_column(gtype, "l");
         format!(
             "paths(member, role, dom, depth) AS (
-                SELECT l.member, l.role, {dom}, 1
-                FROM {role_leaf} l WHERE l.member <> l.role
+                SELECT l.member, l.role, {link_dom}, 1
+                FROM {role_table} l WHERE l.member <> l.role
                 UNION
                 SELECT paths.member, links.role, {next_dom}, paths.depth + 1
                 FROM paths, LATERAL (
-                    SELECT l.role, {dom} AS dom FROM {role_leaf} l
+                    SELECT l.role, {link_dom} AS dom FROM {role_table} l
                     WHERE l.member = paths.role AND l.member <> l.role OFFSET 0
                 ) links
                 WHERE paths.depth < {max_depth} AND {link_matches}
@@ -686,22 +694,23 @@ impl Model {
     /// Statements that recompute the subject levels the way casbin-go orders subjects: BFS levels
     /// from the roots of g per literal domain; with several paths the deepest wins; members never
     /// reached from a root (cycles) get level 1.
-    fn subject_levels_sql_iter(&self) -> impl Iterator<Item = String> {
+    fn subject_levels_stmt_iter(&self) -> impl Iterator<Item = String> {
         gen move {
-            let subject_levels = self.subject_level_table_name();
-            let role_leaf = self.rule_leaf_name("g");
-            let dom = self.dom_sql("g", "l");
-            let (columns, values) = if dom == "l.dom" {
-                ("dom, name, level", "nodes.dom, ")
-            } else {
-                ("name, level", "")
-            };
+            let subject_levels = self.subject_level_table();
+            let role_table = self.rule_table("g");
+            let link_dom = self.dom_column("g", "l");
+            let (insert_columns, dom_value) =
+                if self.role("g").is_some_and(RoleDefinition::has_domain) {
+                    ("dom, name, level", "nodes.dom, ")
+                } else {
+                    ("name, level", "")
+                };
             yield format!("DELETE FROM {subject_levels}");
             yield format!(
-                "INSERT INTO {subject_levels} ({columns})
+                "INSERT INTO {subject_levels} ({insert_columns})
                 WITH RECURSIVE links AS (
-                    SELECT DISTINCT l.member AS child, l.role AS parent, {dom} AS dom
-                    FROM {role_leaf} l
+                    SELECT DISTINCT l.member AS child, l.role AS parent, {link_dom} AS dom
+                    FROM {role_table} l
                 ), nodes AS (
                     SELECT dom, child AS name FROM links
                     UNION
@@ -717,7 +726,7 @@ impl Model {
                     FROM walk JOIN links ON links.dom = walk.dom AND links.parent = walk.name
                     WHERE walk.level < 64
                 )
-                SELECT {values}nodes.name, coalesce(levels.level, 1)
+                SELECT {dom_value}nodes.name, coalesce(levels.level, 1)
                 FROM nodes LEFT JOIN (
                     SELECT dom, name, max(level) AS level FROM walk GROUP BY dom, name
                 ) levels USING (dom, name)"

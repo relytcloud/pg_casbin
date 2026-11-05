@@ -306,8 +306,8 @@ fn closure_rows(model: &str) -> Vec<String> {
         .map(|(g, _)| {
             format!(
                 "select concat_ws(' ', '{g}', {}, member, role, depth) from {} c",
-                m.dom_sql(&g, "c"),
-                m.closure_leaf_name(&g)
+                m.dom_column(&g, "c"),
+                m.closure_table(&g)
             )
         })
         .join(" union all ");

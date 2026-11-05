@@ -1,7 +1,7 @@
 //! Candidate values of the request field an inlined check reads per row: when few can be allowed,
 //! the check is inlined with a condition that the field is one of them, listed from the rules when
 //! the query runs, so that the planner can start from the rows they match instead of checking rows
-//! until it finds them. The check still decides; see `Model::compile_candidates_sql`.
+//! until it finds them. The check still decides; see `Model::compile_candidates_query`.
 
 use crate::EXTSCHEMA;
 use crate::model::{Context, Model, key};
@@ -208,8 +208,8 @@ pub unsafe fn filter(
             client
                 .select(
                     &format!(
-                        "SELECT count(*) FROM ({sql} LIMIT {}) candidates",
-                        limit + 1
+                        "SELECT count(*) FROM ({sql} LIMIT {over_limit}) candidates",
+                        over_limit = limit + 1
                     ),
                     Some(1),
                     &args,
@@ -241,8 +241,8 @@ pub unsafe fn filter(
         (CandidateForm::Array, true) => format!("SELECT ${n} = ANY (ARRAY({sql}))"),
         (CandidateForm::Array, false) => format!(
             "SELECT ${n} = ANY (ARRAY(SELECT v::{t} FROM ({sql}) candidates(v) \
-             WHERE pg_catalog.pg_input_is_valid(v, {})))",
-            t.quoted()
+             WHERE pg_catalog.pg_input_is_valid(v, {type_name})))",
+            type_name = t.quoted()
         ),
         (CandidateForm::Srf, _) => {
             let context = [("r", ctx.r), ("p", ctx.p), ("e", ctx.e), ("m", ctx.m)]
@@ -250,11 +250,11 @@ pub unsafe fn filter(
                 .map(|(sec, i)| key(sec, i).quoted())
                 .join(", ");
             format!(
-                "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}._candidates({}, ARRAY['', {context}], \
-                 {field}, {}::jsonb, {}, {count}) candidates(v))",
-                model.name.quoted(),
-                request_json(&known).quoted(),
-                t.quoted()
+                "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}._candidates({model}, ARRAY['', {context}], \
+                 {field}, {request}::jsonb, {type_name}, {count}) candidates(v))",
+                model = model.name.quoted(),
+                request = request_json(&known).quoted(),
+                type_name = t.quoted()
             )
         }
     };
@@ -336,13 +336,13 @@ unsafe fn gate(
         let t = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
         format!(
             "{key_param} = ANY (ARRAY(SELECT v::{t} FROM ({candidates}) candidates(v) \
-             WHERE pg_catalog.pg_input_is_valid(v, {})))",
-            t.quoted()
+             WHERE pg_catalog.pg_input_is_valid(v, {type_name})))",
+            type_name = t.quoted()
         )
     };
     let few = format!(
-        "(SELECT count(*) <= {limit} FROM ({candidates} LIMIT {}) candidates)",
-        limit + 1
+        "(SELECT count(*) <= {limit} FROM ({candidates} LIMIT {over_limit}) candidates)",
+        over_limit = limit + 1
     );
     let types: Vec<pg_sys::Oid> = std::iter::repeat_n(pg_sys::TEXTOID, n)
         .chain([key_type])
@@ -434,10 +434,10 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
                 .find(|&&e| (*e).ressortgroupref == (*s).tleSortGroupRef)
                 .expect("a sort key");
             format!(
-                "u.c{} {} NULLS {}",
-                column(e),
-                sort_direction(s, (*e).expr.cast()).expect("checked by gate"),
-                if (*s).nulls_first { "FIRST" } else { "LAST" }
+                "u.c{column} {direction} NULLS {nulls}",
+                column = column(e),
+                direction = sort_direction(s, (*e).expr.cast()).expect("checked by gate"),
+                nulls = if (*s).nulls_first { "FIRST" } else { "LAST" }
             )
         })
         .join(", ");
