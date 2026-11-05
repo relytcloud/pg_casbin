@@ -1,10 +1,11 @@
 //! SQL for a model's objects: table names, and the statements that create and drop its rule
-//! tables, read-only adapter views and closure partitions (with indexes, statistics and change
-//! triggers). Keeping the closures current is in `ivm`.
+//! tables, read-only adapter views and the tables derived from them (with indexes, statistics and
+//! change triggers). Keeping the derived tables current is in `ivm`; their names start with `_`, as
+//! they are not for users to write.
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Bound, Operand, equality};
-use crate::model::{Matcher, Model, RULE_COLUMNS, key};
+use crate::model::{Matcher, Model, RULE_COLUMNS, RoleDefinition, key};
 use crate::pg::Quote;
 use itertools::Itertools;
 use rhai::Expr;
@@ -27,34 +28,42 @@ impl Model {
         format!("{EXTSCHEMA}.rule_{}__{ptype}", self.name)
     }
 
-    /// `pgcasbin.role_closure_{name}`, the model's partition of pgcasbin.role_closure.
-    #[inline]
-    pub fn closure_table_name(&self) -> String {
-        format!("{EXTSCHEMA}.role_closure_{}", self.name)
-    }
-
-    /// `pgcasbin.role_closure_{name}__{gtype}`, the closure of one role definition.
+    /// `pgcasbin._role_closure_{name}__{gtype}`, the transitive closure of one role definition.
     #[inline]
     pub fn closure_leaf_name(&self, gtype: &str) -> String {
-        format!("{EXTSCHEMA}.role_closure_{}__{gtype}", self.name)
+        format!("{EXTSCHEMA}._role_closure_{}__{gtype}", self.name)
     }
 
-    /// `pgcasbin.role_node_{name}`, the model's partition of pgcasbin.role_node.
-    #[inline]
-    pub fn node_table_name(&self) -> String {
-        format!("{EXTSCHEMA}.role_node_{}", self.name)
-    }
-
-    /// `pgcasbin.role_node_{name}__{gtype}`, the lockable nodes of one role definition.
+    /// `pgcasbin._role_node_{name}__{gtype}`, the lockable nodes of one role definition.
     #[inline]
     pub fn node_leaf_name(&self, gtype: &str) -> String {
-        format!("{EXTSCHEMA}.role_node_{}__{gtype}", self.name)
+        format!("{EXTSCHEMA}._role_node_{}__{gtype}", self.name)
     }
 
-    /// `pgcasbin.subject_level_{name}`, the model's partition of pgcasbin.subject_level.
+    /// `pgcasbin._subject_level_{name}`, the level of each subject of role definition g.
     #[inline]
     pub fn subject_level_table_name(&self) -> String {
-        format!("{EXTSCHEMA}.subject_level_{}", self.name)
+        format!("{EXTSCHEMA}._subject_level_{}", self.name)
+    }
+
+    /// The domain column of role definition `gtype`'s tables, qualified by `alias`: `alias.dom`,
+    /// or '' if it has no domain, as these tables then have no domain column.
+    pub fn dom_sql(&self, gtype: &str, alias: &str) -> String {
+        if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            format!("{alias}.dom")
+        } else {
+            "''::text".to_owned()
+        }
+    }
+
+    /// The key of role definition `gtype`'s closure table: `member, dom, role`, without dom if it
+    /// has no domain.
+    pub fn closure_key(&self, gtype: &str) -> &'static str {
+        if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            "member, dom, role"
+        } else {
+            "member, role"
+        }
     }
 
     /// The columns of rule type `ptype`'s fields, quoted: `"sub", "obj", "act"`.
@@ -81,7 +90,7 @@ impl Model {
                     .join(", ");
                 yield format!(
                     "CREATE TABLE {rule_leaf} (
-                        id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}.rule_id_seq'),
+                        id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}._rule_id_seq'),
                         {fields},
                         PRIMARY KEY ({})
                     )",
@@ -110,7 +119,7 @@ impl Model {
         }
         .chain(
             self.create_materialized_table_sql_iter()
-                .map(|(_, _, sql)| sql),
+                .map(|(_, sql)| sql),
         )
         .chain(self.role_types().filter_map(|(gtype, _)| {
             let values = self.reflexive_values_sql(&gtype)?;
@@ -138,7 +147,10 @@ impl Model {
                 )
             })
             .join(" UNION ALL ");
-        format!("CREATE OR REPLACE VIEW {} AS {rules}", self.rule_view_name())
+        format!(
+            "CREATE OR REPLACE VIEW {} AS {rules}",
+            self.rule_view_name()
+        )
     }
 
     /// Creates optional indexes and extended statistics that make enforcement fast, named
@@ -152,19 +164,22 @@ impl Model {
             .iter()
             .filter(|m| m.bindable)
             .flat_map(|m| self.policy_index_iter(m));
-        // Indexes inherited from pgcasbin.role_closure lead with its constant model/gtype columns.
-        let closure_indexes = self.role_types().flat_map(|(gtype, _)| {
+        // Closure tables are keyed by member; checks also look members up by role.
+        let closure_indexes = self.role_types().flat_map(|(gtype, role)| {
             let closure_leaf = self.closure_leaf_name(&gtype);
+            let (by_role, columns) = if role.has_domain() {
+                ("role, dom, member", "dom, member, role")
+            } else {
+                ("role, member", "member, role")
+            };
             [
-                (closure_leaf.clone(), Suggested::Index, "member, dom, role".to_owned()),
-                (closure_leaf.clone(), Suggested::Index, "role, dom, member".to_owned()),
-                (closure_leaf, Suggested::Statistics, "dom, member, role".to_owned()),
+                (closure_leaf.clone(), Suggested::Index, by_role.to_owned()),
+                (closure_leaf, Suggested::Statistics, columns.to_owned()),
             ]
         });
-        policy_indexes
-            .chain(closure_indexes)
-            .unique()
-            .scan(HashMap::new(), |counts, (table, kind, columns)| {
+        policy_indexes.chain(closure_indexes).unique().scan(
+            HashMap::new(),
+            |counts, (table, kind, columns)| {
                 let n = counts.entry(table.clone()).or_insert(0);
                 *n += 1;
                 let (schema, relation) = table.split_once('.').expect("qualified name");
@@ -175,7 +190,8 @@ impl Model {
                         format!("CREATE STATISTICS {schema}.{name} ON {columns} FROM {table}")
                     }
                 })
-            })
+            },
+        )
     }
 
     /// Indexes and statistics on the rules of the policy definition `m` reads, over the columns it
@@ -215,11 +231,7 @@ impl Model {
     /// A query listing the statements that drop the indexes and extended statistics
     /// `create_suggested_index_sql_iter` made on the model's tables.
     pub fn drop_index_sql(&self) -> String {
-        let tables = format!(
-            "{} UNION ALL SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = {}::pg_catalog.regclass",
-            Self::rule_leaves_sql(&self.name, "oid"),
-            self.closure_table_name().quoted()
-        );
+        let tables = Self::tables_sql(&self.name, "oid");
         let suggested = format!("'{SUGGESTED_SUFFIX}[0-9]+$'");
         format!(
             "SELECT pg_catalog.format('DROP INDEX %s', i.indexrelid::pg_catalog.regclass)
@@ -232,28 +244,26 @@ impl Model {
         )
     }
 
-    /// A query selecting `column` of pg_class for the rule tables of model `name`, found by name:
-    /// `rule_{name}__` starts no other model's, as model names have no `__`.
-    pub fn rule_leaves_sql(name: &str, column: &str) -> String {
+    /// A query selecting `column` of pg_class for the tables of model `name`: its rule tables and
+    /// the tables derived from them, found by name. Takes only the name: a model compiled by an
+    /// older pg_casbin cannot be loaded, yet must stay droppable. `rule_{name}__` starts no other
+    /// model's names, as model names have no `__`.
+    pub fn tables_sql(name: &str, column: &str) -> String {
+        let prefixes = ["rule", "_role_closure", "_role_node"]
+            .map(|t| {
+                format!(
+                    "pg_catalog.starts_with(relname, {})",
+                    format!("{t}_{name}__").quoted()
+                )
+            })
+            .join(" OR ");
         format!(
             "SELECT {column} FROM pg_catalog.pg_class
             WHERE relnamespace = {}::pg_catalog.regnamespace AND relkind = 'r'
-            AND pg_catalog.starts_with(relname, {})",
+            AND ({prefixes} OR relname = {})",
             EXTSCHEMA.quoted(),
-            format!("rule_{name}__").quoted()
+            format!("_subject_level_{name}").quoted()
         )
-    }
-
-    /// Drops a model's view and materialized tables; its rule tables are listed by
-    /// `rule_leaves_sql`. Takes only the name: a model compiled by an older pg_casbin cannot be
-    /// loaded, yet must stay droppable.
-    pub fn drop_sql_iter(name: &str) -> impl Iterator<Item = String> {
-        gen move {
-            yield format!("DROP VIEW IF EXISTS {EXTSCHEMA}.rule_{name}");
-            for table in ["role_closure", "role_node", "subject_level"] {
-                yield format!("DROP TABLE IF EXISTS {EXTSCHEMA}.{table}_{name}");
-            }
-        }
     }
 
     /// Creates or replaces view pgcasbin.rule, every model's rules in Casbin's SQL adapter layout,
@@ -281,10 +291,11 @@ impl Model {
     /// Whether member $1 reaches role $2 through role definition `gtype` in domain $3 or $4.
     pub fn has_link_sql(&self, gtype: &str) -> String {
         let closure_leaf = self.closure_leaf_name(gtype);
+        let dom = self.dom_sql(gtype, "c");
         format!(
             "SELECT EXISTS (
-                SELECT 1 FROM {closure_leaf}
-                WHERE member = $1 AND role = $2 AND dom IN ($3, $4)
+                SELECT 1 FROM {closure_leaf} c
+                WHERE c.member = $1 AND c.role = $2 AND {dom} IN ($3, $4)
             )"
         )
     }

@@ -848,8 +848,7 @@ fn create_model(
     Ok(())
 }
 
-/// Makes DROP EXTENSION drop model `name`'s rule tables and views and pgcasbin.rule, as it drops
-/// the partitions of the extension's tables. They are not members of the extension, so pg_dump
+/// Makes DROP EXTENSION drop model `name`'s tables and views and pgcasbin.rule. They are not members of the extension, so pg_dump
 /// dumps them, without this dependency, which refresh_model adds back.
 fn depend_on_extension(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
     let relations = client
@@ -861,7 +860,7 @@ fn depend_on_extension(client: &mut SpiClient, name: &str) -> Result<(), crate::
                     SELECT 1 FROM pg_catalog.pg_depend d
                     WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = r.oid
                     AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass)",
-                Model::rule_leaves_sql(name, "oid::pg_catalog.regclass")
+                Model::tables_sql(name, "oid::pg_catalog.regclass")
             ),
             None,
             &[format!("{EXTSCHEMA}.rule_{name}").into()],
@@ -918,19 +917,21 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
             .len();
         (deleted > 0).ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         create_rule_view(client)?;
-        for sql in Model::drop_sql_iter(model) {
-            client.update(sql.as_str(), None, &[])?;
-        }
-        let leaves = client
+        client.update(
+            &format!("DROP VIEW IF EXISTS {EXTSCHEMA}.rule_{model}"),
+            None,
+            &[],
+        )?;
+        let tables = client
             .select(
-                &Model::rule_leaves_sql(model, "oid::pg_catalog.regclass::text"),
+                &Model::tables_sql(model, "oid::pg_catalog.regclass::text"),
                 None,
                 &[],
             )?
             .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
             .collect::<Result<Vec<_>, _>>()?;
-        if !leaves.is_empty() {
-            client.update(&format!("DROP TABLE {}", leaves.join(", ")), None, &[])?;
+        if !tables.is_empty() {
+            client.update(&format!("DROP TABLE {}", tables.join(", ")), None, &[])?;
         }
         Ok(())
     })?;
@@ -977,22 +978,18 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                 ),
                 (false, pg_sys::InvalidOid),
                 || {
-                    // Upgrade scripts refresh models before later ones partition the tables
-                    // these go into. Tables that exist are skipped quietly.
-                    let missing = "SELECT pg_catalog.to_regclass($2) IS NULL AND EXISTS (
-                        SELECT 1 FROM pg_catalog.pg_class
-                        WHERE oid = pg_catalog.to_regclass($1) AND relkind = 'p')";
-                    for (parent, table, sql) in c.create_materialized_table_sql_iter() {
-                        let ready = client
+                    // Adds those an older pg_casbin did not create.
+                    for (table, sql) in c.create_materialized_table_sql_iter() {
+                        let missing = client
                             .select(
-                                missing,
+                                "SELECT pg_catalog.to_regclass($1) IS NULL",
                                 Some(1),
-                                &[parent.as_str().into(), table.as_str().into()],
+                                &[table.as_str().into()],
                             )?
                             .first()
                             .get_one::<bool>()?
                             .unwrap_or_default();
-                        if ready {
+                        if missing {
                             client.update(sql.as_str(), None, &[])?;
                         }
                     }
@@ -1122,8 +1119,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             r#"CREATE INDEX rule_test__p_casbin2 ON pgcasbin.rule_test__p ("act", "tenant", "sub")"#,
             r#"CREATE INDEX rule_test__p_casbin3 ON pgcasbin.rule_test__p ("sub", "tenant", "act")"#,
             r#"CREATE STATISTICS pgcasbin.rule_test__p_casbin4 ON "tenant", "act", "sub" FROM pgcasbin.rule_test__p"#,
-            "CREATE INDEX role_closure_test__g_casbin1 ON pgcasbin.role_closure_test__g (member, dom, role)",
-            "CREATE STATISTICS pgcasbin.role_closure_test__g_casbin3 ON dom, member, role FROM pgcasbin.role_closure_test__g",
+            "CREATE INDEX _role_closure_test__g_casbin1 ON pgcasbin._role_closure_test__g (role, dom, member)",
+            "CREATE STATISTICS pgcasbin._role_closure_test__g_casbin2 ON dom, member, role FROM pgcasbin._role_closure_test__g",
         ] {
             assert!(ddl.iter().any(|s| s == stmt), "missing {stmt}: {ddl:#?}");
         }

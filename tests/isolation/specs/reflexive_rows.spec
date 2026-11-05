@@ -19,7 +19,7 @@ $$, 'refl');
   insert into pgcasbin.rule_refl__p (sub, obj, act) values ('bob', 'doc', 'read');
   -- Whether the reflexive rows are those of the rules' subjects (and '').
   create function reflexive_ok() returns bool language sql as $$
-    select array(select member from pgcasbin.role_closure where model = 'refl' and depth = 0 order by 1)
+    select array(select member from pgcasbin._role_closure_refl__g where depth = 0 order by 1)
       = array(select '' union select sub from pgcasbin.rule_refl__p order by 1)
   $$;
 }

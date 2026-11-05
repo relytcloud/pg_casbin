@@ -29,7 +29,7 @@ $$, 'iso');
     )
     select coalesce(array_agg(row(member, role, depth)::text order by member, role), array[]::text[]) =
       (select coalesce(array_agg(row(member, role, depth)::text order by member, role), array[]::text[])
-       from pgcasbin.role_closure where model = 'iso' and depth > 0)
+       from pgcasbin._role_closure_iso__g where depth > 0)
     from (select member, role, min(depth) depth from paths where member <> role group by 1, 2) c
   $$;
 }

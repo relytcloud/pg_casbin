@@ -54,7 +54,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
              create index on inode (parent);
              analyze inode;
              analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
-             analyze pgcasbin.role_closure;"
+             analyze pgcasbin._role_closure_drive__g, pgcasbin._role_closure_drive__g2;"
         ))
         .unwrap();
     }
@@ -305,7 +305,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
              insert into pgcasbin.rule_drive__p (sub, dom, obj, act)
                select 'tenant', 'd' || j, 'n0', 'viewer' from generate_series(0, {DRIVE_COUNT} - 1) j;
              analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
-             analyze pgcasbin.role_closure;"
+             analyze pgcasbin._role_closure_drive__g, pgcasbin._role_closure_drive__g2;"
         ))
         .unwrap();
     }

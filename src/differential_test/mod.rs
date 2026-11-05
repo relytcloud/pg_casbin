@@ -296,11 +296,20 @@ fn differential_with(
     }
 }
 
+/// The closure rows of every role definition of `model`, as `gtype dom member role depth`.
 fn closure_rows(model: &str) -> Vec<String> {
-    texts(&format!(
-        "select concat_ws(' ', gtype, dom, member, role, depth) from pgcasbin.role_closure \
-         where model = '{model}' order by 1"
-    ))
+    let m = crate::model::Model::new_from_cached(model).unwrap().unwrap();
+    let rows = m
+        .role_types()
+        .map(|(g, _)| {
+            format!(
+                "select concat_ws(' ', '{g}', {}, member, role, depth) from {} c",
+                m.dom_sql(&g, "c"),
+                m.closure_leaf_name(&g)
+            )
+        })
+        .join(" union all ");
+    texts(&format!("{rows} order by 1"))
 }
 
 fn bools(sql: &str) -> bool {

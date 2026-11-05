@@ -72,7 +72,7 @@ reset client_min_messages;
 -- The role closure follows changes to the rule tables.
 insert into pgcasbin.rule_rbac__g (member, role) values ('dave', 'cathy');
 select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
-select member, role, depth from pgcasbin.role_closure where model = 'rbac' order by 1, 2;
+select member, role, depth from pgcasbin._role_closure_rbac__g order by 1, 2;
 
 update pgcasbin.rule_rbac__p set act = 'append' where (sub, obj, act) = ('writer', 'data', 'write');
 select pgcasbin.enforce(array['alice', 'data', 'append'], 'rbac');

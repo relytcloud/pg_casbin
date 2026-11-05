@@ -34,7 +34,7 @@ insert into pgcasbin.rule_card__g (member, role) select 'dave', 'team' || t from
 
 analyze docs;
 analyze pgcasbin.rule_card__p, pgcasbin.rule_card__g;
-analyze pgcasbin.role_closure;
+analyze pgcasbin._role_closure_card__g;
 
 -- alice's role grants 5 documents, which are listed and looked up by key; bob's 15000 are too
 -- many: roles, then an index lookup of their rules, hashed against docs.

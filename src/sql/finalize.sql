@@ -3,7 +3,7 @@
 grant usage on schema @extschema@ to public;
 grant select on @extschema@.model to public;
 -- Inserting into a rule table needs only INSERT on it.
-grant usage on sequence @extschema@.rule_id_seq to public;
+grant usage on sequence @extschema@._rule_id_seq to public;
 revoke execute on function
   @extschema@.create_model(text, text, int, text), @extschema@.drop_model(text),
   @extschema@.refresh_model(text)
@@ -24,7 +24,7 @@ comment on function @extschema@.enforce(text[], text, text, text, text, text, te
 'enforce(request text[], model => ''default'', context => '''', r, p, e, m => '''') returns bool: true if the model allows the request, given in request_definition order: enforce(array[''alice'', d.id, ''read''], ''docs''). Like Casbin''s enforce contexts, the request is checked with definitions r<context>, p<context>, e<context> and m<context>; r, p, e or m name one of them instead: enforce(req, ''docs'', ''2'', e => ''e''). False if any argument is NULL; an error if the field count differs from the request definition, a definition does not exist, or the matcher reads fields of definitions outside the context. With literal model and context arguments, the planner inlines it into joins with the rule tables; otherwise it runs per row and a NOTICE says so.';
 
 comment on function @extschema@.has_link(text, text, text, text, text) is
-'has_link(member, role, dom => '''', gtype => ''g'', model => ''default''): Casbin HasLink. True if member reaches role directly or through other roles, in domain dom, up to max_hierarchy_level links. Needs SELECT on pgcasbin.role_closure.';
+'has_link(member, role, dom => '''', gtype => ''g'', model => ''default''): Casbin HasLink. True if member reaches role directly or through other roles, in domain dom, up to max_hierarchy_level links. Needs SELECT on pgcasbin._role_closure_<model>__<gtype>.';
 comment on function @extschema@.key_match(text, text) is 'Casbin keyMatch(key, pattern): * matches any suffix, e.g. /foo/* matches /foo/bar.';
 comment on function @extschema@.key_match2(text, text) is 'Casbin keyMatch2(key, pattern): * and :name segments, e.g. /res/:id.';
 comment on function @extschema@.key_match3(text, text) is 'Casbin keyMatch3(key, pattern): * and {name} segments, e.g. /res/{id}.';
@@ -35,4 +35,3 @@ comment on function @extschema@.glob_match(text, text) is 'Casbin globMatch(key,
 comment on function @extschema@.ip_match(text, text) is 'Casbin ipMatch(ip, network): ip is in the CIDR network (or equals the address).';
 
 comment on table @extschema@.model is 'Registered Casbin models: name and .conf text. Managed by create_model/drop_model.';
-comment on table @extschema@.role_closure is 'Transitive role links per model and role definition; maintained by triggers.';

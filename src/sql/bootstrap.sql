@@ -10,53 +10,22 @@ select pg_catalog.pg_extension_config_dump('@extschema@.model', '');
 
 -- Insertion order of rules (priority ties, view order): the id column of every rule table.
 -- create_model() adds, per model:
---   @extschema@.rule_<model>__<ptype> the rules of one p/g type, a column per field (member, role
---                                     and dom for role definitions)
---   @extschema@.rule_<model>          view of them in Casbin's SQL adapter layout (ptype, v0..v5)
---   @extschema@.rule                  view of every model's, with a model column
-create sequence @extschema@.rule_id_seq;
-select pg_catalog.pg_extension_config_dump('@extschema@.rule_id_seq', '');
-
--- Transitive closure of each role definition (g, g2, ...). Self rows (member = role, depth 0, dom
--- '') are kept only for the values of rule fields that matchers compare with request fields in
--- role calls, which checks join; they hold in every domain.
--- Maintained by triggers on the rule tables. create_model() adds partitions:
---   @extschema@.role_closure_<model>          for values in ('<model>'), partitioned by gtype
---   @extschema@.role_closure_<model>__<gtype> one leaf per role definition
-create table @extschema@.role_closure (
-  model  text not null,
-  gtype  text not null,
-  dom    text not null default '',     -- '' for 2-arg role definitions
-  member text not null,
-  role   text not null,
-  depth  int  not null check (depth >= 0),  -- shortest path; only paths up to max_hierarchy_level are stored
-  primary key (model, gtype, dom, member, role)
-) partition by list (model);
-create index on @extschema@.role_closure (model, gtype, dom, role, member);
-
--- Level of each subject in role definition g (roots are 0), per domain, for models with
--- subjectPriority(p.eft) || deny: rules of deeper subjects take precedence, as in casbin-go.
--- Maintained together with @extschema@.role_closure. create_model() adds partition
--- @extschema@.subject_level_<model> for values in ('<model>').
-create table @extschema@.subject_level (
-  model text not null,
-  dom   text not null,
-  name  text not null,
-  level int  not null,
-  primary key (model, dom, name)
-) partition by list (model);
-
--- One row per node and domain ('' without one) of each role definition, locked by closure updates
--- so that only updates touching the same nodes of the same domain wait for each other: FOR UPDATE
--- on those whose closure rows they rewrite, FOR KEY SHARE on those whose closure rows they reuse.
--- Rows are added when first locked.
--- create_model() adds partitions like those of @extschema@.role_closure:
---   @extschema@.role_node_<model>          for values in ('<model>'), partitioned by gtype
---   @extschema@.role_node_<model>__<gtype> one leaf per role definition
-create table @extschema@.role_node (
-  model  text not null,
-  gtype  text not null,
-  dom    text not null,
-  member text not null,
-  primary key (model, gtype, dom, member)
-) partition by list (model);
+--   @extschema@.rule_<model>__<ptype>          the rules of one p/g type, a column per field
+--                                              (member, role and dom for role definitions)
+--   @extschema@.rule_<model>                   view of them in Casbin's SQL adapter layout
+--   @extschema@.rule                           view of every model's, with a model column
+-- and tables derived from the rules, maintained by triggers on the rule tables (names starting
+-- with _ are not for users to write; dom columns only for role definitions with a domain):
+--   @extschema@._role_closure_<model>__<gtype> (member, role, dom, depth): transitive closure of
+--     a role definition, by shortest path up to max_hierarchy_level. Self rows (member = role,
+--     depth 0, dom '') are kept only for the values of rule fields that matchers compare with
+--     request fields in role calls, which checks join; they hold in every domain.
+--   @extschema@._role_node_<model>__<gtype>    (dom, member): locked by closure updates so that
+--     only updates touching the same nodes of the same domain wait for each other: FOR UPDATE on
+--     those whose closure rows they rewrite, FOR KEY SHARE on those whose closure rows they reuse.
+--     Rows are added when first locked.
+--   @extschema@._subject_level_<model>         (dom, name, level): level of each subject in role
+--     definition g (roots are 0), for models with subjectPriority(p.eft) || deny: rules of deeper
+--     subjects take precedence, as in casbin-go.
+create sequence @extschema@._rule_id_seq;
+select pg_catalog.pg_extension_config_dump('@extschema@._rule_id_seq', '');

@@ -24,8 +24,8 @@ mod tests {
         setup("reflexive", RBAC, "p, reader, data, read\ng, alice, reader");
         let reflexive = || {
             texts(
-                "select member from pgcasbin.role_closure \
-                 where model = 'reflexive' and depth = 0 order by 1",
+                "select member from pgcasbin._role_closure_reflexive__g \
+                 where depth = 0 order by 1",
             )
         };
         assert_eq!(reflexive(), ["", "reader"]);
@@ -206,7 +206,7 @@ mod tests {
             )
         };
         let before = (indexes(), closure_rows("refresh"));
-        Spi::run("delete from pgcasbin.role_closure where model = 'refresh'").unwrap();
+        Spi::run("delete from pgcasbin._role_closure_refresh__g").unwrap();
         assert!(!pg_enforce("refresh", &["bob", "data", "read"]));
         Spi::run("select pgcasbin.refresh_model('refresh')").unwrap();
         assert!(pg_enforce("refresh", &["bob", "data", "read"]));

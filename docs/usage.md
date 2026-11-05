@@ -111,7 +111,7 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 - Every change sends `NOTIFY casbin_policy, '<model>'` for applications that also run Casbin enforcers.
 - Views `pgcasbin.rule_<model>` and `pgcasbin.rule` (with a `model` column) show the rules in Casbin's SQL adapter layout, `id`, `ptype`, `v0`..`v5`, for reading.
 - Indexes, constraints and row-level security on rule tables are the user's to add. `refresh_model` re-creates only the indexes and statistics it names `<table>_casbin<n>`. `drop_model` drops the tables.
-- `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin.role_closure`.
+- `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin._role_closure_<model>__<gtype>`.
 
 ```sql
 insert into pgcasbin.rule_my_model__p (sub, obj, act) values ('reader', 'doc3', 'read');

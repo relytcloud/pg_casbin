@@ -46,7 +46,7 @@ insert into pgcasbin.rule_drive__p (sub, dom, obj, act)
   select 'u1', 'd', 'home' || j, 'viewer' from generate_series(0, 1999, 100) j;
 analyze inode;
 analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
-analyze pgcasbin.role_closure;
+analyze pgcasbin._role_closure_drive__g, pgcasbin._role_closure_drive__g2;
 -- Permission bits (read 1, update 2, create 4, delete 8, manage 16) of each subject set on each
 -- node, as of 2026-06-01: a subject set holds an action if any of its subjects does.
 create function bits(subjects text[], node text) returns int language sql as $$
@@ -121,8 +121,8 @@ order by i.id limit 100;
            InitPlan 1
              ->  Append
                    ->  Result
-                   ->  Seq Scan on role_closure_drive__g c
-                         Filter: ((role = 'read'::text) AND (dom = ''::text))
+                   ->  Seq Scan on _role_closure_drive__g c
+                         Filter: (role = 'read'::text)
            ->  Nested Loop
                  ->  Function Scan on unnest known0
                  ->  Append
@@ -133,8 +133,8 @@ order by i.id limit 100;
                              Filter: (known0.v = "*SELECT* 2"."?column?_1")
                              ->  Result
                                    One-Time Filter: false
-           ->  Index Only Scan using role_closure_drive__g2_casbin2 on role_closure_drive__g2 c_1
-                 Index Cond: ((role = rule_drive__p.obj) AND (dom = ''::text))
+           ->  Index Only Scan using _role_closure_drive__g2_casbin1 on _role_closure_drive__g2 c_1
+                 Index Cond: (role = rule_drive__p.obj)
    ->  Sort
          Sort Key: i.id
          ->  Nested Loop Semi Join
@@ -151,13 +151,13 @@ order by i.id limit 100;
                        InitPlan 3
                          ->  Append
                                ->  Result
-                               ->  Index Only Scan using role_closure_drive__g2_casbin1 on role_closure_drive__g2 c_2
-                                     Index Cond: ((member = i.id) AND (dom = ''::text))
+                               ->  Index Only Scan using _role_closure_drive__g2_pkey on _role_closure_drive__g2 c_2
+                                     Index Cond: (member = i.id)
                        InitPlan 4
                          ->  Append
                                ->  Result
-                               ->  Seq Scan on role_closure_drive__g c_3
-                                     Filter: ((role = 'read'::text) AND (dom = ''::text))
+                               ->  Seq Scan on _role_closure_drive__g c_3
+                                     Filter: (role = 'read'::text)
                        ->  Index Scan using rule_drive__p_casbin4 on rule_drive__p rule_drive__p_1
                              Index Cond: ((act = ANY ((InitPlan 4).col1)) AND (sub = s.s) AND (dom = 'd'::text) AND (obj = ANY ((InitPlan 3).col1)))
                              Filter: ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp))

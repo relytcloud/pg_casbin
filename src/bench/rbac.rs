@@ -96,7 +96,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
                union all
                select 'u' || u, 'r' || u % {roles} from generate_series(0, {USERS} - 1) u;
              analyze pgcasbin.rule_bench__p, pgcasbin.rule_bench__g;
-             analyze pgcasbin.role_closure;"
+             analyze pgcasbin._role_closure_bench__g;"
         ))
         .unwrap();
     }

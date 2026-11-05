@@ -45,7 +45,7 @@ insert into pgcasbin.rule_drive__p (sub, dom, obj, act)
   select 'u1', 'd', 'home' || j, 'viewer' from generate_series(0, 1999, 100) j;
 analyze inode;
 analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
-analyze pgcasbin.role_closure;
+analyze pgcasbin._role_closure_drive__g, pgcasbin._role_closure_drive__g2;
 
 -- Permission bits (read 1, update 2, create 4, delete 8, manage 16) of each subject set on each
 -- node, as of 2026-06-01: a subject set holds an action if any of its subjects does.

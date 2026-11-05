@@ -1,13 +1,12 @@
 //! Incremental view maintenance of the tables derived from role links, which make enforce fast:
-//! each role definition's transitive closure (pgcasbin.role_closure), and subject levels
-//! (pgcasbin.subject_level) for subjectPriority models.
+//! each role definition's transitive closure (pgcasbin._role_closure_<model>__<gtype>), and subject
+//! levels (pgcasbin._subject_level_<model>) for subjectPriority models.
 //!
 //! A statement trigger on the rule tables reads the changed links from its transition tables and
 //! recomputes only the closure rows those changes can affect, at a cost that follows the rows
 //! recomputed rather than the size of the model. Concurrent updates lock the nodes they touch
-//! (rows of pgcasbin.role_node), so only overlapping ones wait for each other.
+//! (rows of pgcasbin._role_node_<model>__<gtype>), so only overlapping ones wait for each other.
 
-use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Effect, Model, RoleDefinition};
 use crate::pg::Quote;
@@ -126,9 +125,7 @@ pub(crate) fn refresh(
             let values = |table: &str| {
                 changed_columns
                     .iter()
-                    .map(|(ptype, j)| {
-                        format!("SELECT {} FROM {table}", c.columns(ptype)[*j])
-                    })
+                    .map(|(ptype, j)| format!("SELECT {} FROM {table}", c.columns(ptype)[*j]))
                     .join(" UNION ")
             };
             let kind = |what: &str| format!("{what} {}", changes.ptypes.join(","));
@@ -218,9 +215,7 @@ fn lock_closure(
     if let Some(wildcard) = c.wildcard(gtype) {
         let changed = tables
             .iter()
-            .map(|t| {
-                format!("SELECT 1 FROM {t} WHERE dom = {}", wildcard.quoted())
-            })
+            .map(|t| format!("SELECT 1 FROM {t} WHERE dom = {}", wildcard.quoted()))
             .join(" UNION ALL ");
         let wildcard_changed = client
             .select(&format!("SELECT EXISTS ({changed})"), Some(1), &[])?
@@ -279,13 +274,13 @@ fn lock_closure(
 }
 
 impl Model {
-    /// The domain of a link of role definition `gtype` in rule table alias `alias`: '' without
-    /// one.
-    fn dom_sql(&self, gtype: &str, alias: &str) -> String {
+    /// The column list and the values of a row of role definition `gtype`'s closure: member, role
+    /// and depth as `values` gives them, and the domain `dom` if the closure has one.
+    fn closure_row(&self, gtype: &str, values: &str, dom: &str) -> (&'static str, String) {
         if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-            format!("{alias}.dom")
+            ("member, role, depth, dom", format!("{values}, {dom}"))
         } else {
-            "''::text".to_owned()
+            ("member, role, depth", values.to_owned())
         }
     }
 
@@ -311,54 +306,68 @@ impl Model {
         Ok(plan)
     }
 
-    /// Creates the model's partitions of the materialized tables, as (parent, table, statement): per role
-    /// definition, its closure (pgcasbin.role_closure) and its lockable nodes (pgcasbin.role_node),
-    /// and its subject levels (pgcasbin.subject_level). Existing ones are kept, so that
-    /// refresh_model also adds those an older pg_casbin did not create.
-    pub fn create_materialized_table_sql_iter(
-        &self,
-    ) -> impl Iterator<Item = (String, String, String)> {
+    /// Creates the model's materialized tables, as (table, statement): per role definition, its
+    /// closure and its lockable nodes, and the subject levels of a subjectPriority model.
+    pub fn create_materialized_table_sql_iter(&self) -> impl Iterator<Item = (String, String)> {
         gen move {
-            let model = self.name.quoted();
-            for (table, parent, leaf_name) in [
-                (
-                    self.closure_table_name(),
-                    "role_closure",
-                    Self::closure_leaf_name as fn(&Self, &str) -> String,
-                ),
-                (self.node_table_name(), "role_node", Self::node_leaf_name),
-            ] {
+            for (gtype, role) in self.role_types() {
+                let (closure_leaf, node_leaf) =
+                    (self.closure_leaf_name(&gtype), self.node_leaf_name(&gtype));
+                let dom = if role.has_domain() {
+                    "dom text NOT NULL,"
+                } else {
+                    ""
+                };
+                // Reflexive rows (depth 0) hold in every domain; they are stored in domain ''.
                 yield (
-                    format!("{EXTSCHEMA}.{parent}"),
-                    table.clone(),
+                    closure_leaf.clone(),
                     format!(
-                        "CREATE TABLE IF NOT EXISTS {table}
-                        PARTITION OF {EXTSCHEMA}.{parent} FOR VALUES IN ({model})
-                        PARTITION BY LIST (gtype)"
+                        "CREATE TABLE {closure_leaf} (
+                        member text NOT NULL,
+                        role text NOT NULL,
+                        {dom}
+                        depth int NOT NULL CHECK (depth >= 0),
+                        PRIMARY KEY ({})
+                    )",
+                        self.closure_key(&gtype)
                     ),
                 );
-                for (gtype, _) in self.role_types() {
-                    let leaf = leaf_name(self, &gtype);
-                    let gtype = gtype.quoted();
-                    yield (
-                        table.clone(),
-                        leaf.clone(),
-                        format!(
-                            "CREATE TABLE IF NOT EXISTS {leaf}
-                            PARTITION OF {table} FOR VALUES IN ({gtype})"
-                        ),
-                    );
-                }
+                let key = if role.has_domain() {
+                    "dom, member"
+                } else {
+                    "member"
+                };
+                yield (
+                    node_leaf.clone(),
+                    format!(
+                        "CREATE TABLE {node_leaf} (
+                        {dom}
+                        member text NOT NULL,
+                        PRIMARY KEY ({key})
+                    )"
+                    ),
+                );
             }
-            let subject_levels = self.subject_level_table_name();
-            yield (
-                format!("{EXTSCHEMA}.subject_level"),
-                subject_levels.clone(),
-                format!(
-                    "CREATE TABLE IF NOT EXISTS {subject_levels}
-                    PARTITION OF {EXTSCHEMA}.subject_level FOR VALUES IN ({model})"
-                ),
-            );
+            if self.effects.contains(&Effect::SubjectPriority) {
+                let dom = self.dom_sql("g", "g");
+                let (dom, key) = if dom == "g.dom" {
+                    ("dom text NOT NULL,", "dom, name")
+                } else {
+                    ("", "name")
+                };
+                let subject_levels = self.subject_level_table_name();
+                yield (
+                    subject_levels.clone(),
+                    format!(
+                        "CREATE TABLE {subject_levels} (
+                        {dom}
+                        name text NOT NULL,
+                        level int NOT NULL,
+                        PRIMARY KEY ({key})
+                    )"
+                    ),
+                );
+            }
         }
     }
 
@@ -366,14 +375,13 @@ impl Model {
     pub fn closure_rebuild_sql_iter(&self, gtype: &str) -> impl Iterator<Item = String> {
         gen move {
             let closure_leaf = self.closure_leaf_name(gtype);
-            let model = self.name.quoted();
-            let quoted_gtype = gtype.quoted();
             let paths = self.closure_paths_sql(gtype);
+            let (columns, values) = self.closure_row(gtype, "member, role, min(depth)", "dom");
             yield format!("DELETE FROM {closure_leaf}");
             yield format!(
-                "INSERT INTO {closure_leaf} (model, gtype, dom, member, role, depth)
+                "INSERT INTO {closure_leaf} ({columns})
                 WITH RECURSIVE {paths}
-                SELECT {model}, {quoted_gtype}, dom, member, role, min(depth)
+                SELECT {values}
                 FROM paths
                 WHERE member <> role
                 GROUP BY dom, member, role"
@@ -391,15 +399,13 @@ impl Model {
         let columns = self.reflexive_columns(gtype);
         (!columns.is_empty()).then(|| {
             std::iter::once("SELECT ''".to_owned())
-                .chain(
-                    columns.iter().map(|(ptype, j)| {
-                        format!(
-                            "SELECT {} FROM {}",
-                            self.columns(ptype)[*j],
-                            self.rule_leaf_name(ptype)
-                        )
-                    }),
-                )
+                .chain(columns.iter().map(|(ptype, j)| {
+                    format!(
+                        "SELECT {} FROM {}",
+                        self.columns(ptype)[*j],
+                        self.rule_leaf_name(ptype)
+                    )
+                }))
                 .join(" UNION ")
         })
     }
@@ -410,13 +416,13 @@ impl Model {
     /// locked against a concurrent delete (see `reflexive_delete_sql`); all in value order, as the
     /// delete locks them.
     pub fn reflexive_insert_sql(&self, gtype: &str, values: &str) -> String {
+        let (columns, row) = self.closure_row(gtype, "v, v, 0", "''");
         format!(
-            "INSERT INTO {} (model, gtype, dom, member, role, depth)
-            SELECT DISTINCT {}, {}, '', v, v, 0 FROM ({values}) reflexive(v) ORDER BY v
-            ON CONFLICT (model, gtype, dom, member, role) DO UPDATE SET depth = 0 WHERE false",
+            "INSERT INTO {} ({columns})
+            SELECT DISTINCT {row} FROM ({values}) reflexive(v) ORDER BY 1
+            ON CONFLICT ({}) DO UPDATE SET depth = 0 WHERE false",
             self.closure_leaf_name(gtype),
-            self.name.quoted(),
-            gtype.quoted()
+            self.closure_key(gtype)
         )
     }
 
@@ -431,8 +437,10 @@ impl Model {
         columns: &[(String, usize)],
     ) -> [String; 2] {
         let closure_leaf = self.closure_leaf_name(gtype);
-        let rows =
-            format!("c.dom = '' AND c.depth = 0 AND c.member <> '' AND c.member IN ({values})");
+        let rows = format!(
+            "{} = '' AND c.depth = 0 AND c.member <> '' AND c.member IN ({values})",
+            self.dom_sql(gtype, "c")
+        );
         let held = columns
             .iter()
             .map(|(ptype, j)| {
@@ -460,8 +468,9 @@ impl Model {
     fn closure_update_sql(&self, gtype: &str, transition_tables: &[&str]) -> String {
         let role_leaf = self.rule_leaf_name(gtype);
         let closure_leaf = self.closure_leaf_name(gtype);
-        let model = self.name.quoted();
-        let quoted_gtype = gtype.quoted();
+        let closure_dom = self.dom_sql(gtype, "c");
+        let (columns, values) = self.closure_row(gtype, "member, role, depth", "dom");
+        let key = self.closure_key(gtype);
         let max_depth = self.max_hierarchy_level;
         let affected = self.affected_sql(gtype, transition_tables);
         let wildcard = self.wildcard(gtype).map(Quote::quoted);
@@ -514,8 +523,8 @@ impl Model {
                     UNION ALL
                     SELECT paths.target, {jump_dom}, paths.member, c.role, paths.depth + c.depth
                     FROM paths, LATERAL (
-                        SELECT role, dom, depth FROM {closure_leaf} c
-                        WHERE c.member = paths.role AND c.dom {reused} OFFSET 0
+                        SELECT c.role, {closure_dom} AS dom, c.depth FROM {closure_leaf} c
+                        WHERE c.member = paths.role AND {closure_dom} {reused} OFFSET 0
                     ) c
                     WHERE {in_affected} IS NOT TRUE AND paths.depth + c.depth <= {max_depth}
                 ) all_paths
@@ -526,15 +535,15 @@ impl Model {
                 WHERE ctid = ANY (ARRAY(
                     SELECT c.ctid FROM affected, LATERAL (
                         SELECT ctid, role FROM {closure_leaf} c
-                        WHERE c.member = affected.member AND c.dom = affected.dom AND c.depth > 0
+                        WHERE c.member = affected.member AND {closure_dom} = affected.dom AND c.depth > 0
                         OFFSET 0
                     ) c
                     WHERE (affected.dom, affected.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
                 ))
             )
-            INSERT INTO {closure_leaf} AS closure (model, gtype, dom, member, role, depth)
-            SELECT {model}, {quoted_gtype}, dom, member, role, depth FROM fresh
-            ON CONFLICT (model, gtype, dom, member, role) DO UPDATE SET depth = EXCLUDED.depth
+            INSERT INTO {closure_leaf} AS closure ({columns})
+            SELECT {values} FROM fresh
+            ON CONFLICT ({key}) DO UPDATE SET depth = EXCLUDED.depth
             WHERE closure.depth <> EXCLUDED.depth"
         )
     }
@@ -549,6 +558,7 @@ impl Model {
             None => "= changed.dom".to_owned(),
         };
         let dom = self.dom_sql(gtype, "t");
+        let closure_dom = self.dom_sql(gtype, "c");
         let changed = transition_tables
             .iter()
             .map(|table| format!("SELECT t.member, {dom} FROM {table} t"))
@@ -561,7 +571,7 @@ impl Model {
                 UNION
                 SELECT c.member, changed.dom FROM changed, LATERAL (
                     SELECT member FROM {closure_leaf} c
-                    WHERE c.role = changed.member AND c.dom {reaching} OFFSET 0
+                    WHERE c.role = changed.member AND {closure_dom} {reaching} OFFSET 0
                 ) c
             )"
         )
@@ -577,9 +587,14 @@ impl Model {
     /// node count, a digest of the node set and the rows locked or added.
     fn lock_nodes_sql(&self, gtype: &str, transition_tables: &[&str], skip_locked: bool) -> String {
         let role_leaf = self.rule_leaf_name(gtype);
-        let (model, quoted_gtype) = (self.name.quoted(), gtype.quoted());
         let affected = self.affected_sql(gtype, transition_tables);
         let node_leaf = self.node_leaf_name(gtype);
+        let node_dom = self.dom_sql(gtype, "n");
+        let node_columns = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            "dom, member"
+        } else {
+            "member"
+        };
         let wait = if skip_locked { " SKIP LOCKED" } else { "" };
         let dom = self.dom_sql(gtype, "l");
         let within = match self.wildcard(gtype) {
@@ -588,10 +603,10 @@ impl Model {
         };
         let lock_nodes = |rewritten: &str, strength: &str| {
             format!(
-                "SELECT 1 FROM {node_leaf}
-                WHERE model = {model} AND gtype = {quoted_gtype} AND (SELECT small FROM size)
-                AND (dom, member) IN (SELECT dom, member FROM nodes WHERE rewritten = {rewritten})
-                ORDER BY dom, member FOR {strength}{wait}"
+                "SELECT 1 FROM {node_leaf} n
+                WHERE (SELECT small FROM size)
+                AND ({node_dom}, n.member) IN (SELECT dom, member FROM nodes WHERE rewritten = {rewritten})
+                ORDER BY {node_dom}, n.member FOR {strength}{wait}"
             )
         };
         let (rewrite, reuse) = (
@@ -610,8 +625,8 @@ impl Model {
             ), size AS (
                 SELECT count(*) AS nodes, count(*) <= $1 AS small FROM nodes
             ), added AS (
-                INSERT INTO {node_leaf} (model, gtype, dom, member)
-                SELECT {model}, {quoted_gtype}, dom, member FROM nodes WHERE (SELECT small FROM size)
+                INSERT INTO {node_leaf} ({node_columns})
+                SELECT {node_columns} FROM nodes WHERE (SELECT small FROM size)
                 ORDER BY dom, member
                 ON CONFLICT DO NOTHING
                 RETURNING 1
@@ -668,17 +683,22 @@ impl Model {
         )
     }
 
-    /// Statements that recompute pgcasbin.subject_level the way casbin-go orders subjects: BFS levels
+    /// Statements that recompute the subject levels the way casbin-go orders subjects: BFS levels
     /// from the roots of g per literal domain; with several paths the deepest wins; members never
     /// reached from a root (cycles) get level 1.
     fn subject_levels_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
-            let model = self.name.quoted();
+            let subject_levels = self.subject_level_table_name();
             let role_leaf = self.rule_leaf_name("g");
             let dom = self.dom_sql("g", "l");
-            yield format!("DELETE FROM {EXTSCHEMA}.subject_level WHERE model = {model}");
+            let (columns, values) = if dom == "l.dom" {
+                ("dom, name, level", "nodes.dom, ")
+            } else {
+                ("name, level", "")
+            };
+            yield format!("DELETE FROM {subject_levels}");
             yield format!(
-                "INSERT INTO {EXTSCHEMA}.subject_level (model, dom, name, level)
+                "INSERT INTO {subject_levels} ({columns})
                 WITH RECURSIVE links AS (
                     SELECT DISTINCT l.member AS child, l.role AS parent, {dom} AS dom
                     FROM {role_leaf} l
@@ -697,7 +717,7 @@ impl Model {
                     FROM walk JOIN links ON links.dom = walk.dom AND links.parent = walk.name
                     WHERE walk.level < 64
                 )
-                SELECT {model}, nodes.dom, nodes.name, coalesce(levels.level, 1)
+                SELECT {values}nodes.name, coalesce(levels.level, 1)
                 FROM nodes LEFT JOIN (
                     SELECT dom, name, max(level) AS level FROM walk GROUP BY dom, name
                 ) levels USING (dom, name)"

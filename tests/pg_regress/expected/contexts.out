@@ -72,13 +72,13 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
    InitPlan 1
      ->  Append
            ->  Result
-           ->  Seq Scan on role_closure_ctx__g c
-                 Filter: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Seq Scan on _role_closure_ctx__g c
+                 Filter: (member = 'alice'::text)
    InitPlan 2
      ->  Append
            ->  Result
-           ->  Seq Scan on role_closure_ctx__g c_1
-                 Filter: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Seq Scan on _role_closure_ctx__g c_1
+                 Filter: (member = 'alice'::text)
    ->  Nested Loop Semi Join
          Join Filter: ((d.path = rule_ctx__p2.obj) OR ((strpos(rule_ctx__p2.obj, '*'::text) > 0) AND starts_with(d.path, "left"(rule_ctx__p2.obj, (strpos(rule_ctx__p2.obj, '*'::text) - 1)))))
          ->  Seq Scan on ctx_docs d

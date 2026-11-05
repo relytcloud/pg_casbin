@@ -18,10 +18,10 @@ $$, model => 'rbac');
 
 -- Each rule type is a table with a column per field; its fields are its primary key.
 \d pgcasbin.rule_rbac__p
-                           Table "pgcasbin.rule_rbac__p"
- Column |  Type  | Collation | Nullable |                  Default                  
---------+--------+-----------+----------+-------------------------------------------
- id     | bigint |           | not null | nextval('pgcasbin.rule_id_seq'::regclass)
+                            Table "pgcasbin.rule_rbac__p"
+ Column |  Type  | Collation | Nullable |                  Default                   
+--------+--------+-----------+----------+--------------------------------------------
+ id     | bigint |           | not null | nextval('pgcasbin._rule_id_seq'::regclass)
  sub    | text   |           | not null | ''::text
  obj    | text   |           | not null | ''::text
  act    | text   |           | not null | ''::text
@@ -39,10 +39,10 @@ Triggers:
     rule_update AFTER UPDATE ON pgcasbin.rule_rbac__p REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION pgcasbin._rule_changed('rbac', 'p')
 
 \d pgcasbin.rule_rbac__g
-                           Table "pgcasbin.rule_rbac__g"
- Column |  Type  | Collation | Nullable |                  Default                  
---------+--------+-----------+----------+-------------------------------------------
- id     | bigint |           | not null | nextval('pgcasbin.rule_id_seq'::regclass)
+                            Table "pgcasbin.rule_rbac__g"
+ Column |  Type  | Collation | Nullable |                  Default                   
+--------+--------+-----------+----------+--------------------------------------------
+ id     | bigint |           | not null | nextval('pgcasbin._rule_id_seq'::regclass)
  member | text   |           | not null | ''::text
  role   | text   |           | not null | ''::text
 Indexes:
@@ -145,8 +145,8 @@ limit 50;
            InitPlan 1
              ->  Append
                    ->  Result
-                   ->  Seq Scan on role_closure_rbac__g c
-                         Filter: ((member = 'alice'::text) AND (dom = ''::text))
+                   ->  Seq Scan on _role_closure_rbac__g c
+                         Filter: (member = 'alice'::text)
            ->  Index Only Scan using rule_rbac__p_casbin3 on rule_rbac__p rule_rbac__p_1
                  Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
            ->  Subquery Scan on "*SELECT* 2_1"
@@ -155,8 +155,8 @@ limit 50;
    InitPlan 3
      ->  Append
            ->  Result
-           ->  Seq Scan on role_closure_rbac__g c_1
-                 Filter: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Seq Scan on _role_closure_rbac__g c_1
+                 Filter: (member = 'alice'::text)
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
          ->  Nested Loop Semi Join
@@ -192,7 +192,7 @@ select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
  t
 (1 row)
 
-select member, role, depth from pgcasbin.role_closure where model = 'rbac' order by 1, 2;
+select member, role, depth from pgcasbin._role_closure_rbac__g order by 1, 2;
  member |  role  | depth 
 --------+--------+-------
         |        |     0

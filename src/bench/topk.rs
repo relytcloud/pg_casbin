@@ -40,7 +40,7 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
                select 'u01', 'i' || i, 'read' from generate_series(1001, 1010) i;
              analyze item;
              analyze pgcasbin.rule_topk__p, pgcasbin.rule_topk__g2;
-             analyze pgcasbin.role_closure;"
+             analyze pgcasbin._role_closure_topk__g, pgcasbin._role_closure_topk__g2;"
         ))
         .unwrap();
     }

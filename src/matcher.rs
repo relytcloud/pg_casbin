@@ -370,19 +370,17 @@ impl Bound<'_> {
                 conds.push(format!("{alias}.{column} = {arg}"));
             }
         }
-        let dom = if f.args.len() == 3 {
+        // Role definitions without a domain have closures without one.
+        if f.args.len() == 3 {
             let d = f.args[2].deparse(self)?.into_text()?;
-            match self.model.wildcard(f.name.as_str()) {
+            conds.push(match self.model.wildcard(f.name.as_str()) {
                 Some(w) => format!(
                     "({alias}.depth = 0 or {alias}.dom in ({d}, {}))",
                     w.quoted()
                 ),
                 None => format!("({alias}.depth = 0 or {alias}.dom = {d})"),
-            }
-        } else {
-            format!("{alias}.dom = ''")
-        };
-        conds.push(dom);
+            });
+        }
         Ok(format!("({})", conds.join(" and ")))
     }
 
@@ -494,10 +492,10 @@ impl Deparse for FnCallExpr {
             let (member, role) = (text_arg(0)?, text_arg(1)?);
             let dom = if arity == 3 { Some(text_arg(2)?) } else { None };
             let closure = m.model.closure_leaf_name(g);
-            let d = dom.as_deref().unwrap_or("''");
-            let dom = match m.model.wildcard(g) {
-                Some(w) => format!("c.dom in ({d}, {})", w.quoted()),
-                None => format!("c.dom = {d}"),
+            let dom = match (dom, m.model.wildcard(g)) {
+                (Some(d), Some(w)) => format!(" and c.dom in ({d}, {})", w.quoted()),
+                (Some(d), None) => format!(" and c.dom = {d}"),
+                (None, _) => String::new(),
             };
             let rule_bound =
                 |a: &Expr| !matches!(m.resolve(a), Some(Operand::R(_) | Operand::Lit(_)));
@@ -505,13 +503,13 @@ impl Deparse for FnCallExpr {
             // they probe the rule indexes, where an IN join could scan every rule of the other fields.
             let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
                 (false, true) => format!(
-                    "({role} = any (array(select {member} union all select c.role from {closure} c where c.member = {member} and {dom})))"
+                    "({role} = any (array(select {member} union all select c.role from {closure} c where c.member = {member}{dom})))"
                 ),
                 (true, false) => format!(
-                    "({member} = any (array(select {role} union all select c.member from {closure} c where c.role = {role} and {dom})))"
+                    "({member} = any (array(select {role} union all select c.member from {closure} c where c.role = {role}{dom})))"
                 ),
                 _ => format!(
-                    "({member} = {role} or exists (select 1 from {closure} c where c.member = {member} and c.role = {role} and {dom}))"
+                    "({member} = {role} or exists (select 1 from {closure} c where c.member = {member} and c.role = {role}{dom}))"
                 ),
             };
             return Ok(Sql::new(sql, Ty::Bool));
@@ -813,9 +811,10 @@ impl Model {
                 if effect == Effect::SubjectPriority {
                     let dom = column("dom").unwrap_or_else(|| "''".into());
                     keys.push(format!(
-                        "coalesce((select l.level from {EXTSCHEMA}.subject_level l \
-                         where l.model = {} and l.dom = {dom} and l.name = p.v0), 0) desc",
-                        self.name.quoted()
+                        "coalesce((select l.level from {} l \
+                         where {} = {dom} and l.name = p.v0), 0) desc",
+                        self.subject_level_table_name(),
+                        self.dom_sql("g", "l")
                     ));
                 }
                 keys.push("p.id".into());
