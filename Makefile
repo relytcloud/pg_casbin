@@ -9,3 +9,12 @@ export PGOPTIONS = -c session_preload_libraries=pg_casbin
 
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+# `make check-ext` runs tests/pg_regress_ext, which need pgvecto.rs and pg_search
+# (tests/pg_regress_ext/install.sh), on a temporary instance that preloads them.
+REGRESS_EXT = $(sort $(basename $(notdir $(wildcard tests/pg_regress_ext/sql/*.sql))))
+
+check-ext:
+	$(pg_regress_installcheck) --temp-instance=tests/pg_regress_ext/tmp_check \
+		--temp-config=tests/pg_regress_ext/postgresql.conf --inputdir=tests/pg_regress_ext \
+		--outputdir=tests/pg_regress_ext --load-extension=pg_casbin --launcher=$(CURDIR)/tests/pg_regress/launcher $(REGRESS_EXT)

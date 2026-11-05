@@ -18,3 +18,8 @@ tests/isolation/regression.out
 
 # Binary from `go build` in the casbin-go reference harness.
 /tests/casbin-go/casbin-go
+tests/pg_regress_ext/results
+tests/pg_regress_ext/tmp_check
+tests/pg_regress_ext/log
+tests/pg_regress_ext/regression.diffs
+tests/pg_regress_ext/regression.out

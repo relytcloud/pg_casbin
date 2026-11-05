@@ -1,0 +1,225 @@
+-- Top-k vector search over the items a user may read, with a pgvecto.rs HNSW index. enforce is
+-- inlined as a semi-join, so the index scan streams in distance order and stops after k
+-- permitted rows instead of ranking every permitted item or every item.
+create extension vectors;
+set search_path = public, vectors;
+set max_parallel_workers_per_gather = 0;
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+$$, 'docs');
+ create_model 
+--------------
+ 
+(1 row)
+
+-- 10000 items in 100 folders. u50, u10 and u1 read 50, 10 and 1 folders; u01 reads 10 items.
+select setseed(0.5);
+ setseed 
+---------
+ 
+(1 row)
+
+create table item (id text primary key, folder int, emb vector(8));
+insert into item select 'i' || i, i % 100, array(select random() from generate_series(1, 8) where i > 0)::real[]::vector
+from generate_series(1, 10000) i;
+create index item_emb_idx on item using vectors (emb vector_l2_ops) with (options = $$[indexing.hnsw]$$);
+select pgcasbin.add_roles(array(select array[id, 'f' || folder] from item), gtype => 'g2', model => 'docs');
+ add_roles 
+-----------
+ t
+(1 row)
+
+select pgcasbin.add_policies(array(
+  select array['u50', 'f' || f, 'read'] from generate_series(0, 49) f union all
+  select array['u10', 'f' || f, 'read'] from generate_series(0, 9) f union all
+  select array['u1', 'f7', 'read'] union all
+  select array['u01', 'i' || i, 'read'] from generate_series(1001, 1010) i
+), model => 'docs');
+ add_policies 
+--------------
+ t
+(1 row)
+
+analyze;
+-- The items each user may read, written out independently of the model.
+create table allowed (sub text, id text);
+insert into allowed
+select 'u50', id from item where folder < 50 union all
+select 'u10', id from item where folder < 10 union all
+select 'u1', id from item where folder = 7 union all
+select 'u01', 'i' || i from generate_series(1001, 1010) i;
+-- The plan is the same at every selectivity: the index scan reads about k / selectivity rows,
+-- from a few more than k for u50 to nearly every item for u01, whose 10 items a plan starting
+-- from the rules would find directly.
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where pgcasbin.enforce(array['u50', item.id, 'read'], 'docs')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+                                                                      QUERY PLAN                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   InitPlan 1
+     ->  Append (actual rows=1 loops=1)
+           ->  Result (actual rows=1 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+                 Filter: ((member = 'u50'::text) AND (dom = ''::text))
+   ->  Nested Loop Semi Join (actual rows=10 loops=1)
+         ->  Index Scan using item_emb_idx on item (actual rows=22 loops=1)
+               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+         ->  Append (actual rows=0 loops=22)
+               ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=22)
+                     Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
+                     Heap Fetches: 10
+                     SubPlan 2
+                       ->  Append (actual rows=2 loops=22)
+                             ->  Result (actual rows=1 loops=22)
+                             ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=22)
+                                   Index Cond: ((member = item.id) AND (dom = ''::text))
+                                   Heap Fetches: 22
+               ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=12)
+                     Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
+                     ->  Result (actual rows=0 loops=12)
+                           One-Time Filter: false
+(23 rows)
+
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where pgcasbin.enforce(array['u10', item.id, 'read'], 'docs')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+                                                                      QUERY PLAN                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   InitPlan 1
+     ->  Append (actual rows=1 loops=1)
+           ->  Result (actual rows=1 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+                 Filter: ((member = 'u10'::text) AND (dom = ''::text))
+   ->  Nested Loop Semi Join (actual rows=10 loops=1)
+         ->  Index Scan using item_emb_idx on item (actual rows=98 loops=1)
+               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+         ->  Append (actual rows=0 loops=98)
+               ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=98)
+                     Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
+                     Heap Fetches: 10
+                     SubPlan 2
+                       ->  Append (actual rows=2 loops=98)
+                             ->  Result (actual rows=1 loops=98)
+                             ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=98)
+                                   Index Cond: ((member = item.id) AND (dom = ''::text))
+                                   Heap Fetches: 98
+               ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=88)
+                     Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
+                     ->  Result (actual rows=0 loops=88)
+                           One-Time Filter: false
+(23 rows)
+
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where pgcasbin.enforce(array['u1', item.id, 'read'], 'docs')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+                                                                       QUERY PLAN                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   InitPlan 1
+     ->  Append (actual rows=1 loops=1)
+           ->  Result (actual rows=1 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+                 Filter: ((member = 'u1'::text) AND (dom = ''::text))
+   ->  Nested Loop Semi Join (actual rows=10 loops=1)
+         ->  Index Scan using item_emb_idx on item (actual rows=777 loops=1)
+               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+         ->  Append (actual rows=0 loops=777)
+               ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=777)
+                     Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
+                     Heap Fetches: 10
+                     SubPlan 2
+                       ->  Append (actual rows=2 loops=777)
+                             ->  Result (actual rows=1 loops=777)
+                             ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=777)
+                                   Index Cond: ((member = item.id) AND (dom = ''::text))
+                                   Heap Fetches: 777
+               ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=767)
+                     Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
+                     ->  Result (actual rows=0 loops=767)
+                           One-Time Filter: false
+(23 rows)
+
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+                                                                       QUERY PLAN                                                                        
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   InitPlan 1
+     ->  Append (actual rows=1 loops=1)
+           ->  Result (actual rows=1 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+                 Filter: ((member = 'u01'::text) AND (dom = ''::text))
+   ->  Nested Loop Semi Join (actual rows=10 loops=1)
+         ->  Index Scan using item_emb_idx on item (actual rows=9800 loops=1)
+               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+         ->  Append (actual rows=0 loops=9800)
+               ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=9800)
+                     Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
+                     Heap Fetches: 10
+                     SubPlan 2
+                       ->  Append (actual rows=2 loops=9800)
+                             ->  Result (actual rows=1 loops=9800)
+                             ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=9800)
+                                   Index Cond: ((member = item.id) AND (dom = ''::text))
+                                   Heap Fetches: 9800
+               ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=9790)
+                     Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
+                     ->  Result (actual rows=0 loops=9790)
+                           One-Time Filter: false
+(23 rows)
+
+-- Every result is permitted, and the results are the exact top 10 of the permitted items, up to
+-- the index's approximation.
+create table ann as
+select u.sub, t.id from (values ('u50'), ('u10'), ('u1'), ('u01')) u(sub), lateral (
+  select id from item
+  where pgcasbin.enforce(array[u.sub, item.id, 'read'], 'docs')
+  order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+  limit 10) t;
+create table exact as
+select u.sub, t.id from (values ('u50'), ('u10'), ('u1'), ('u01')) u(sub), lateral (
+  select id from item
+  where id in (select id from allowed where allowed.sub = u.sub)
+  order by (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]') + 0
+  limit 10) t;
+select sub, count(*) as results,
+  bool_and((sub, id) in (select * from allowed)) as permitted,
+  count(*) filter (where (sub, id) in (select * from exact)) >= 9 as recall_90
+from ann group by sub order by sub;
+ sub | results | permitted | recall_90 
+-----+---------+-----------+-----------
+ u01 |      10 | t         | t
+ u1  |      10 | t         | t
+ u10 |      10 | t         | t
+ u50 |      10 | t         | t
+(4 rows)
+
+drop table item, allowed, ann, exact;
+select pgcasbin.drop_model('docs');
+ drop_model 
+------------
+ 
+(1 row)
+
+drop extension vectors;
