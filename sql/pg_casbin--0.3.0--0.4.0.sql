@@ -55,3 +55,13 @@ create or replace function @extschema@.get_role(gtype text default 'g', model te
     where r.model = get_role.model and r.ptype = get_role.gtype
     order by r.id
   $$;
+
+-- Matcher built-ins are stable, so that the planner does not evaluate them on a check's empty rule.
+alter function @extschema@.key_match(text, text) stable;
+alter function @extschema@.key_match2(text, text) stable;
+alter function @extschema@.key_match3(text, text) stable;
+alter function @extschema@.key_match4(text, text) stable;
+alter function @extschema@.key_match5(text, text) stable;
+alter function @extschema@.regex_match(text, text) stable;
+alter function @extschema@.glob_match(text, text) stable;
+alter function @extschema@.ip_match(text, text) stable;

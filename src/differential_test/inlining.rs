@@ -138,6 +138,35 @@ mod tests {
         assert_eq!(texts(&q("alice")), alice);
     }
 
+    /// ipMatch rejects the empty rule's '' network, yet with rules that rule is never read, also
+    /// when the planner sees the other request fields as constants.
+    #[pg_test]
+    fn builtins_skip_the_empty_rule_while_planning() {
+        setup(
+            "ipm",
+            "
+[request_definition]
+r = sub, obj, ip
+[policy_definition]
+p = sub, obj, ip
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && ipMatch(r.ip, p.ip)
+",
+            "p, alice, doc, 192.168.0.0/16",
+        );
+        Spi::run("create table ipm_docs (o text); insert into ipm_docs values ('doc'), ('x')")
+            .unwrap();
+        assert_eq!(
+            texts(
+                "select o || ':' || pgcasbin.enforce(array['alice', d.o, '192.168.1.5'], 'ipm') \
+                 from ipm_docs d order by o"
+            ),
+            ["doc:true", "x:false"]
+        );
+    }
+
     #[pg_test]
     fn runs_in_parallel_workers() {
         setup("par", RBAC, "p, reader, data, read\ng, alice, reader");

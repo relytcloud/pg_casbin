@@ -561,11 +561,13 @@ impl Deparse for FnCallExpr {
 }
 
 /// Defines a SQL function per Casbin built-in, evaluated by casbin-rs's function of the same
-/// name. Matchers translate keyMatch to SQL instead, so it can use indexes.
+/// name. Matchers translate keyMatch to SQL instead, so it can use indexes. Stable rather than
+/// immutable: the planner would otherwise evaluate them on the empty rule of a check, whose ''
+/// fields some reject, though that rule is only read when there are no rules.
 macro_rules! builtins {
     ($($function:ident),* $(,)?) => {$(
         #[doc = concat!("casbin-rs's `", stringify!($function), "(key, pattern)`.")]
-        #[pg_extern(immutable, parallel_safe)]
+        #[pg_extern(stable, parallel_safe)]
         fn $function(key: &str, pattern: &str) -> bool {
             casbin::function_map::$function(key, pattern)
         }
