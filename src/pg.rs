@@ -1,9 +1,10 @@
 //! Postgres helpers.
 
-use pgrx::FromDatum;
 use pgrx::pg_sys::{self, NodeTag};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
+use pgrx::{FromDatum, PgList};
+use std::ffi::CString;
 use std::fmt::Display;
 
 /// Raises `e` as a Postgres ERROR, as pgrx does for a `#[pg_extern]` returning `Err`.
@@ -46,6 +47,40 @@ impl Quote for str {
 
     fn ident(&self) -> String {
         format!("\"{}\"", self.replace('"', "\"\""))
+    }
+}
+
+/// Whether `columns` is a list of column definitions and nothing else, as in
+/// `CREATE TABLE t (columns)`. Raises the syntax error if it does not parse.
+pub fn is_column_list(columns: &str) -> bool {
+    let Ok(sql) = CString::new(format!("CREATE TABLE t ({columns})")) else {
+        return false;
+    };
+    unsafe {
+        let stmts = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::raw_parser(
+            sql.as_ptr(),
+            pg_sys::RawParseMode::RAW_PARSE_DEFAULT,
+        ));
+        let [stmt] = stmts.iter_ptr().collect::<Vec<_>>()[..] else {
+            return false;
+        };
+        let create = (*stmt).stmt;
+        if !is_node(create, NodeTag::T_CreateStmt) {
+            return false;
+        }
+        let c = &*create.cast::<pg_sys::CreateStmt>();
+        c.inhRelations.is_null()
+            && c.partbound.is_null()
+            && c.partspec.is_null()
+            && c.ofTypename.is_null()
+            && c.constraints.is_null()
+            && c.options.is_null()
+            && c.oncommit == pg_sys::OnCommitAction::ONCOMMIT_NOOP
+            && c.tablespacename.is_null()
+            && c.accessMethod.is_null()
+            && PgList::<pg_sys::Node>::from_pg(c.tableElts)
+                .iter_ptr()
+                .all(|e| is_node(e, NodeTag::T_ColumnDef))
     }
 }
 

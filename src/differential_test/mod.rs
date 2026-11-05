@@ -298,7 +298,9 @@ fn differential_with(
 
 /// The closure rows of every role definition of `model`, as `gtype dom member role depth`.
 fn closure_rows(model: &str) -> Vec<String> {
-    let m = crate::model::Model::new_from_cached(model).unwrap().unwrap();
+    let m = crate::model::Model::new_from_cached(model)
+        .unwrap()
+        .unwrap();
     let rows = m
         .role_types()
         .map(|(g, _)| {

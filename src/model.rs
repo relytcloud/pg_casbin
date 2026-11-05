@@ -50,6 +50,14 @@ pub(crate) enum Error {
     DuplicatePolicyField { name: String, field: String },
     #[error("policy definition {name} has field \"id\", the column of insertion order")]
     ReservedPolicyField { name: String },
+    #[error("unknown pg_casbin directive: {0}")]
+    UnknownDirective(String),
+    #[error("{EXTRA_COLUMNS} must follow a policy or role definition: {0}")]
+    MisplacedExtraColumns(String),
+    #[error("{EXTRA_COLUMNS} given twice for {0}")]
+    DuplicateExtraColumns(String),
+    #[error("{EXTRA_COLUMNS} follows {0}, which Casbin does not load")]
+    ExtraColumnsOfUnloadedDefinition(String),
     #[error("role definition {name} \"{value}\" is not supported")]
     UnsupportedRoleDefinition { name: String, value: String },
     #[error("policy effect {0} is not supported")]
@@ -109,6 +117,10 @@ pub struct Model {
     pub max_hierarchy_level: i32,
     /// Role links in this domain apply in every domain.
     role_domain_wildcard: Option<String>,
+
+    /// Column definitions the rule tables have besides the fields, by rule type, from
+    /// `#[pg_casbin.extra_columns]` lines: see `extra_columns`.
+    pub extra_columns: HashMap<String, String>,
 
     // Per-backend state, not stored in pgcasbin.model.
     /// `checks`, each prepared on first `enforce()` in its context.
@@ -267,6 +279,47 @@ fn index(suffix: &str) -> Option<u8> {
     }
 }
 
+/// The comment line declaring extra columns of a rule table.
+const EXTRA_COLUMNS: &str = "#[pg_casbin.extra_columns]";
+
+/// The `#[pg_casbin.extra_columns]` lines of a model config, by the policy or role definition each
+/// follows; Casbin skips them as comments. Columns are SQL column definitions:
+///
+/// ```text
+/// [policy_definition]
+/// p = sub, obj, act
+/// #[pg_casbin.extra_columns] product text not null, created_at timestamptz default now()
+/// ```
+///
+/// gives `{"p": "product text not null, created_at timestamptz default now()"}`.
+fn extra_columns(conf: &str) -> Result<HashMap<String, String>, Error> {
+    let mut columns = HashMap::new();
+    let (mut section, mut key) = ("", None);
+    for line in conf.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            (section, key) = (name, None);
+        } else if line.starts_with("#[pg_casbin.") {
+            let sql = line
+                .strip_prefix(EXTRA_COLUMNS)
+                .ok_or_else(|| Error::UnknownDirective(line.to_owned()))?;
+            let key: &str = key
+                .filter(|_| matches!(section, "policy_definition" | "role_definition"))
+                .ok_or_else(|| Error::MisplacedExtraColumns(line.to_owned()))?;
+            if columns
+                .insert(key.to_owned(), sql.trim().to_owned())
+                .is_some()
+            {
+                return Err(Error::DuplicateExtraColumns(key.to_owned()));
+            }
+        } else if !line.starts_with(['#', ';'])
+            && let Some((name, _)) = line.split_once('=')
+        {
+            key = Some(name.trim());
+        }
+    }
+    Ok(columns)
+}
+
 /// Definitions per section: a `Context` holds their indexes as u8.
 const MAX_DEFINITIONS: usize = u8::MAX as usize + 1;
 
@@ -370,6 +423,7 @@ impl Model {
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
             return Err(Error::WildcardWithoutDomain);
         }
+        let extra_columns = extra_columns(conf)?;
         let mut m = Model {
             requests,
             policies,
@@ -379,9 +433,13 @@ impl Model {
             name: name.to_owned(),
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
+            extra_columns,
             prepared_checks: RefCell::default(),
             ivm_plans: RefCell::default(),
         };
+        if let Some(ptype) = m.extra_columns.keys().find(|t| m.field_names(t).is_none()) {
+            return Err(Error::ExtraColumnsOfUnloadedDefinition(ptype.clone()));
+        }
         for i in 0..m.matchers.len() {
             let (rs, ps) = m.definitions_read(&matcher::parse(&m.matchers[i].expr)?);
             if let ([] | [_], [] | [_]) = (&rs[..], &ps[..]) {
@@ -815,6 +873,12 @@ fn create_model(
                 source,
             }
         })?;
+    for (ptype, columns) in &c.extra_columns {
+        crate::pg::is_column_list(columns).ok_or_else(|| crate::Error::InvalidExtraColumns {
+            ptype: ptype.clone(),
+            columns: columns.clone(),
+        })?;
+    }
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         let inserted = client
             .update(
@@ -1389,6 +1453,70 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             err(RBAC.replace("p = sub, obj, act", "p = id, obj, act"))
                 .contains("policy definition p has field \"id\"")
         );
+    }
+
+    #[test]
+    fn reads_extra_columns_after_definitions() {
+        let conf = RBAC_DOM
+            .replace(
+                "p = sub, dom, obj, act, eft\n",
+                "p = sub, dom, obj, act, eft\n#[pg_casbin.extra_columns] product text not null\n",
+            )
+            .replace(
+                "g2 = _, _\n",
+                "g2 = _, _\n  #[pg_casbin.extra_columns]  created_at timestamptz default now()\n",
+            );
+        let m = compile(&conf, 10, None).unwrap();
+        let mut columns: Vec<_> = m.extra_columns.iter().collect();
+        columns.sort();
+        assert_eq!(
+            columns,
+            [
+                (
+                    &"g2".to_owned(),
+                    &"created_at timestamptz default now()".to_owned()
+                ),
+                (&"p".to_owned(), &"product text not null".to_owned())
+            ]
+        );
+        // Casbin skips them as comments.
+        assert_eq!(assertions(&conf), assertions(RBAC_DOM));
+        let err = |conf: String| compile(&conf, 10, None).err().unwrap();
+        assert!(
+            err(RBAC.replace(
+                "[policy_definition]\n",
+                "[policy_definition]\n#[pg_casbin.extra_columns] x text\n"
+            ))
+            .contains("must follow a policy or role definition")
+        );
+        assert!(
+            err(RBAC.replace("m = g(", "#[pg_casbin.extra_columns] x text\nm = g("))
+                .contains("must follow a policy or role definition")
+        );
+        assert!(
+            err(RBAC.replace(
+                "g = _, _\n",
+                "g = _, _\n#[pg_casbin.extra_columns] x text\n#[pg_casbin.extra_columns] y text\n"
+            ))
+            .contains("given twice for g")
+        );
+        assert!(
+            err(RBAC.replace("g = _, _\n", "g = _, _\n#[pg_casbin.extra_column] x text\n"))
+                .contains("unknown pg_casbin directive")
+        );
+        assert!(
+            err(RBAC.replace(
+                "p = sub, obj, act\n",
+                "p = sub, obj, act\np3 = sub\n#[pg_casbin.extra_columns] x text\n"
+            ))
+            .contains("follows p3, which Casbin does not load")
+        );
+        // Matchers read fields only.
+        let conf = RBAC.replace(
+            "p = sub, obj, act\n",
+            "p = sub, obj, act\n#[pg_casbin.extra_columns] x text\n",
+        );
+        assert!(compile(&conf.replace("r.act == p.act", "r.act == p.x"), 10, None).is_err());
     }
 
     const MULTIPLE: &str = "

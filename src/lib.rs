@@ -66,6 +66,10 @@ enum Error {
     ConcurrentRoleChange(String),
     #[error("cannot compile model \"{name}\": {source}")]
     Config { name: String, source: model::Error },
+    #[error(
+        "extra columns of {ptype} must be column definitions only, as in CREATE TABLE: {columns}"
+    )]
+    InvalidExtraColumns { ptype: String, columns: String },
 
     // Requests.
     #[error("a request must be a one-dimensional array")]

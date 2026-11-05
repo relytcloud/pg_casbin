@@ -125,4 +125,64 @@ mod tests {
             "select pgcasbin.has_link('nobody', 'nobody', model => 'hl')"
         ));
     }
+
+    /// Extra columns are the user's: enforce does not read them, and they are not part of a
+    /// rule's identity.
+    #[pg_test]
+    fn extra_columns_are_stored_with_rules() {
+        let conf = RBAC.replace(
+            "g = _, _\n",
+            "g = _, _\n#[pg_casbin.extra_columns] product text not null, at timestamptz default now()\n",
+        );
+        setup("extra", &conf, "p, reader, data, read");
+        Spi::run("insert into pgcasbin.rule_extra__g (member, role, product) values ('alice', 'reader', 'kb')")
+            .unwrap();
+        assert!(pg_enforce("extra", &["alice", "data", "read"]));
+        assert!(bools(
+            "select at is not null from pgcasbin.rule_extra__g where product = 'kb'"
+        ));
+        assert_eq!(
+            texts(
+                "select concat_ws(',', ptype, v0, v1) from pgcasbin.rule_extra where ptype = 'g'"
+            ),
+            ["g,alice,reader"]
+        );
+        // The same rule with other extra columns is the same rule.
+        Spi::run(
+            "insert into pgcasbin.rule_extra__g (member, role, product) values ('alice', 'reader', 'other') \
+             on conflict do nothing",
+        )
+        .unwrap();
+        assert_eq!(texts("select product from pgcasbin.rule_extra__g"), ["kb"]);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "extra columns of g must be column definitions only")]
+    fn extra_columns_take_column_definitions_only() {
+        let conf = RBAC.replace(
+            "g = _, _\n",
+            "g = _, _\n#[pg_casbin.extra_columns] product text) inherits (pgcasbin.model\n",
+        );
+        setup("extrabad", &conf, "");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "extra columns of g must be column definitions only")]
+    fn extra_columns_are_one_statement() {
+        let conf = RBAC.replace(
+            "g = _, _\n",
+            "g = _, _\n#[pg_casbin.extra_columns] product text); drop table pgcasbin.model; --\n",
+        );
+        setup("extrainj", &conf, "");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "specified more than once")]
+    fn extra_columns_are_not_fields() {
+        let conf = RBAC.replace(
+            "p = sub, obj, act\n",
+            "p = sub, obj, act\n#[pg_casbin.extra_columns] sub text\n",
+        );
+        setup("extradup", &conf, "");
+    }
 }

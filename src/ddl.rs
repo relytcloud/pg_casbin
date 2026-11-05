@@ -88,10 +88,15 @@ impl Model {
                     .iter()
                     .map(|c| format!("{c} text NOT NULL DEFAULT ''"))
                     .join(", ");
+                let extra = self
+                    .extra_columns
+                    .get(&ptype)
+                    .map_or_else(String::new, |c| format!("{c},"));
                 yield format!(
                     "CREATE TABLE {rule_leaf} (
                         id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}._rule_id_seq'),
                         {fields},
+                        {extra}
                         PRIMARY KEY ({})
                     )",
                     columns.join(", ")

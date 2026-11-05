@@ -14,7 +14,7 @@ comment on function @extschema@.usage_guide() is
 'Returns the pg_casbin usage guide (markdown). Per-function details are these comments: \df+ pgcasbin.*';
 
 comment on function @extschema@.create_model(text, text, int, text) is
-'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores, and creates its rule tables pgcasbin.rule_<model>__<ptype>, with a column per field, and view pgcasbin.rule_<model>. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Superuser or granted.';
+'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores, and creates its rule tables pgcasbin.rule_<model>__<ptype>, with a column per field and the column definitions of a #[pg_casbin.extra_columns] comment line after the definition, and view pgcasbin.rule_<model>. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Superuser or granted.';
 comment on function @extschema@.drop_model(text) is
 'drop_model(model): drops a model with its rule tables and view. Re-create a model to change it. Superuser or granted.';
 comment on function @extschema@.refresh_model(text) is

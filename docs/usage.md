@@ -110,8 +110,16 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 - Triggers keep role hierarchies current, in the same transaction: a check sees exactly the rules visible to its transaction, and a failed or rolled-back write leaves nothing behind. There is no cache to reload.
 - Every change sends `NOTIFY casbin_policy, '<model>'` for applications that also run Casbin enforcers.
 - Views `pgcasbin.rule_<model>` and `pgcasbin.rule` (with a `model` column) show the rules in Casbin's SQL adapter layout, `id`, `ptype`, `v0`..`v5`, for reading.
-- Indexes, constraints and row-level security on rule tables are the user's to add. `refresh_model` re-creates only the indexes and statistics it names `<table>_casbin<n>`. `drop_model` drops the tables.
+- Extra columns, which checks never read, hold whatever the application keeps with a rule: where it came from, who wrote it, which writer it belongs to. Declare them as SQL column definitions in a comment line after a definition, which Casbin skips; they are not part of a rule's identity, nor of the views.
+- Indexes, constraints and row-level security on rule tables are the user's to add, also on extra columns. `refresh_model` re-creates only the indexes and statistics it names `<table>_casbin<n>`. `drop_model` drops the tables.
 - `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin._role_closure_<model>__<gtype>`.
+
+```
+# Extra columns of p, in a model config:
+[policy_definition]
+p = sub, obj, act
+#[pg_casbin.extra_columns] product text not null, created_at timestamptz not null default now()
+```
 
 ```sql
 insert into pgcasbin.rule_my_model__p (sub, obj, act) values ('reader', 'doc3', 'read');
