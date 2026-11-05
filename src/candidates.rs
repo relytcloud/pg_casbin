@@ -67,6 +67,18 @@ pub fn with_bound_params<R>(params: pg_sys::ParamListInfo, f: impl FnOnce() -> R
     r
 }
 
+/// What an inlined check gets to start from the few rows it can match (see `filter`).
+pub enum Listing {
+    /// A condition to add to the check, decided when planning.
+    Filter(*mut pg_sys::Node),
+    /// `few` and `member` for two copies of the check's query, starting from the candidates or
+    /// not, of which only one runs, decided when the query runs (see `gate` and `duplicate`).
+    Gate {
+        few: *mut pg_sys::Node,
+        member: *mut pg_sys::Node,
+    },
+}
+
 /// A request field whose value the planner knows: one value, or one of a few.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Known {
@@ -139,17 +151,20 @@ fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) -> String {
     out
 }
 
-/// The condition `field = any(array(<candidates>))` for the request field to list, when the
-/// others are known when planning and at most `pgcasbin.candidate_limit` values can be allowed.
-/// The listed field is the one varying per row of this query (the last of `queries`), or if none
-/// does, per row of an enclosing one: there the condition on it moves to that query once the
-/// planner pulls this one up.
+/// How the check of request `fields` starts from the few rows it can match. The field to list is
+/// the one varying per row of this query (the last of `queries`), or if none does, per row of an
+/// enclosing one, where a condition on it moves once the planner pulls this query up. When the
+/// other fields are known when planning and at most `pgcasbin.candidate_limit` values can be
+/// allowed: the condition `field = any(array(<candidates>))`. When some are known only when the
+/// query runs, the check is a top-level condition of the WHERE and the query may be copied
+/// (`top_level`): a gate deciding then.
 pub unsafe fn filter(
     model: &Model,
     ctx: Context,
     fields: &[*mut pg_sys::Node],
     queries: &[*mut pg_sys::Query],
-) -> Option<*mut pg_sys::Node> {
+    top_level: bool,
+) -> Option<Listing> {
     let limit = i64::from(CANDIDATE_LIMIT.get());
     if limit == 0 || !pg_sys::ActiveSnapshotSet() {
         return None;
@@ -173,7 +188,11 @@ pub unsafe fn filter(
         return None;
     };
     if (0..fields.len()).any(|i| i != field && known[i].is_none()) {
-        return None;
+        let q = *queries.last()?;
+        return top_level
+            .then(|| gate(model, ctx, fields, field, &known, q, limit))
+            .flatten()
+            .map(|(few, member)| Listing::Gate { few, member });
     }
     let sql = listed_sql(model, ctx, field, &known)?;
     let values: Vec<Option<&str>> = known
@@ -245,11 +264,328 @@ pub unsafe fn filter(
     let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, (&raw mut owner).cast());
     let elems: Vec<_> = fields.iter().copied().chain([column]).collect();
-    let mut substitution = Substitution {
-        elems: &elems,
-        depth: 0,
+    let mut substitution = Substitution::new(&elems);
+    Some(Listing::Filter(substitute(
+        expr,
+        (&raw mut substitution).cast(),
+    )))
+}
+
+/// When some request fields are only known when the query runs, so that the candidates cannot be
+/// counted when planning: `few`, whether at most `limit` candidates can be allowed, counted when
+/// the query runs, and `member`, `<field> = any(array(<candidates>))`. They make two copies of the
+/// check's query `q`, one with `few and member` and one with `not few`, of which only one runs
+/// (see `duplicate`). Only for a plain SELECT in whose WHERE the check is a top-level condition,
+/// so that copies can be unioned and the first may drop the rows that are no candidates.
+unsafe fn gate(
+    model: &Model,
+    ctx: Context,
+    fields: &[*mut pg_sys::Node],
+    field: usize,
+    known: &[Option<Known>],
+    q: *mut pg_sys::Query,
+    limit: i64,
+) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
+    let plain = (*q).commandType == pg_sys::CmdType::CMD_SELECT
+        && (*q).utilityStmt.is_null()
+        && !(*q).hasAggs
+        && !(*q).hasWindowFuncs
+        && !(*q).hasTargetSRFs
+        && !(*q).hasRecursive
+        && !(*q).hasModifyingCTE
+        && !(*q).hasForUpdate
+        && (*q).groupClause.is_null()
+        && (*q).groupingSets.is_null()
+        && (*q).havingQual.is_null()
+        && (*q).distinctClause.is_null()
+        && (*q).setOperations.is_null()
+        && (*q).cteList.is_null()
+        && (*q).rowMarks.is_null();
+    let entries = PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList);
+    let sorted_by_default = PgList::<pg_sys::SortGroupClause>::from_pg((*q).sortClause)
+        .iter_ptr()
+        .all(|s| {
+            entries
+                .iter_ptr()
+                .find(|&e| (*e).ressortgroupref == (*s).tleSortGroupRef)
+                .is_some_and(|e| sort_direction(s, (*e).expr.cast()).is_some())
+        });
+    if !plain || !sorted_by_default {
+        return None;
+    }
+    let target = fields[field];
+    let (key, key_type) = match (*target).type_ {
+        NodeTag::T_CoerceViaIO => {
+            let arg = (*target.cast::<pg_sys::CoerceViaIO>())
+                .arg
+                .cast::<pg_sys::Node>();
+            (arg, pg_sys::exprType(arg))
+        }
+        _ => (target, pg_sys::TEXTOID),
     };
-    Some(substitute(expr, (&raw mut substitution).cast()))
+    let sets: Vec<Option<Known>> = known
+        .iter()
+        .map(|k| k.clone().filter(|k| matches!(k, Known::Set(_))))
+        .collect();
+    let candidates = listed_sql(model, ctx, field, &sets)?;
+    let n = fields.len();
+    let key_param = format!("${}", n + 1);
+    let member = if key_type == pg_sys::TEXTOID {
+        format!("{key_param} = ANY (ARRAY({candidates}))")
+    } else {
+        let t = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
+        format!(
+            "{key_param} = ANY (ARRAY(SELECT v::{t} FROM ({candidates}) candidates(v) \
+             WHERE pg_catalog.pg_input_is_valid(v, {})))",
+            t.quoted()
+        )
+    };
+    let few = format!(
+        "(SELECT count(*) <= {limit} FROM ({candidates} LIMIT {}) candidates)",
+        limit + 1
+    );
+    let types: Vec<pg_sys::Oid> = std::iter::repeat_n(pg_sys::TEXTOID, n)
+        .chain([key_type])
+        .collect();
+    let elems: Vec<_> = fields.iter().copied().chain([key]).collect();
+    let (_, mut owner) = crate::model::model_relid_and_owner();
+    let mut condition = |sql: String| {
+        let expr = parse_select(&sql, &types)[0];
+        check_as_owner(expr, (&raw mut owner).cast());
+        let mut substitution = Substitution::new(&elems);
+        substitute(expr, (&raw mut substitution).cast())
+    };
+    Some((
+        condition(format!("SELECT {few}")),
+        condition(format!("SELECT {member}")),
+    ))
+}
+
+/// Replaces plain SELECT `q` by two copies of it, each keeping `q`'s ORDER BY, LIMIT and OFFSET,
+/// unioned under `q`'s ORDER BY again:
+///
+/// ```sql
+/// select .. from (select <few> as few offset 0) g, lateral (
+///   <q and g.few and member> union all <q and not g.few>
+/// ) u order by ..
+/// ```
+///
+/// Only one copy returns rows, so this is `q`'s result; `few` is counted once (see `gate`), in g,
+/// which OFFSET 0 keeps the planner from pulling up into the copies. The planner turns `g.few`
+/// into a one-time filter in each copy and plans each for itself.
+pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *mut pg_sys::Node) {
+    let entries: Vec<*mut pg_sys::TargetEntry> =
+        PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList)
+            .iter_ptr()
+            .collect();
+    let sort: Vec<*mut pg_sys::SortGroupClause> =
+        PgList::<pg_sys::SortGroupClause>::from_pg((*q).sortClause)
+            .iter_ptr()
+            .collect();
+    let sorts_by = |e: *mut pg_sys::TargetEntry| {
+        (*e).ressortgroupref != 0
+            && sort
+                .iter()
+                .any(|&s| (*s).tleSortGroupRef == (*e).ressortgroupref)
+    };
+    // The copies return the selected columns, then the hidden sort keys.
+    let outputs: Vec<*mut pg_sys::TargetEntry> = entries
+        .iter()
+        .copied()
+        .filter(|&e| !(*e).resjunk || sorts_by(e))
+        .collect();
+    let column =
+        |e: *mut pg_sys::TargetEntry| outputs.iter().position(|&o| o == e).expect("an output") + 1;
+    let text = |s: *mut std::ffi::c_char| CStr::from_ptr(s).to_string_lossy().into_owned();
+    let quote = |name: &str| {
+        let name = std::ffi::CString::new(name).expect("no NUL in a name");
+        text(pg_sys::quote_identifier(name.as_ptr()).cast_mut())
+    };
+    let branch = outputs
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let expr = (*e).expr.cast::<pg_sys::Node>();
+            let t = text(pg_sys::format_type_with_typemod(
+                pg_sys::exprType(expr),
+                pg_sys::exprTypmod(expr),
+            ));
+            format!("NULL::{t} AS c{}", i + 1)
+        })
+        .join(", ");
+    let select = outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !(***e).resjunk)
+        .map(|(i, &e)| {
+            let name = if (*e).resname.is_null() {
+                "?column?".to_owned()
+            } else {
+                text((*e).resname)
+            };
+            format!("u.c{} AS {}", i + 1, quote(&name))
+        })
+        .join(", ");
+    let order = sort
+        .iter()
+        .map(|&s| {
+            let e = *outputs
+                .iter()
+                .find(|&&e| (*e).ressortgroupref == (*s).tleSortGroupRef)
+                .expect("a sort key");
+            format!(
+                "u.c{} {} NULLS {}",
+                column(e),
+                sort_direction(s, (*e).expr.cast()).expect("checked by gate"),
+                if (*s).nulls_first { "FIRST" } else { "LAST" }
+            )
+        })
+        .join(", ");
+    let order = if order.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {order}")
+    };
+    let new = crate::rewrite::parse_query(
+        &format!(
+            "SELECT {select} FROM (SELECT NULL::boolean AS few OFFSET 0) g, \
+             LATERAL (SELECT {branch} UNION ALL SELECT {branch}) u{order}"
+        ),
+        &[],
+    );
+    let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*new).rtable);
+    let g = (*rtable.get_ptr(0).expect("g")).subquery;
+    let union = (*rtable.get_ptr(1).expect("the union")).subquery;
+    // `few` moves one level down, into g.
+    pg_sys::IncrementVarSublevelsUp(few, 1, 0);
+    (*PgList::<pg_sys::TargetEntry>::from_pg((*g).targetList)
+        .get_ptr(0)
+        .expect("few"))
+    .expr = few.cast();
+    (*g).hasSubLinks = true;
+    // g.few, from a copy two levels below.
+    let g_few =
+        pg_sys::makeVar(1, 1, pg_sys::BOOLOID, -1, pg_sys::InvalidOid, 2).cast::<pg_sys::Node>();
+    let not = |e: *mut pg_sys::Node| {
+        let mut args = PgList::<pg_sys::Node>::new();
+        args.push(e);
+        pg_sys::makeBoolExpr(pg_sys::BoolExprType::NOT_EXPR, args.into_pg(), -1)
+            .cast::<pg_sys::Node>()
+    };
+    let branches: Vec<*mut pg_sys::RangeTblEntry> =
+        PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable)
+            .iter_ptr()
+            .collect();
+    for (rte, drive) in branches.into_iter().zip([true, false]) {
+        let copy = pg_sys::copyObjectImpl(q.cast()).cast::<pg_sys::Query>();
+        for e in PgList::<pg_sys::TargetEntry>::from_pg((*copy).targetList).iter_ptr() {
+            if (*e).resjunk
+                && (*e).ressortgroupref != 0
+                && sort
+                    .iter()
+                    .any(|&s| (*s).tleSortGroupRef == (*e).ressortgroupref)
+            {
+                (*e).resjunk = false;
+            }
+        }
+        let jointree = (*copy).jointree;
+        let quals = (*jointree).quals.cast::<pg_sys::Node>();
+        let conditions = quals.as_ref().map(|_| quals).into_iter();
+        let member = pg_sys::copyObjectImpl(member.cast()).cast::<pg_sys::Node>();
+        if drive {
+            (*jointree).quals =
+                crate::rewrite::make_and(conditions.chain([member]).collect()).cast();
+        }
+        // Both hold the inlined check's subqueries.
+        (*copy).hasSubLinks = true;
+        // The copy sits two levels below where `q` was.
+        pg_sys::IncrementVarSublevelsUp(copy.cast(), 2, 1);
+        if drive {
+            lazy_candidates(member, pg_sys::copyObjectImpl(g_few.cast()).cast());
+        }
+        let quals = (*jointree).quals.cast::<pg_sys::Node>();
+        let gate = pg_sys::copyObjectImpl(g_few.cast()).cast();
+        (*jointree).quals = crate::rewrite::make_and(
+            quals
+                .as_ref()
+                .map(|_| quals)
+                .into_iter()
+                .chain([if drive { gate } else { not(gate) }])
+                .collect(),
+        )
+        .cast();
+        (*rte).subquery = copy;
+    }
+    // The template's columns take the copies' collations.
+    let collations: Vec<pg_sys::Oid> = outputs
+        .iter()
+        .map(|&e| pg_sys::exprCollation((*e).expr.cast()))
+        .collect();
+    let setop = (*union).setOperations.cast::<pg_sys::SetOperationStmt>();
+    (*setop).colCollations = collations
+        .iter()
+        .fold(null_mut(), |list, &c| pg_sys::lappend_oid(list, c));
+    for (list, varno) in [((*union).targetList, 1), ((*new).targetList, 2)] {
+        for e in PgList::<pg_sys::TargetEntry>::from_pg(list).iter_ptr() {
+            let expr = (*e).expr.cast::<pg_sys::Node>();
+            if is_node(expr, NodeTag::T_Var) && (*expr.cast::<pg_sys::Var>()).varno == varno {
+                let v = expr.cast::<pg_sys::Var>();
+                (*v).varcollid = collations[(*v).varattno as usize - 1];
+            }
+        }
+    }
+    (*new).canSetTag = (*q).canSetTag;
+    (*new).queryId = (*q).queryId;
+    (*new).stmt_location = (*q).stmt_location;
+    (*new).stmt_len = (*q).stmt_len;
+    *q = *new;
+}
+
+/// Makes the candidates of `member`, `<field> = any(<candidates>)`, `case when <few> then
+/// <candidates> end`: an index scan evaluates its key array when the copy is rescanned for g,
+/// also when `few` turns the copy off.
+unsafe fn lazy_candidates(member: *mut pg_sys::Node, few: *mut pg_sys::Node) {
+    let op = member.cast::<pg_sys::ScalarArrayOpExpr>();
+    let mut args = PgList::<pg_sys::Node>::from_pg((*op).args);
+    let candidates = args.get_ptr(1).expect("the candidates");
+    let (type_oid, collation) = (
+        pg_sys::exprType(candidates),
+        pg_sys::exprCollation(candidates),
+    );
+    let when = pg_sys::palloc0(size_of::<pg_sys::CaseWhen>()).cast::<pg_sys::CaseWhen>();
+    (*when).xpr.type_ = NodeTag::T_CaseWhen;
+    (*when).expr = few.cast();
+    (*when).result = candidates.cast();
+    (*when).location = -1;
+    let case = pg_sys::palloc0(size_of::<pg_sys::CaseExpr>()).cast::<pg_sys::CaseExpr>();
+    (*case).xpr.type_ = NodeTag::T_CaseExpr;
+    (*case).casetype = type_oid;
+    (*case).casecollid = collation;
+    let mut whens = PgList::<pg_sys::CaseWhen>::new();
+    whens.push(when);
+    (*case).args = whens.into_pg();
+    (*case).defresult = pg_sys::makeNullConst(type_oid, -1, collation).cast();
+    (*case).location = -1;
+    args.pop();
+    args.push(case.cast());
+    (*op).args = args.into_pg();
+}
+
+/// ASC or DESC for sort clause `s` on `expr`, if it sorts by the default `<` or `>` of the
+/// expression's type.
+unsafe fn sort_direction(
+    s: *mut pg_sys::SortGroupClause,
+    expr: *mut pg_sys::Node,
+) -> Option<&'static str> {
+    let cache = pg_sys::lookup_type_cache(
+        pg_sys::exprType(expr),
+        (pg_sys::TYPECACHE_LT_OPR | pg_sys::TYPECACHE_GT_OPR) as i32,
+    );
+    match (*s).sortop {
+        op if op == (*cache).lt_opr => Some("ASC"),
+        op if op == (*cache).gt_opr => Some("DESC"),
+        _ => None,
+    }
 }
 
 /// `known` as pgcasbin._candidates takes it: a value, an array for a set, null otherwise.

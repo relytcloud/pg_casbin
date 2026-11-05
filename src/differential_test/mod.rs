@@ -53,6 +53,21 @@ e = priority(p.eft) || deny
 m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \"*\") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant)
 ";
 
+/// RBAC whose objects belong to resource groups (g2).
+const RBAC_RESOURCES: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+";
+
 const RBAC_DOM: &str = "
 [request_definition]
 r = sub, dom, obj, act
@@ -126,6 +141,10 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
         )
     };
     let n = req.len();
+    // A subquery of constants, unlike VALUES, is no known set.
+    let row = (0..n)
+        .map(|i| format!("{} as f{i}", lit(req[i])))
+        .join(", ");
     let calls: Vec<String> = std::iter::once(call(&|j| Some(format!("r.f{j}"))))
         .chain((0..n).map(|i| call(&|j| (j == i).then(|| format!("r.f{j}")))))
         .chain((0..n).filter(|_| n > 1).map(|i| {
@@ -137,14 +156,22 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
                 }
             })
         }))
+        // Each field from a row and the others from scalar subqueries, known only when the
+        // query runs, in a plain SELECT's WHERE: the check runs in one of two copies of it.
+        .chain((0..n).filter(|_| n > 1).map(|i| {
+            let check = call(&|j| {
+                Some(if j == i {
+                    format!("r.f{j}")
+                } else {
+                    format!("(select {})", lit(req[j]))
+                })
+            });
+            format!("((select count(*) from (select 1 from (select {row}) r where {check}) g) = 1)")
+        }))
         .collect();
-    // A subquery of constants, unlike VALUES, is no known set.
     let query = format!(
-        "select concat_ws(' ', {}) from (select {}) r{}",
+        "select concat_ws(' ', {}) from (select {row}) r{}",
         calls.join(", "),
-        (0..n)
-            .map(|i| format!("{} as f{i}", lit(req[i])))
-            .join(", "),
         (0..n)
             .map(|i| format!(", unnest(array[{}]) k{i}(v)", lit(req[i])))
             .join("")

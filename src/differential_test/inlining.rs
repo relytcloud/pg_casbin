@@ -145,19 +145,7 @@ mod tests {
     fn enforce_lists_objects_of_a_known_subject_set() {
         setup(
             "kset",
-            "
-[request_definition]
-r = sub, obj, act
-[policy_definition]
-p = sub, obj, act
-[role_definition]
-g = _, _
-g2 = _, _
-[policy_effect]
-e = some(where (p.eft == allow))
-[matchers]
-m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
-",
+            RBAC_RESOURCES,
             "p, reader, f1, read\np, editor, f2, read\np, admin, all, read\n\
              g, alice, reader\ng, bob, editor\ng, root, admin",
         );
@@ -195,6 +183,77 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
         let all = "unnest(array['alice', 'root']) s";
         assert!(!plan(all).contains(listed), "{}", plan(all));
         assert_eq!(texts(&q(all)).len(), 2000);
+    }
+
+    /// With the subject known only when the query runs (a generic plan's parameter, a lateral
+    /// reference), a plain SELECT becomes two copies, one looking the few allowed documents up by
+    /// key and one checking rows as before, of which only one runs; results are as the function
+    /// call gives them, also for hidden sort keys, DESC NULLS FIRST, LIMIT and OFFSET. An aggregate
+    /// is not copied.
+    #[pg_test]
+    fn enforce_decides_when_the_query_runs() {
+        setup(
+            "late",
+            RBAC_RESOURCES,
+            "p, reader, f1, read\np, admin, all, read\ng, alice, reader\ng, root, admin",
+        );
+        Spi::run(
+            "create table late_docs as
+               select g as id, g % 20 as folder, nullif(g % 7, 0) as rank from generate_series(1, 2000) g;
+             alter table late_docs add primary key (id);
+             create index on late_docs (rank);
+             select pgcasbin.add_roles(array(
+               select array[id::text, 'f' || folder] from late_docs
+               union all
+               select array['f' || f, 'all'] from generate_series(0, 19) f
+             ), 'g2', 'late');
+             analyze late_docs;
+             create table late_users (name text primary key);
+             insert into late_users values ('alice'), ('root'), ('nobody');
+             set local plan_cache_mode = force_generic_plan;",
+        )
+        .unwrap();
+        let tail = "order by d.rank desc nulls first, d.id limit 5 offset 2";
+        Spi::run(&format!(
+            "prepare late(text) as select d.id::text from late_docs d \
+             where pgcasbin.enforce(array[$1, d.id::text, 'read'], 'late') {tail}"
+        ))
+        .unwrap();
+        let plan = texts("explain (costs off) execute late('alice')").join("\n");
+        assert!(
+            plan.contains("Index Cond: (id = ANY") && plan.contains("One-Time Filter"),
+            "{plan}"
+        );
+        let called = |user: &str| {
+            texts(&format!(
+                "select d.id::text from late_docs d \
+                 where pgcasbin.enforce(array['{user}', d.id::text, 'read'], 'late' || '') {tail}"
+            ))
+        };
+        for user in ["alice", "root", "nobody"] {
+            assert_eq!(
+                texts(&format!("execute late('{user}')")),
+                called(user),
+                "{user}"
+            );
+        }
+        let lateral = |model: &str| {
+            texts(&format!(
+                "select u.name || ':' || t.id from late_users u, lateral (
+                   select d.id from late_docs d
+                   where pgcasbin.enforce(array[u.name, d.id::text, 'read'], {model}) {tail}
+                 ) t order by 1"
+            ))
+        };
+        assert_eq!(lateral("'late'"), lateral("'late' || ''"));
+        let count = "select count(*)::text from late_docs d \
+                     where pgcasbin.enforce(array[(select 'alice'), d.id::text, 'read'], 'late')";
+        assert!(
+            !texts(&format!("explain (costs off) {count}"))
+                .join("\n")
+                .contains("One-Time Filter: ((NOT")
+        );
+        assert_eq!(texts(count), ["100"]);
     }
 
     /// ipMatch rejects the empty rule's '' network, yet with rules that rule is never read, also
