@@ -105,7 +105,7 @@ impl Model {
         }
         .chain(
             self.create_materialized_table_sql_iter()
-                .map(|(_, sql)| sql),
+                .map(|(_, _, sql)| sql),
         )
         .chain(self.role_types().filter_map(|(gtype, _)| {
             let values = self.reflexive_values_sql(&gtype)?;

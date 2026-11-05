@@ -29,10 +29,8 @@ fn rule_changed<'a>(
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, Error> {
     let args = trigger.extra_args()?;
     let new_rows = trigger.new_transition_table_name()?;
-    let tables: Vec<&str> = [new_rows, trigger.old_transition_table_name()?]
-        .into_iter()
-        .flatten()
-        .collect();
+    let old_rows = trigger.old_transition_table_name()?;
+    let tables: Vec<&str> = [new_rows, old_rows].into_iter().flatten().collect();
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
             let models = if args.is_empty() {
@@ -75,25 +73,35 @@ fn rule_changed<'a>(
                 .iter()
                 .map(|(_, ptype)| ptype.as_str())
                 .collect();
-            refresh(
-                client,
-                &model_changes[0].0,
-                Some((&ptypes, &tables, new_rows)),
-            )?;
+            let changes = Changes {
+                ptypes: &ptypes,
+                tables: &tables,
+                new_rows,
+                old_rows,
+            };
+            refresh(client, &model_changes[0].0, Some(changes))?;
         }
         Ok(())
     })?;
     Ok(None)
 }
 
-/// Brings `model`'s role closures and subject levels up to date and notifies listeners.
-/// `changed` holds the rule types a statement changed, its transition tables and of those the
-/// one of new rows; only the closure rows those changes can affect are recomputed. None rebuilds
-/// everything.
+/// What a statement on rule tables changed: the rule types, its transition tables, and of those
+/// the ones of new and of old rows.
+#[derive(Clone, Copy)]
+pub(crate) struct Changes<'a> {
+    ptypes: &'a [&'a str],
+    tables: &'a [&'a str],
+    new_rows: Option<&'a str>,
+    old_rows: Option<&'a str>,
+}
+
+/// Brings `model`'s role closures and subject levels up to date and notifies listeners. Only the
+/// closure rows `changed` can affect are recomputed; None rebuilds everything.
 pub(crate) fn refresh(
     client: &mut SpiClient,
     model: &str,
-    changed: Option<(&[&str], &[&str], Option<&str>)>,
+    changed: Option<Changes>,
 ) -> Result<(), Error> {
     let Some(c) = Model::new_from_cached(model)? else {
         return Ok(());
@@ -102,12 +110,12 @@ pub(crate) fn refresh(
     for gtype in c
         .role_types()
         .map(|(gtype, _)| gtype)
-        .filter(|gtype| changed.is_none_or(|(ptypes, _, _)| ptypes.contains(&gtype.as_str())))
+        .filter(|gtype| changed.is_none_or(|c| c.ptypes.contains(&gtype.as_str())))
         .inspect(|gtype| {
             g_changed |= gtype == "g";
         })
     {
-        let tables = changed.map(|(_, tables, _)| tables);
+        let tables = changed.map(|c| c.tables);
         let rebuild = lock_closure(client, &c, &gtype, tables)?;
         match tables.filter(|_| !rebuild) {
             Some(tables) => {
@@ -123,32 +131,50 @@ pub(crate) fn refresh(
             }
         }
     }
-    // Reflexive rows are only added: one left by a removed rule still holds.
-    if let Some((ptypes, _, Some(new_rows))) = changed {
+    // Reflexive rows follow the values of the rules' reflexive columns. Both writes lock the rows
+    // they touch, and the delete looks for rules still holding a value in a later statement than
+    // its lock, so a concurrent rule with the same value keeps its row or adds it again.
+    if let Some(changes) = changed {
         for (gtype, _) in c.role_types() {
-            let changed_columns: Vec<_> = c
-                .reflexive_columns(&gtype)
-                .into_iter()
-                .filter(|(ptype, _)| ptypes.contains(&ptype.as_str()))
+            let columns = c.reflexive_columns(&gtype);
+            let changed_columns: Vec<_> = columns
+                .iter()
+                .filter(|(ptype, _)| changes.ptypes.contains(&ptype.as_str()))
                 .collect();
             if changed_columns.is_empty() {
                 continue;
             }
-            let kind = format!("reflexive {}", ptypes.join(","));
-            let insert = c.ivm_plan(client, &kind, &gtype, &[new_rows], &[], || {
-                let values = changed_columns
+            let values = |table: &str| {
+                changed_columns
                     .iter()
                     .map(|(ptype, j)| {
                         format!(
-                            "SELECT v{j} FROM {new_rows} WHERE model = {} AND ptype = {}",
+                            "SELECT v{j} FROM {table} WHERE model = {} AND ptype = {}",
                             c.name.quoted(),
                             ptype.quoted()
                         )
                     })
-                    .join(" UNION ");
-                c.reflexive_insert_sql(&gtype, &values)
-            })?;
-            client.update(&*insert, None, &[])?;
+                    .join(" UNION ")
+            };
+            let kind = |what: &str| format!("{what} {}", changes.ptypes.join(","));
+            if let Some(new_rows) = changes.new_rows {
+                let insert =
+                    c.ivm_plan(client, &kind("reflexive"), &gtype, &[new_rows], &[], || {
+                        c.reflexive_insert_sql(&gtype, &values(new_rows))
+                    })?;
+                client.update(&*insert, None, &[])?;
+            }
+            // Under REPEATABLE READ and SERIALIZABLE the snapshot cannot see a rule committed while
+            // waiting for the lock, so rows are left, which still hold.
+            let fixed_snapshot =
+                unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
+            if let Some(old_rows) = changes.old_rows.filter(|_| !fixed_snapshot) {
+                let [lock, delete] = c.reflexive_delete_sql(&gtype, &values(old_rows), &columns);
+                for (what, sql) in [("reflexive lock", lock), ("reflexive delete", delete)] {
+                    let plan = c.ivm_plan(client, &kind(what), &gtype, &[old_rows], &[], || sql)?;
+                    client.update(&*plan, None, &[])?;
+                }
+            }
         }
     }
     if g_changed && c.effects.contains(&Effect::SubjectPriority) {
@@ -305,11 +331,13 @@ impl Model {
         Ok(plan)
     }
 
-    /// Creates the model's partitions of the materialized tables, as (parent, statement): per role
+    /// Creates the model's partitions of the materialized tables, as (parent, table, statement): per role
     /// definition, its closure (pgcasbin.role_closure) and its lockable nodes (pgcasbin.role_node),
     /// and its subject levels (pgcasbin.subject_level). Existing ones are kept, so that
     /// refresh_model also adds those an older pg_casbin did not create.
-    pub fn create_materialized_table_sql_iter(&self) -> impl Iterator<Item = (String, String)> {
+    pub fn create_materialized_table_sql_iter(
+        &self,
+    ) -> impl Iterator<Item = (String, String, String)> {
         gen move {
             let model = self.name.quoted();
             for (table, parent, leaf_name) in [
@@ -322,6 +350,7 @@ impl Model {
             ] {
                 yield (
                     format!("{EXTSCHEMA}.{parent}"),
+                    table.clone(),
                     format!(
                         "CREATE TABLE IF NOT EXISTS {table}
                         PARTITION OF {EXTSCHEMA}.{parent} FOR VALUES IN ({model})
@@ -333,6 +362,7 @@ impl Model {
                     let gtype = gtype.quoted();
                     yield (
                         table.clone(),
+                        leaf.clone(),
                         format!(
                             "CREATE TABLE IF NOT EXISTS {leaf}
                             PARTITION OF {table} FOR VALUES IN ({gtype})"
@@ -343,6 +373,7 @@ impl Model {
             let subject_levels = self.subject_level_table_name();
             yield (
                 format!("{EXTSCHEMA}.subject_level"),
+                subject_levels.clone(),
                 format!(
                     "CREATE TABLE IF NOT EXISTS {subject_levels}
                     PARTITION OF {EXTSCHEMA}.subject_level FOR VALUES IN ({model})"
@@ -391,16 +422,46 @@ impl Model {
 
     /// Adds reflexive closure rows (member = role, depth 0) of role definition `gtype` for the
     /// values `values` selects: joined by a check, they let a request field equal to a rule field
-    /// match it. They hold in every domain, so they are stored in domain ''.
+    /// match it. They hold in every domain, so they are stored in domain ''. Existing ones are
+    /// locked against a concurrent delete (see `reflexive_delete_sql`); all in value order, as the
+    /// delete locks them.
     pub fn reflexive_insert_sql(&self, gtype: &str, values: &str) -> String {
         format!(
             "INSERT INTO {} (model, gtype, dom, member, role, depth)
-            SELECT {}, {}, '', v, v, 0 FROM ({values}) reflexive(v)
-            ON CONFLICT (model, gtype, dom, member, role) DO NOTHING",
+            SELECT DISTINCT {}, {}, '', v, v, 0 FROM ({values}) reflexive(v) ORDER BY v
+            ON CONFLICT (model, gtype, dom, member, role) DO UPDATE SET depth = 0 WHERE false",
             self.closure_leaf_name(gtype),
             self.name.quoted(),
             gtype.quoted()
         )
+    }
+
+    /// Statements that drop the reflexive rows of role definition `gtype` for the values `values`
+    /// selects that no rule holds in a reflexive column (`columns`) any more: one locking the rows
+    /// in value order, and one deleting them, which in READ COMMITTED sees the rules a concurrent
+    /// insert committed while it waited for the lock. '' stays.
+    pub fn reflexive_delete_sql(
+        &self,
+        gtype: &str,
+        values: &str,
+        columns: &[(String, usize)],
+    ) -> [String; 2] {
+        let closure_leaf = self.closure_leaf_name(gtype);
+        let rows =
+            format!("c.dom = '' AND c.depth = 0 AND c.member <> '' AND c.member IN ({values})");
+        let held = columns
+            .iter()
+            .map(|(ptype, j)| {
+                format!(
+                    " AND NOT EXISTS (SELECT 1 FROM {} p WHERE p.v{j} = c.member)",
+                    self.rule_leaf_name(ptype)
+                )
+            })
+            .join("");
+        [
+            format!("SELECT 1 FROM {closure_leaf} c WHERE {rows} ORDER BY c.member FOR UPDATE"),
+            format!("DELETE FROM {closure_leaf} c WHERE {rows}{held}"),
+        ]
     }
 
     /// Updates the closure of role definition `gtype` after a statement changed links of concrete

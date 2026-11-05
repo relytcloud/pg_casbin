@@ -909,12 +909,17 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                 (false, pg_sys::InvalidOid),
                 || {
                     // Upgrade scripts refresh models before later ones partition the tables
-                    // these go into.
-                    let partitioned = "SELECT relkind = 'p' FROM pg_catalog.pg_class
-                        WHERE oid = pg_catalog.to_regclass($1)";
-                    for (parent, sql) in c.create_materialized_table_sql_iter() {
+                    // these go into. Tables that exist are skipped quietly.
+                    let missing = "SELECT pg_catalog.to_regclass($2) IS NULL AND EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_class
+                        WHERE oid = pg_catalog.to_regclass($1) AND relkind = 'p')";
+                    for (parent, table, sql) in c.create_materialized_table_sql_iter() {
                         let ready = client
-                            .select(partitioned, Some(1), &[parent.as_str().into()])?
+                            .select(
+                                missing,
+                                Some(1),
+                                &[parent.as_str().into(), table.as_str().into()],
+                            )?
                             .first()
                             .get_one::<bool>()?
                             .unwrap_or_default();

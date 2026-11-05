@@ -621,6 +621,8 @@ pub fn request_from_json(request: &JsonB) -> Vec<Option<Known>> {
 /// What the planner knows of request field `e`: a text constant, a parameter bound as a constant
 /// for this plan, or a column of `unnest` over constants or of a VALUES list of constants, with
 /// at most `limit` values.
+// TODO: evaluate expressions reading no column and calling no volatile function, such as
+// current_setting(..), to decide when planning rather than count candidates on every run.
 unsafe fn known_value(
     e: *mut pg_sys::Node,
     queries: &[*mut pg_sys::Query],
