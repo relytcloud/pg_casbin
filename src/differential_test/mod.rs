@@ -90,8 +90,9 @@ fn array(vals: &[Option<&str>]) -> String {
     format!("array[{}]::text[]", items.join(", "))
 }
 
-/// pgcasbin.enforce both inlined by the planner hook (constant model) and run as the C function
-/// (non-constant model); the two must agree.
+/// pgcasbin.enforce inlined by the planner hook (constant model), both with constant request
+/// fields and with fields read from a row, and run as the C function (non-constant model); all
+/// three must agree.
 fn pg_enforce(model: &str, req: &[&str]) -> bool {
     pg_enforce_in(model, "", req)
 }
@@ -104,9 +105,24 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
         a = array(&req)
     ))
     .unwrap();
+    let columns: Vec<String> = (0..req.len()).map(|i| format!("r.f{i}")).collect();
+    let from_row = Spi::get_one::<bool>(&format!(
+        "select pgcasbin.enforce(array[{}], '{model}'{ctx}) from (values ({})) r({})",
+        columns.join(", "),
+        req.iter().map(|v| lit(*v)).collect::<Vec<_>>().join(", "),
+        (0..req.len())
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+    .unwrap();
     assert_eq!(
         inlined, called,
         "inlined and called enforce disagree on {req:?}"
+    );
+    assert_eq!(
+        inlined, from_row,
+        "enforce of constants and of a row disagree on {req:?}"
     );
     inlined.unwrap()
 }

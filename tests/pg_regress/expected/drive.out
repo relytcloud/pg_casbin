@@ -149,8 +149,8 @@ order by i.id limit 100;
                  InitPlan 1
                    ->  Append
                          ->  Result
-                         ->  Seq Scan on role_closure_drive__g2 c
-                               Filter: ((member = i.id) AND (dom = ''::text))
+                         ->  Index Only Scan using role_closure_drive__g2_member_dom_role_idx on role_closure_drive__g2 c
+                               Index Cond: ((member = i.id) AND (dom = ''::text))
                  InitPlan 2
                    ->  Append
                          ->  Result

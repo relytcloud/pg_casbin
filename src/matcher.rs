@@ -100,6 +100,14 @@ pub fn walk<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     }
 }
 
+/// The terms of `e`'s top-level `&&`s; `e` itself if it is not one.
+pub fn conjuncts(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::And(xs, _) => xs.iter().flat_map(conjuncts).collect(),
+        _ => vec![e],
+    }
+}
+
 /// `left == right` written with the `==` operator.
 pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
     match e {
@@ -232,6 +240,44 @@ impl Bound<'_> {
             },
         )?;
         Some((col?, values))
+    }
+
+    /// A role call `g(a, b)` or `g(a, b, dom)` comparing request field `R(i)` with rule field
+    /// `P(j)`, in either order: the call, `i` and `j`.
+    pub(crate) fn role_join<'e>(&self, e: &'e Expr) -> Option<(&'e FnCallExpr, usize, usize)> {
+        let Expr::FnCall(f, _) = e else {
+            return None;
+        };
+        let arity = self.model.role(f.name.as_str())?.fields().len();
+        if f.op_token.is_some() || f.args.len() != arity {
+            return None;
+        }
+        match (self.resolve(&f.args[0])?, self.resolve(&f.args[1])?) {
+            (Operand::R(i), Operand::P(j)) | (Operand::P(j), Operand::R(i)) => Some((f, i, j)),
+            _ => None,
+        }
+    }
+
+    /// Role call `f` as conditions on the closure rows `alias` of its role definition, whose
+    /// reflexive rows (depth 0) hold in every domain.
+    fn closure_row_sql(&self, f: &FnCallExpr, alias: &str) -> Result<String, Error> {
+        let text_arg = |i: usize| f.args[i].deparse(self).and_then(Sql::into_text);
+        let (member, role) = (text_arg(0)?, text_arg(1)?);
+        let dom = if f.args.len() == 3 {
+            let d = text_arg(2)?;
+            match self.model.wildcard(f.name.as_str()) {
+                Some(w) => format!(
+                    "({alias}.depth = 0 or {alias}.dom in ({d}, {}))",
+                    w.quoted()
+                ),
+                None => format!("({alias}.depth = 0 or {alias}.dom = {d})"),
+            }
+        } else {
+            format!("{alias}.dom = ''")
+        };
+        Ok(format!(
+            "({alias}.member = {member} and {alias}.role = {role} and {dom})"
+        ))
     }
 }
 
@@ -467,7 +513,8 @@ impl Model {
                 s
             } else {
                 let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
-                let sql = self.check(ctx);
+                // Request fields are parameters, the same for the whole statement.
+                let sql = self.check(ctx, 0);
                 let s = std::rc::Rc::new(client.prepare(&*sql, &types)?.keep());
                 self.prepared_checks.borrow_mut().insert(ctx, s.clone());
                 s
@@ -483,19 +530,39 @@ impl Model {
 
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
-    /// the planner hook inlines in its place.
+    /// the planner hook inlines in its place. Bit i of `varying` marks request field i as varying
+    /// per row of the enclosing query.
     pub(crate) fn compile_check_sql(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<u8>,
+        varying: u64,
     ) -> Result<String, Error> {
         let bound = Bound {
             model: self,
             r: m.r,
             p: m.p,
         };
-        let matched = parse(&m.expr)?.deparse(&bound)?.into_bool()?;
+        // A top-level role call on a varying request field joins its closure, reflexive rows
+        // included, so that the planner can unnest the check into a join with the rules.
+        let root = parse(&m.expr)?;
+        let mut joins = vec![];
+        let terms = conjuncts(&root)
+            .into_iter()
+            .map(|term| match bound.role_join(term) {
+                Some((f, i, _)) if varying.checked_shr(i as u32).unwrap_or(0) & 1 == 1 => {
+                    let alias = format!("c{}", joins.len() + 1);
+                    joins.push(format!(
+                        ", {} {alias}",
+                        self.closure_leaf_name(f.name.as_str())
+                    ));
+                    bound.closure_row_sql(f, &alias)
+                }
+                _ => term.deparse(&bound)?.into_bool(),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let matched = format!("({})", terms.join(" and "));
         // Without rules, casbin-go evaluates the matcher once against an empty rule, as it does
         // when there are no rules: a single all-empty allow rule.
         let no_fields = vec![];
@@ -519,6 +586,7 @@ impl Model {
             }
             None => format!("({empty}) p(id, {columns})"),
         };
+        let rows = format!("{rows}{}", joins.concat());
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
         let column = |name: &str| {

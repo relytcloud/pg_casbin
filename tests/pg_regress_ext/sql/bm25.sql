@@ -43,7 +43,7 @@ select 'u1', id from item where folder = 7 union all
 select 'u01', i from generate_series(1001, 1010) i;
 
 -- The plan is the same at every selectivity: the scan returns all 4364 matches for u50 and u01
--- alike, and each is checked against the rules.
+-- alike, and a hash join keeps those the user may read.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')

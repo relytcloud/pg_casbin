@@ -60,24 +60,27 @@ select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
 select 'u01', i from generate_series(1001, 1010) i;
 -- The plan is the same at every selectivity: the scan returns all 4364 matches for u50 and u01
--- alike, and each is checked against the rules.
+-- alike, and a hash join keeps those the user may read.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
                                                                                                                           QUERY PLAN                                                                                                                           
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    InitPlan 1
-     ->  Append (actual rows=1 loops=1)
+     ->  Append (actual rows=2 loops=1)
            ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
                  Filter: ((member = 'u50'::text) AND (dom = ''::text))
+                 Rows Removed by Filter: 4
    ->  Sort (actual rows=10 loops=1)
          Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: top-N heapsort  Memory: 25kB
-         ->  Nested Loop Semi Join (actual rows=2117 loops=1)
+         ->  Hash Semi Join (actual rows=2117 loops=1)
+               Hash Cond: ((item.id)::text = c1.member)
                ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
                      Table: item
                      Index: item_bm25_idx
@@ -88,39 +91,43 @@ limit 10;
                      Exec Method: NormalScanExecState
                      Scores: true
                      Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
-               ->  Append (actual rows=0 loops=4364)
-                     ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=4364)
-                           Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
-                           Heap Fetches: 2117
-                           SubPlan 2
-                             ->  Append (actual rows=2 loops=4364)
-                                   ->  Result (actual rows=1 loops=4364)
-                                   ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=4364)
-                                         Index Cond: ((member = (item.id)::text) AND (dom = ''::text))
-                                         Heap Fetches: 4364
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=2247)
-                           Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
-                           ->  Result (actual rows=0 loops=2247)
-                                 One-Time Filter: false
-(34 rows)
+               ->  Hash (actual rows=5050 loops=1)
+                     Buckets: 8192  Batches: 1  Memory Usage: 246kB
+                     ->  Hash Join (actual rows=5050 loops=1)
+                           Hash Cond: (c1.role = rule_docs__p.v1)
+                           ->  Seq Scan on role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                 Filter: (dom = ''::text)
+                           ->  Hash (actual rows=50 loops=1)
+                                 Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                                 ->  Append (actual rows=50 loops=1)
+                                       ->  Seq Scan on rule_docs__p (actual rows=50 loops=1)
+                                             Filter: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                                             Rows Removed by Filter: 21
+                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                                             ->  Result (actual rows=0 loops=1)
+                                                   One-Time Filter: false
+(37 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
                                                                                                                           QUERY PLAN                                                                                                                           
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    InitPlan 1
-     ->  Append (actual rows=1 loops=1)
+     ->  Append (actual rows=2 loops=1)
            ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
                  Filter: ((member = 'u10'::text) AND (dom = ''::text))
+                 Rows Removed by Filter: 4
    ->  Sort (actual rows=10 loops=1)
          Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: top-N heapsort  Memory: 25kB
-         ->  Nested Loop Semi Join (actual rows=313 loops=1)
+         ->  Hash Semi Join (actual rows=313 loops=1)
+               Hash Cond: ((item.id)::text = c1.member)
                ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
                      Table: item
                      Index: item_bm25_idx
@@ -131,39 +138,43 @@ limit 10;
                      Exec Method: NormalScanExecState
                      Scores: true
                      Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
-               ->  Append (actual rows=0 loops=4364)
-                     ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=4364)
-                           Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
-                           Heap Fetches: 313
-                           SubPlan 2
-                             ->  Append (actual rows=2 loops=4364)
-                                   ->  Result (actual rows=1 loops=4364)
-                                   ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=4364)
-                                         Index Cond: ((member = (item.id)::text) AND (dom = ''::text))
-                                         Heap Fetches: 4364
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=4051)
-                           Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
-                           ->  Result (actual rows=0 loops=4051)
-                                 One-Time Filter: false
-(34 rows)
+               ->  Hash (actual rows=1010 loops=1)
+                     Buckets: 8192  Batches: 1  Memory Usage: 101kB
+                     ->  Hash Join (actual rows=1010 loops=1)
+                           Hash Cond: (c1.role = rule_docs__p.v1)
+                           ->  Seq Scan on role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                 Filter: (dom = ''::text)
+                           ->  Hash (actual rows=10 loops=1)
+                                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                 ->  Append (actual rows=10 loops=1)
+                                       ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
+                                             Filter: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                                             Rows Removed by Filter: 61
+                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                                             ->  Result (actual rows=0 loops=1)
+                                                   One-Time Filter: false
+(37 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u1', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
                                                                                                                           QUERY PLAN                                                                                                                           
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    InitPlan 1
-     ->  Append (actual rows=1 loops=1)
+     ->  Append (actual rows=2 loops=1)
            ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
                  Filter: ((member = 'u1'::text) AND (dom = ''::text))
+                 Rows Removed by Filter: 4
    ->  Sort (actual rows=10 loops=1)
          Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: top-N heapsort  Memory: 25kB
-         ->  Nested Loop Semi Join (actual rows=38 loops=1)
+         ->  Hash Semi Join (actual rows=38 loops=1)
+               Hash Cond: ((item.id)::text = c1.member)
                ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
                      Table: item
                      Index: item_bm25_idx
@@ -174,39 +185,43 @@ limit 10;
                      Exec Method: NormalScanExecState
                      Scores: true
                      Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
-               ->  Append (actual rows=0 loops=4364)
-                     ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=4364)
-                           Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
-                           Heap Fetches: 38
-                           SubPlan 2
-                             ->  Append (actual rows=2 loops=4364)
-                                   ->  Result (actual rows=1 loops=4364)
-                                   ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=4364)
-                                         Index Cond: ((member = (item.id)::text) AND (dom = ''::text))
-                                         Heap Fetches: 4364
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=4326)
-                           Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
-                           ->  Result (actual rows=0 loops=4326)
-                                 One-Time Filter: false
-(34 rows)
+               ->  Hash (actual rows=101 loops=1)
+                     Buckets: 8192  Batches: 1  Memory Usage: 68kB
+                     ->  Hash Join (actual rows=101 loops=1)
+                           Hash Cond: (c1.role = rule_docs__p.v1)
+                           ->  Seq Scan on role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                 Filter: (dom = ''::text)
+                           ->  Hash (actual rows=1 loops=1)
+                                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                 ->  Append (actual rows=1 loops=1)
+                                       ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
+                                             Filter: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                                             Rows Removed by Filter: 70
+                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                                             ->  Result (actual rows=0 loops=1)
+                                                   One-Time Filter: false
+(37 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
                                                                                                                           QUERY PLAN                                                                                                                           
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=4 loops=1)
    InitPlan 1
-     ->  Append (actual rows=1 loops=1)
+     ->  Append (actual rows=2 loops=1)
            ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on role_closure_docs__g c (actual rows=0 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
                  Filter: ((member = 'u01'::text) AND (dom = ''::text))
+                 Rows Removed by Filter: 4
    ->  Sort (actual rows=4 loops=1)
          Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: quicksort  Memory: 25kB
-         ->  Nested Loop Semi Join (actual rows=4 loops=1)
+         ->  Hash Semi Join (actual rows=4 loops=1)
+               Hash Cond: ((item.id)::text = c1.member)
                ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
                      Table: item
                      Index: item_bm25_idx
@@ -217,21 +232,22 @@ limit 10;
                      Exec Method: NormalScanExecState
                      Scores: true
                      Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
-               ->  Append (actual rows=0 loops=4364)
-                     ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=0 loops=4364)
-                           Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = ANY (ARRAY(SubPlan 2))))
-                           Heap Fetches: 4
-                           SubPlan 2
-                             ->  Append (actual rows=2 loops=4364)
-                                   ->  Result (actual rows=1 loops=4364)
-                                   ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c_1 (actual rows=1 loops=4364)
-                                         Index Cond: ((member = (item.id)::text) AND (dom = ''::text))
-                                         Heap Fetches: 4364
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=4360)
-                           Filter: ("*SELECT* 2"."?column?_1" = ANY (ARRAY(SubPlan 2)))
-                           ->  Result (actual rows=0 loops=4360)
-                                 One-Time Filter: false
-(34 rows)
+               ->  Hash (actual rows=10 loops=1)
+                     Buckets: 8192  Batches: 1  Memory Usage: 65kB
+                     ->  Hash Join (actual rows=10 loops=1)
+                           Hash Cond: (c1.role = rule_docs__p.v1)
+                           ->  Seq Scan on role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                 Filter: (dom = ''::text)
+                           ->  Hash (actual rows=10 loops=1)
+                                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                 ->  Append (actual rows=10 loops=1)
+                                       ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
+                                             Filter: (('read'::text = v2) AND (v0 = ANY ((InitPlan 1).col1)))
+                                             Rows Removed by Filter: 61
+                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                                             ->  Result (actual rows=0 loops=1)
+                                                   One-Time Filter: false
+(37 rows)
 
 -- Given the permitted items as an array, pg_search filters and ranks inside the index and reads
 -- only k rows: the plan a rewrite starting from the rules could produce.
@@ -271,6 +287,7 @@ select u.sub,
     where body ||| 'w7 w8' and id = any(array(select id from allowed where allowed.sub = u.sub))
     order by pdb.score(id) desc, id limit 10) as same
 from (values ('u50'), ('u10'), ('u1'), ('u01')) u(sub);
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
  sub | same 
 -----+------
  u50 | t

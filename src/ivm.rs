@@ -11,6 +11,7 @@ use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Effect, Model, RoleDefinition};
 use crate::pg::Quote;
+use itertools::Itertools;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use std::rc::Rc;
@@ -23,13 +24,11 @@ fn rule_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, Error> {
     let args = trigger.extra_args()?;
-    let tables: Vec<&str> = [
-        trigger.new_transition_table_name()?,
-        trigger.old_transition_table_name()?,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let new_rows = trigger.new_transition_table_name()?;
+    let tables: Vec<&str> = [new_rows, trigger.old_transition_table_name()?]
+        .into_iter()
+        .flatten()
+        .collect();
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
             let models = if args.is_empty() {
@@ -73,7 +72,11 @@ fn rule_changed<'a>(
                 .iter()
                 .map(|(_, ptype)| ptype.as_str())
                 .collect();
-            refresh(client, &model_changes[0].0, Some((&ptypes, &tables)))?;
+            refresh(
+                client,
+                &model_changes[0].0,
+                Some((&ptypes, &tables, new_rows)),
+            )?;
         }
         Ok(())
     })?;
@@ -81,12 +84,13 @@ fn rule_changed<'a>(
 }
 
 /// Brings `model`'s role closures and subject levels up to date and notifies listeners.
-/// `changed` holds the rule types a statement changed and its transition tables; only the closure
-/// rows those changes can affect are recomputed. None rebuilds everything.
+/// `changed` holds the rule types a statement changed, its transition tables and of those the
+/// one of new rows; only the closure rows those changes can affect are recomputed. None rebuilds
+/// everything.
 pub(crate) fn refresh(
     client: &mut SpiClient,
     model: &str,
-    changed: Option<(&[&str], &[&str])>,
+    changed: Option<(&[&str], &[&str], Option<&str>)>,
 ) -> Result<(), Error> {
     let Some(c) = Model::new_from_cached(model)? else {
         return Ok(());
@@ -95,12 +99,12 @@ pub(crate) fn refresh(
     for gtype in c
         .role_types()
         .map(|(gtype, _)| gtype)
-        .filter(|gtype| changed.is_none_or(|(ptypes, _)| ptypes.contains(&gtype.as_str())))
+        .filter(|gtype| changed.is_none_or(|(ptypes, _, _)| ptypes.contains(&gtype.as_str())))
         .inspect(|gtype| {
             g_changed |= gtype == "g";
         })
     {
-        let tables = changed.map(|(_, tables)| tables);
+        let tables = changed.map(|(_, tables, _)| tables);
         let rebuild = lock_closure(client, &c, &gtype, tables)?;
         match tables.filter(|_| !rebuild) {
             Some(tables) => {
@@ -114,6 +118,34 @@ pub(crate) fn refresh(
                     client.update(sql.as_str(), None, &[])?;
                 }
             }
+        }
+    }
+    // Reflexive rows are only added: one left by a removed rule still holds.
+    if let Some((ptypes, _, Some(new_rows))) = changed {
+        for (gtype, _) in c.role_types() {
+            let changed_columns: Vec<_> = c
+                .reflexive_columns(&gtype)
+                .into_iter()
+                .filter(|(ptype, _)| ptypes.contains(&ptype.as_str()))
+                .collect();
+            if changed_columns.is_empty() {
+                continue;
+            }
+            let kind = format!("reflexive {}", ptypes.join(","));
+            let insert = c.ivm_plan(client, &kind, &gtype, &[new_rows], &[], || {
+                let values = changed_columns
+                    .iter()
+                    .map(|(ptype, j)| {
+                        format!(
+                            "SELECT v{j} FROM {new_rows} WHERE model = {} AND ptype = {}",
+                            c.name.quoted(),
+                            ptype.quoted()
+                        )
+                    })
+                    .join(" UNION ");
+                c.reflexive_insert_sql(&gtype, &values)
+            })?;
+            client.update(&*insert, None, &[])?;
         }
     }
     if g_changed && c.effects.contains(&Effect::SubjectPriority) {
@@ -333,7 +365,40 @@ impl Model {
                 WHERE member <> role
                 GROUP BY dom, member, role"
             );
+            if let Some(values) = self.reflexive_values_sql(gtype) {
+                yield self.reflexive_insert_sql(gtype, &values);
+            }
         }
+    }
+
+    /// The values of role definition `gtype`'s reflexive columns in all rules, and '', the value
+    /// of every field of the empty rule that checks read when there are no rules; None if it has
+    /// no reflexive columns.
+    pub fn reflexive_values_sql(&self, gtype: &str) -> Option<String> {
+        let columns = self.reflexive_columns(gtype);
+        (!columns.is_empty()).then(|| {
+            std::iter::once("SELECT ''".to_owned())
+                .chain(
+                    columns.iter().map(|(ptype, j)| {
+                        format!("SELECT v{j} FROM {}", self.rule_leaf_name(ptype))
+                    }),
+                )
+                .join(" UNION ")
+        })
+    }
+
+    /// Adds reflexive closure rows (member = role, depth 0) of role definition `gtype` for the
+    /// values `values` selects: joined by a check, they let a request field equal to a rule field
+    /// match it. They hold in every domain, so they are stored in domain ''.
+    pub fn reflexive_insert_sql(&self, gtype: &str, values: &str) -> String {
+        format!(
+            "INSERT INTO {} (model, gtype, dom, member, role, depth)
+            SELECT {}, {}, '', v, v, 0 FROM ({values}) reflexive(v)
+            ON CONFLICT (model, gtype, dom, member, role) DO NOTHING",
+            self.closure_leaf_name(gtype),
+            self.name.quoted(),
+            gtype.quoted()
+        )
     }
 
     /// Updates the closure of role definition `gtype` after a statement changed links of concrete
@@ -412,7 +477,8 @@ impl Model {
                 WHERE ctid = ANY (ARRAY(
                     SELECT c.ctid FROM affected, LATERAL (
                         SELECT ctid, role FROM {closure_leaf} c
-                        WHERE c.member = affected.member AND c.dom = affected.dom OFFSET 0
+                        WHERE c.member = affected.member AND c.dom = affected.dom AND c.depth > 0
+                        OFFSET 0
                     ) c
                     WHERE (affected.dom, affected.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
                 ))

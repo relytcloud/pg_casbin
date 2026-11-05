@@ -7,6 +7,7 @@ use crate::EXTSCHEMA;
 use crate::matcher::{self, Unescape};
 use crate::pg::UnwrapOrPgError;
 use casbin::Model as _;
+use itertools::Itertools;
 use pgrx::prelude::*;
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 use std::cell::{Cell, RefCell};
@@ -197,13 +198,15 @@ pub struct Matcher {
     /// False when it reads fields of two request or two policy definitions, which no context
     /// binds.
     pub bindable: bool,
-    /// `compile_check_sql()` by effect and the policy definition whose rules it evaluates (see
-    /// `rules`), compiled on first use; run by `enforce()` and inlined by the planner hook.
+    /// `compile_check_sql()` by effect, the policy definition whose rules it evaluates (see
+    /// `rules`) and the request fields varying per row, compiled on first use; run by
+    /// `enforce()` and inlined by the planner hook.
     pub checks: RefCell<Checks>,
 }
 
-/// Compiled checks by effect and the policy definition whose rules they evaluate.
-type Checks = HashMap<(Effect, Option<u8>), Rc<str>>;
+/// Compiled checks by effect, the policy definition whose rules they evaluate and the request
+/// fields varying per row.
+type Checks = HashMap<(Effect, Option<u8>, u64), Rc<str>>;
 
 impl Matcher {
     /// The policy definition whose rules the matcher is evaluated against in a context with
@@ -371,30 +374,33 @@ impl Model {
                 let matcher = &mut m.matchers[i];
                 (matcher.r, matcher.p) = (rs.first().copied(), ps.first().copied());
                 matcher.bindable = true;
-                // Validates the matcher: its other checks differ only in effect and rules.
+                // Validates the matcher: its other checks differ only in effect, rules and which
+                // role calls join closures.
                 let matcher = &m.matchers[i];
-                m.compiled_check(matcher, m.effects[0], matcher.p)?;
+                m.compiled_check(matcher, m.effects[0], matcher.p, 0)?;
+                m.compiled_check(matcher, m.effects[0], matcher.p, u64::MAX)?;
             }
         }
         Ok(m)
     }
 
-    /// The check of `matcher` with `effect` over the rules of policy definition `rules`, compiled
-    /// on first use.
+    /// The check of `matcher` with `effect` over the rules of policy definition `rules`, for
+    /// request fields varying per row as marked in `varying`, compiled on first use.
     fn compiled_check(
         &self,
         matcher: &Matcher,
         effect: Effect,
         rules: Option<u8>,
+        varying: u64,
     ) -> Result<Rc<str>, Error> {
-        if let Some(sql) = matcher.checks.borrow().get(&(effect, rules)) {
+        let key = (effect, rules, varying);
+        if let Some(sql) = matcher.checks.borrow().get(&key) {
             return Ok(sql.clone());
         }
-        let sql: Rc<str> = self.compile_check_sql(matcher, effect, rules)?.into();
-        matcher
-            .checks
-            .borrow_mut()
-            .insert((effect, rules), sql.clone());
+        let sql: Rc<str> = self
+            .compile_check_sql(matcher, effect, rules, varying)?
+            .into();
+        matcher.checks.borrow_mut().insert(key, sql.clone());
         Ok(sql)
     }
 
@@ -476,10 +482,11 @@ impl Model {
         Ok(ctx)
     }
 
-    /// The check of context `ctx`, which `context()` returned.
-    pub fn check(&self, ctx: Context) -> Rc<str> {
+    /// The check of context `ctx`, which `context()` returned, for request fields varying per row
+    /// as marked in `varying`.
+    pub fn check(&self, ctx: Context, varying: u64) -> Rc<str> {
         let m = &self.matchers[usize::from(ctx.m)];
-        self.compiled_check(m, self.effects[usize::from(ctx.e)], m.rules(ctx.p))
+        self.compiled_check(m, self.effects[usize::from(ctx.e)], m.rules(ctx.p), varying)
             .expect("a bindable matcher compiles with every effect and rules")
     }
 
@@ -538,6 +545,31 @@ impl Model {
             .iter()
             .enumerate()
             .map(|(i, r)| (key("g", i), *r))
+    }
+
+    /// The rule columns, as (rule type, column), whose values role definition `gtype` keeps
+    /// reflexive closure rows for: those a matcher compares with a request field in a top-level
+    /// role call, which joins the closure when that field varies per row.
+    pub fn reflexive_columns(&self, gtype: &str) -> Vec<(String, usize)> {
+        self.matchers
+            .iter()
+            .filter(|m| m.bindable)
+            .filter_map(|m| Some((m, m.p?, matcher::parse(&m.expr).ok()?)))
+            .flat_map(|(m, p, root)| {
+                let bound = matcher::Bound {
+                    model: self,
+                    r: m.r,
+                    p: m.p,
+                };
+                matcher::conjuncts(&root)
+                    .into_iter()
+                    .filter_map(|term| bound.role_join(term))
+                    .filter(|(f, _, _)| f.name == gtype)
+                    .map(|(_, _, j)| (key("p", p), j))
+                    .collect::<Vec<_>>()
+            })
+            .unique()
+            .collect()
     }
 
     /// Rule types: the policy definitions followed by the role definitions.
@@ -919,14 +951,14 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.field_names("p2"), None);
         assert_eq!(c.role("g3"), None);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g", "g2"]);
-        assert!(c.check(Context::default()).contains("not exists"));
+        assert!(c.check(Context::default(), 0).contains("not exists"));
     }
 
     #[test]
     fn compiles_tenant_model() {
         let c = compile(TENANT, 10, Some("*")).unwrap();
         assert_eq!(c.effects, [Effect::Priority]);
-        let check_sql = c.check(Context::default());
+        let check_sql = c.check(Context::default(), 0);
         assert_eq!(c.ptypes().collect::<Vec<_>>(), ["p", "g"]);
         assert_eq!(c.arity("p"), Some(6));
         assert!(check_sql.contains("c.dom in ($2, '*')"));
@@ -1238,30 +1270,52 @@ m5 = r.sub == \"p3_admin\"
                 .iter()
                 .map(|m| {
                     let mut checks: Vec<_> = m.checks.borrow().keys().copied().collect();
-                    checks.sort_by_key(|(e, rules)| (format!("{e:?}"), *rules));
+                    checks.sort_by_key(|(e, rules, varying)| (format!("{e:?}"), *rules, *varying));
                     (m.r, m.p, m.bindable, checks)
                 })
                 .collect::<Vec<_>>()
         };
         use Effect::{Allow, DenyOverride};
-        // Creating the model compiles one check per matcher, which validates it.
+        // Creating the model compiles two checks per matcher, which validates it: with every
+        // request field fixed, and with every one varying per row.
+        let all = u64::MAX;
         assert_eq!(
             compiled(),
             [
-                (Some(0), Some(0), true, vec![(Allow, Some(0))]),
-                (Some(1), Some(1), true, vec![(Allow, Some(1))]),
+                (
+                    Some(0),
+                    Some(0),
+                    true,
+                    vec![(Allow, Some(0), 0), (Allow, Some(0), all)]
+                ),
+                (
+                    Some(1),
+                    Some(1),
+                    true,
+                    vec![(Allow, Some(1), 0), (Allow, Some(1), all)]
+                ),
                 // m3 reads no p field: evaluated once against an empty rule, whatever the p.
-                (Some(0), None, true, vec![(Allow, None)]),
+                (
+                    Some(0),
+                    None,
+                    true,
+                    vec![(Allow, None, 0), (Allow, None, all)]
+                ),
                 // m4 reads both p and p2, so no context can evaluate it.
                 (None, None, false, vec![]),
-                (Some(0), None, true, vec![(Allow, None)]),
+                (
+                    Some(0),
+                    None,
+                    true,
+                    vec![(Allow, None, 0), (Allow, None, all)]
+                ),
             ]
         );
         let check = |ctx: &str| {
             let ctx = m
                 .context("", ["r", "p", "e", "m"].map(|s| ctx_part(ctx, s)))
                 .unwrap();
-            m.check(ctx).to_string()
+            m.check(ctx, 0).to_string()
         };
         assert_eq!(check("r p2 e m3"), check("r p3 e m3"));
         assert!(!check("r p e m3").contains("rule_test"));
@@ -1274,10 +1328,17 @@ m5 = r.sub == \"p3_admin\"
         assert!(check("r2 p2 e2 m2").contains("p.v2 = 'deny'"));
         // Others are compiled on first use; contexts differing in an unread p share one.
         let m5 = &compiled()[4].3;
-        assert_eq!(m5, &[(Allow, None), (Allow, Some(2))]);
+        assert_eq!(
+            m5,
+            &[(Allow, None, 0), (Allow, None, all), (Allow, Some(2), 0)]
+        );
         assert_eq!(
             compiled()[2].3,
-            [(Allow, None), (DenyOverride, None)],
+            [
+                (Allow, None, 0),
+                (Allow, None, all),
+                (DenyOverride, None, 0)
+            ],
             "m3 in contexts with p, p2, p3 and e, e2"
         );
         let ddl: Vec<String> = m.create_suggested_index_sql_iter().collect();

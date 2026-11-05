@@ -19,6 +19,39 @@ mod tests {
         assert!(!pg_enforce("adapter", &["erin", "data", "read"]));
     }
 
+    /// Reflexive closure rows follow the values of `p.sub`, which `g(r.sub, p.sub)` joins: added
+    /// with the rules holding them, kept when those go, dropped by a rebuild.
+    #[pg_test]
+    fn reflexive_closure_rows_follow_rules() {
+        setup("reflexive", RBAC, "p, reader, data, read\ng, alice, reader");
+        let reflexive = || {
+            texts(
+                "select member from pgcasbin.role_closure \
+                 where model = 'reflexive' and depth = 0 order by 1",
+            )
+        };
+        assert_eq!(reflexive(), ["", "reader"]);
+        Spi::run("select pgcasbin.add_policy(array['bob', 'data', 'write'], model => 'reflexive')")
+            .unwrap();
+        assert!(pg_enforce("reflexive", &["bob", "data", "write"]));
+        Spi::run(
+            "select pgcasbin.update_policy(array['bob', 'data', 'write'], \
+             array['carol', 'data', 'write'], model => 'reflexive')",
+        )
+        .unwrap();
+        Spi::run(
+            "insert into pgcasbin.rule_reflexive (ptype, v0, v1, v2) values ('p', 'dave', 'logs', 'read')",
+        )
+        .unwrap();
+        assert_eq!(reflexive(), ["", "bob", "carol", "dave", "reader"]);
+        assert!(!pg_enforce("reflexive", &["bob", "data", "write"]));
+        assert!(pg_enforce("reflexive", &["carol", "data", "write"]));
+        assert!(pg_enforce("reflexive", &["dave", "logs", "read"]));
+        assert!(pg_enforce("reflexive", &["alice", "data", "read"]));
+        Spi::run("select pgcasbin.refresh_model('reflexive')").unwrap();
+        assert_eq!(reflexive(), ["", "carol", "dave", "reader"]);
+    }
+
     /// The closures the change triggers maintain must equal a full rebuild.
     fn assert_closure_matches_rebuild(model: &str, step: &str) {
         let maintained = closure_rows(model);

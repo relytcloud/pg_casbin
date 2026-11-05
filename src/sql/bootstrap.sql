@@ -26,7 +26,9 @@ create table @extschema@.rule (
 ) partition by list (model);
 select pg_catalog.pg_extension_config_dump('@extschema@.rule_id_seq', '');
 
--- Transitive closure of each role definition (g, g2, ...), excluding self rows.
+-- Transitive closure of each role definition (g, g2, ...). Self rows (member = role, depth 0, dom
+-- '') are kept only for the values of rule fields that matchers compare with request fields in
+-- role calls, which checks join; they hold in every domain.
 -- Maintained by triggers on @extschema@.rule. create_model() adds partitions:
 --   @extschema@.role_closure_<model>          for values in ('<model>'), partitioned by gtype
 --   @extschema@.role_closure_<model>__<gtype> one leaf per role definition
@@ -36,7 +38,7 @@ create table @extschema@.role_closure (
   dom    text not null default '',     -- '' for 2-arg role definitions
   member text not null,
   role   text not null,
-  depth  int  not null check (depth >= 1),  -- shortest path; only paths up to max_hierarchy_level are stored
+  depth  int  not null check (depth >= 0),  -- shortest path; only paths up to max_hierarchy_level are stored
   primary key (model, gtype, dom, member, role)
 ) partition by list (model);
 create index on @extschema@.role_closure (model, gtype, dom, role, member);

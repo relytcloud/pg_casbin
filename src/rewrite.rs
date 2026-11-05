@@ -364,7 +364,15 @@ unsafe fn rewrite_enforce(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::No
         })
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
-    let sql = model.check(ctx);
+    // Fields reading columns of this query level vary per row.
+    let varying = fields
+        .iter()
+        .enumerate()
+        .filter(|&(_, &e)| pg_sys::contain_var_clause(e))
+        .fold(0u64, |mask, (i, _)| {
+            mask | 1u64.checked_shl(i as u32).unwrap_or(0)
+        });
+    let sql = model.check(ctx, varying);
     let expr = parse_select(&sql, &types)[0];
     let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, (&raw mut owner).cast());

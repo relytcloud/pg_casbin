@@ -34,7 +34,7 @@ $$, 'isod', role_domain_wildcard => '*');
     )
     select coalesce(array_agg(row(dom, member, role, depth)::text order by dom, member, role), array[]::text[]) =
       (select coalesce(array_agg(row(dom, member, role, depth)::text order by dom, member, role), array[]::text[])
-       from pgcasbin.role_closure where model = 'isod')
+       from pgcasbin.role_closure where model = 'isod' and depth > 0)
     from (select dom, member, role, min(depth) depth from paths where member <> role group by 1, 2, 3) c
   $$;
 }

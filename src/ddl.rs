@@ -52,7 +52,8 @@ impl Model {
         format!("{EXTSCHEMA}.subject_level_{}", self.name)
     }
 
-    /// Creates the model's partitions, change triggers and materialized tables.
+    /// Creates the model's partitions, change triggers and materialized tables, with the reflexive
+    /// closure rows of value ''.
     pub fn create_sql_iter(&self) -> impl Iterator<Item = String> {
         gen move {
             let rule_table = self.rule_table_name();
@@ -106,6 +107,10 @@ impl Model {
             self.create_materialized_table_sql_iter()
                 .map(|(_, sql)| sql),
         )
+        .chain(self.role_types().filter_map(|(gtype, _)| {
+            let values = self.reflexive_values_sql(&gtype)?;
+            Some(self.reflexive_insert_sql(&gtype, &values))
+        }))
     }
 
     /// Creates optional indexes and extended statistics that make enforcement fast.

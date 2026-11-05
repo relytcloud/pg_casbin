@@ -118,8 +118,8 @@ limit 50;
    InitPlan 1
      ->  Append
            ->  Result
-           ->  Index Only Scan using role_closure_rbac__g_member_dom_role_idx on role_closure_rbac__g c
-                 Index Cond: ((member = 'alice'::text) AND (dom = ''::text))
+           ->  Seq Scan on role_closure_rbac__g c
+                 Filter: ((member = 'alice'::text) AND (dom = ''::text))
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
          ->  Nested Loop Semi Join
@@ -159,13 +159,17 @@ select pgcasbin.enforce(array['dave', 'data', 'delete'], 'rbac');
 select member, role, depth from pgcasbin.role_closure where model = 'rbac' order by 1, 2;
  member |  role  | depth 
 --------+--------+-------
+        |        |     0
+ admin  | admin  |     0
  alice  | reader |     1
  alice  | writer |     1
  bob    | reader |     1
  cathy  | admin  |     1
  dave   | admin  |     2
  dave   | cathy  |     1
-(6 rows)
+ reader | reader |     0
+ writer | writer |     0
+(10 rows)
 
 -- update / remove_filtered / has.
 select pgcasbin.update_policy(array['writer', 'data', 'write'], array['writer', 'data', 'append'], model => 'rbac');
