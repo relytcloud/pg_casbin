@@ -6,8 +6,9 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::model::{Context, Model};
+use crate::model::{Context, Model, key};
 use crate::pg::{OkOrPgError, Quote, UnwrapOrPgError, is_node, text_const};
+use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, IntoDatum, JsonB, PgList};
@@ -22,6 +23,21 @@ static mut PREV_PLANNER_HOOK: pg_sys::planner_hook_type = None;
 /// lists for the planner to start from.
 static CANDIDATE_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(1000);
 
+/// `pgcasbin.candidate_form`: how an inlined check lists the values of a per-row request field.
+#[derive(Clone, Copy, PartialEq, pgrx::PostgresGucEnum)]
+enum CandidateForm {
+    /// `field = any(array(<values>))`, which index scans and pg_search take as a key filter;
+    /// the planner assumes 10 values.
+    #[name = c"array"]
+    Array,
+    /// `field in (select from pgcasbin.candidates(...))`, whose row count the planner knows.
+    #[name = c"srf"]
+    Srf,
+}
+
+static CANDIDATE_FORM: GucSetting<CandidateForm> =
+    GucSetting::<CandidateForm>::new(CandidateForm::Array);
+
 pub fn register_gucs() {
     GucRegistry::define_int_guc(
         c"pgcasbin.candidate_limit",
@@ -30,6 +46,14 @@ pub fn register_gucs() {
         &CANDIDATE_LIMIT,
         0,
         i32::MAX,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_enum_guc(
+        c"pgcasbin.candidate_form",
+        c"How an inlined enforce lists the values of a per-row request field: array or srf.",
+        c"array compares the field with an array, which index scans and pg_search use as a key filter, but whose length the planner guesses as 10. srf joins pgcasbin.candidates(), whose row count the planner knows.",
+        &CANDIDATE_FORM,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -490,15 +514,35 @@ unsafe fn candidate_filter(
         _ => (target, pg_sys::TEXTOID),
     };
     let n = fields.len() + 1;
-    let filter = if type_oid == pg_sys::TEXTOID {
-        format!("SELECT ${n} = ANY (ARRAY({sql}))")
-    } else {
-        let t = CStr::from_ptr(pg_sys::format_type_be(type_oid)).to_string_lossy();
-        format!(
+    let t = CStr::from_ptr(pg_sys::format_type_be(type_oid)).to_string_lossy();
+    let filter = match (CANDIDATE_FORM.get(), type_oid == pg_sys::TEXTOID) {
+        (CandidateForm::Array, true) => format!("SELECT ${n} = ANY (ARRAY({sql}))"),
+        (CandidateForm::Array, false) => format!(
             "SELECT ${n} = ANY (ARRAY(SELECT v::{t} FROM ({sql}) candidates(v) \
              WHERE pg_catalog.pg_input_is_valid(v, {})))",
             t.quoted()
-        )
+        ),
+        (CandidateForm::Srf, _) => {
+            let context = [("r", ctx.r), ("p", ctx.p), ("e", ctx.e), ("m", ctx.m)]
+                .into_iter()
+                .map(|(sec, i)| key(sec, i).quoted())
+                .join(", ");
+            let request = (1..n)
+                .map(|i| {
+                    if i == field + 1 {
+                        "NULL".to_owned()
+                    } else {
+                        format!("${i}")
+                    }
+                })
+                .join(", ");
+            format!(
+                "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}.candidates({}, ARRAY['', {context}], \
+                 {field}, ARRAY[{request}]::text[], {}, {count}) candidates(v))",
+                model.name.quoted(),
+                t.quoted()
+            )
+        }
     };
     let mut types = vec![pg_sys::TEXTOID; fields.len()];
     types.push(type_oid);

@@ -4,9 +4,9 @@
 use crate::EXTSCHEMA;
 use crate::model::{Context, Effect, Matcher, Model, key, rule_columns};
 use crate::pg::Quote;
-use pgrx::FromDatum;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
+use pgrx::{FromDatum, Internal, PgList};
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 
 /// ```sql
@@ -63,6 +63,94 @@ fn enforce(
         })?;
         c.enforce(ctx, &vals)
     })
+}
+
+/// ```sql
+/// pgcasbin.candidates(
+///   model text, context text[], field int, request text[], valid_for text, estimate bigint
+/// ) returns setof text
+/// ```
+///
+/// The values that request field `field` (from 0) may take to be allowed in enforce context
+/// `context` (`[context, r, p, e, m]` as enforce takes them), given the other fields of
+/// `request`, listed from the rules (see `compile_candidates_sql`); with `valid_for` other than
+/// 'text', only those valid as that type. Inlined enforce reads it when
+/// pgcasbin.candidate_form is 'srf'. The planner expects `estimate` rows, the count when the
+/// query was planned.
+#[pg_extern(stable, parallel_safe, support = candidates_support)]
+fn candidates(
+    model: &str,
+    context: Vec<String>,
+    field: i32,
+    request: Vec<Option<String>>,
+    valid_for: &str,
+    estimate: i64,
+) -> Result<SetOfIterator<'static, String>, crate::Error> {
+    let _ = estimate;
+    let values = crate::pg::privileged(|| {
+        let c = Model::new_from_cached(model)?
+            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
+        let names: Vec<&str> = context.iter().map(String::as_str).collect();
+        let [context, r, p, e, m] = names[..] else {
+            panic!("context lists context, r, p, e and m");
+        };
+        let ctx = c.context(context, [r, p, e, m])?;
+        let sql = c
+            .candidates(ctx, usize::try_from(field).expect("a field index"))
+            .expect("enforce lists only fields it can list");
+        let sql = if valid_for == "text" {
+            sql.to_string()
+        } else {
+            format!(
+                "SELECT v FROM ({sql}) candidates(v) WHERE pg_catalog.pg_input_is_valid(v, {})",
+                valid_for.quoted()
+            )
+        };
+        Spi::connect(|client| {
+            let args: Vec<DatumWithOid> = request.iter().map(|v| v.as_deref().into()).collect();
+            client
+                .select(&sql, None, &args)?
+                .map(|row| row.get::<String>(1))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(crate::Error::from)
+    })?;
+    Ok(SetOfIterator::new(values.into_iter().flatten()))
+}
+
+/// Planner support for pgcasbin.candidates: its rows are its constant `estimate` argument.
+#[pg_extern(immutable, parallel_safe)]
+fn candidates_support(request: Internal) -> Internal {
+    // SAFETY: Postgres passes a planner support request node.
+    let handled = unsafe {
+        request
+            .unwrap()
+            .and_then(|d| set_candidate_rows(d.cast_mut_ptr()))
+    };
+    // A null pointer, not SQL NULL, tells Postgres the request is not handled.
+    Internal::from(Some(pg_sys::Datum::from(
+        handled.unwrap_or(std::ptr::null_mut()),
+    )))
+}
+
+/// Sets the rows of a SupportRequestRows for a pgcasbin.candidates call to its constant
+/// `estimate` argument; returns the request if it did.
+unsafe fn set_candidate_rows(node: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
+    if (*node).type_ != pg_sys::NodeTag::T_SupportRequestRows {
+        return None;
+    }
+    let req = node.cast::<pg_sys::SupportRequestRows>();
+    let call = (*req).node;
+    if (*call).type_ != pg_sys::NodeTag::T_FuncExpr {
+        return None;
+    }
+    let args = PgList::<pg_sys::Node>::from_pg((*call.cast::<pg_sys::FuncExpr>()).args);
+    let estimate = args
+        .get_ptr(5)
+        .filter(|a| (**a).type_ == pg_sys::NodeTag::T_Const)?
+        .cast::<pg_sys::Const>();
+    (*req).rows = i64::from_datum((*estimate).constvalue, (*estimate).constisnull)? as f64;
+    Some(node)
 }
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with

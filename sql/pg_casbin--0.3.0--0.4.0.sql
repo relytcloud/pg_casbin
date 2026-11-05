@@ -11,3 +11,24 @@ alter table @extschema@.model drop column compiler_version;
 alter table @extschema@.role_closure drop constraint role_closure_depth_check;
 alter table @extschema@.role_closure add constraint role_closure_depth_check check (depth >= 0);
 select @extschema@.refresh_model(name) from @extschema@.model order by name;
+
+-- Inlined checks may list the values of a per-row request field through candidates(), whose row
+-- count its support function gives the planner.
+CREATE FUNCTION @extschema@."candidates_support"(
+	"request" internal
+) RETURNS internal
+IMMUTABLE PARALLEL SAFE
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'candidates_support_wrapper';
+
+CREATE FUNCTION @extschema@."candidates"(
+	"model" TEXT,
+	"context" TEXT[],
+	"field" INT,
+	"request" TEXT[],
+	"valid_for" TEXT,
+	"estimate" bigint
+) RETURNS SETOF TEXT
+STRICT STABLE PARALLEL SAFE SUPPORT @extschema@."candidates_support"
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'candidates_wrapper';

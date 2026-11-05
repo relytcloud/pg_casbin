@@ -86,8 +86,9 @@ mod tests {
     }
 
     /// With the subject known and few objects allowed, the inlined check lists them, so the plan
-    /// starts from them (here by the integer key the object field casts to text); with many, or
-    /// with pgcasbin.candidate_limit = 0, it does not. Denied objects stay out either way.
+    /// starts from them (here by the integer key the object field casts to text), as an array or
+    /// a set-returning function; with many, or with pgcasbin.candidate_limit = 0, it does not.
+    /// Denied objects stay out either way.
     #[pg_test]
     fn enforce_lists_few_allowed_objects() {
         setup(
@@ -123,6 +124,15 @@ mod tests {
             .collect();
         assert_eq!(texts(&q("alice")), alice);
         assert_eq!(texts(&q("root")).len(), 2000);
+        // As a set-returning function, the planner knows how many: alice's folder and its 100
+        // documents.
+        Spi::run("set local pgcasbin.candidate_form = srf").unwrap();
+        let srf = texts(&format!("explain {}", q("alice"))).join("\n");
+        assert!(
+            srf.contains("Function Scan on candidates") && srf.contains("rows=101 "),
+            "{srf}"
+        );
+        assert_eq!(texts(&q("alice")), alice);
         Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
         assert!(!plan("alice").contains(listed), "{}", plan("alice"));
         assert_eq!(texts(&q("alice")), alice);

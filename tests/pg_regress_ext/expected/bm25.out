@@ -292,6 +292,57 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                                                    One-Time Filter: false
 (58 rows)
 
+-- As pgcasbin.candidates(), the items are joined rather than filtered inside the index.
+set pgcasbin.candidate_form = 'srf';
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
+order by pdb.score(id) desc, id
+limit 10;
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
+                                                                                                                             QUERY PLAN                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=4 loops=1)
+   InitPlan 1
+     ->  Append (actual rows=2 loops=1)
+           ->  Result (actual rows=1 loops=1)
+           ->  Seq Scan on role_closure_docs__g c (actual rows=1 loops=1)
+                 Filter: ((member = 'u01'::text) AND (dom = ''::text))
+                 Rows Removed by Filter: 4
+   ->  Sort (actual rows=4 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: quicksort  Memory: 25kB
+         ->  Nested Loop Semi Join (actual rows=4 loops=1)
+               ->  Hash Semi Join (actual rows=4 loops=1)
+                     Hash Cond: (item.id = (candidates.v)::integer)
+                     ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                           Table: item
+                           Index: item_bm25_idx
+                           Segments:
+                             Included: 1
+                             Pruned: 0
+                           Heap Fetches: 4364
+                           Exec Method: NormalScanExecState
+                           Scores: true
+                           Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
+                     ->  Hash (actual rows=10 loops=1)
+                           Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                           ->  Function Scan on candidates (actual rows=10 loops=1)
+               ->  Nested Loop (actual rows=1 loops=4)
+                     ->  Index Only Scan using role_closure_docs__g2_member_dom_role_idx on role_closure_docs__g2 c1 (actual rows=1 loops=4)
+                           Index Cond: ((member = (item.id)::text) AND (dom = ''::text))
+                           Heap Fetches: 4
+                     ->  Append (actual rows=1 loops=4)
+                           ->  Index Only Scan using rule_docs__p_v2_v0_v1_idx on rule_docs__p (actual rows=1 loops=4)
+                                 Index Cond: ((v2 = 'read'::text) AND (v0 = ANY ((InitPlan 1).col1)) AND (v1 = c1.role))
+                                 Heap Fetches: 4
+                           ->  Subquery Scan on "*SELECT* 2" (never executed)
+                                 Filter: (c1.role = "*SELECT* 2"."?column?_1")
+                                 ->  Result (never executed)
+                                       One-Time Filter: false
+(38 rows)
+
+reset pgcasbin.candidate_form;
 -- Given the permitted items as an array, pg_search filters and ranks inside the index and reads
 -- only k rows: the plan a rewrite starting from the rules could produce.
 explain (analyze, costs off, timing off, summary off)

@@ -66,6 +66,15 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'],
 order by pdb.score(id) desc, id
 limit 10;
 
+-- As pgcasbin.candidates(), the items are joined rather than filtered inside the index.
+set pgcasbin.candidate_form = 'srf';
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
+order by pdb.score(id) desc, id
+limit 10;
+reset pgcasbin.candidate_form;
+
 -- Given the permitted items as an array, pg_search filters and ranks inside the index and reads
 -- only k rows: the plan a rewrite starting from the rules could produce.
 explain (analyze, costs off, timing off, summary off)

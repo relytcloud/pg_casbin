@@ -92,7 +92,8 @@ fn array(vals: &[Option<&str>]) -> String {
 
 /// pgcasbin.enforce inlined by the planner hook (constant model), with constant request fields,
 /// with all fields read from a row and with each field alone read from a row (which may list the
-/// values that field can take), and run as the C function (non-constant model); all must agree.
+/// values that field can take, in either pgcasbin.candidate_form), and run as the C function
+/// (non-constant model); all must agree.
 fn pg_enforce(model: &str, req: &[&str]) -> bool {
     pg_enforce_in(model, "", req)
 }
@@ -131,7 +132,7 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
     let calls: Vec<String> = std::iter::once(from_row(None))
         .chain((0..req.len()).map(|i| from_row(Some(i))))
         .collect();
-    let answers = texts(&format!(
+    let query = format!(
         "select concat_ws(' ', {}) from (values ({})) r({})",
         calls.join(", "),
         req.iter().map(|v| lit(*v)).collect::<Vec<_>>().join(", "),
@@ -139,14 +140,19 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
             .map(|i| format!("f{i}"))
             .collect::<Vec<_>>()
             .join(", ")
-    ));
+    );
     let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len())
         .collect::<Vec<_>>()
         .join(" ");
-    assert_eq!(
-        answers[0], want,
-        "enforce of constants and of fields from a row disagree on {req:?}"
-    );
+    for form in ["array", "srf"] {
+        Spi::run(&format!("set pgcasbin.candidate_form = '{form}'")).unwrap();
+        assert_eq!(
+            texts(&query)[0],
+            want,
+            "enforce of constants and of fields from a row ({form}) disagree on {req:?}"
+        );
+    }
+    Spi::run("reset pgcasbin.candidate_form").unwrap();
     inlined.unwrap()
 }
 

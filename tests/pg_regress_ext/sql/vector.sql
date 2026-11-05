@@ -66,6 +66,16 @@ where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
 
+-- With pgcasbin.candidate_form = 'srf', the items come from pgcasbin.candidates(), whose row
+-- count the planner knows.
+set pgcasbin.candidate_form = 'srf';
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+reset pgcasbin.candidate_form;
+
 -- Every result is permitted, and the results are the exact top 10 of the permitted items, up to
 -- the index's approximation.
 create table ann as

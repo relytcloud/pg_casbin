@@ -1,6 +1,6 @@
 //! Top-k search over the items a user may read: 10000 items in 100 folders (g2), ranked by a
 //! btree-indexed score standing in for a vector or BM25 index, for users reading 50%, 10%, 1% and
-//! 0.1% of the items.
+//! 0.1% of the items; `_srf` list few allowed items with pgcasbin.candidate_form = 'srf'.
 
 use pgrx::prelude::*;
 
@@ -44,9 +44,11 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
         .unwrap();
     }
 
-    /// The 10 best-scored items `user` may read.
-    fn topk(b: &mut Bencher, user: &str) {
+    /// The 10 best-scored items `user` may read, with enforce listing few allowed items as
+    /// pgcasbin.candidate_form `form`.
+    fn topk(b: &mut Bencher, user: &str, form: &str) {
         items();
+        Spi::run(&format!("set pgcasbin.candidate_form = '{form}'")).unwrap();
         let stmt = prepare(
             &format!(
                 "select id from item
@@ -63,21 +65,31 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn topk_50pct_10k_items(b: &mut Bencher) {
-        topk(b, "u50");
+        topk(b, "u50", "array");
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn topk_10pct_10k_items(b: &mut Bencher) {
-        topk(b, "u10");
+        topk(b, "u10", "array");
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn topk_1pct_10k_items(b: &mut Bencher) {
-        topk(b, "u1");
+        topk(b, "u1", "array");
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn topk_01pct_10k_items(b: &mut Bencher) {
-        topk(b, "u01");
+        topk(b, "u01", "array");
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn topk_1pct_10k_items_srf(b: &mut Bencher) {
+        topk(b, "u1", "srf");
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn topk_01pct_10k_items_srf(b: &mut Bencher) {
+        topk(b, "u01", "srf");
     }
 }
