@@ -998,6 +998,14 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         );
         assert!(candidates(1).is_none());
         assert!(candidates(0).unwrap().contains("c.dom = $2"));
+        // In g(r.sub, p.sub, r.sub) the domain would compare with the listed field, NULL there.
+        let own_domain = compile(
+            &RBAC_DOM.replace("g(r.sub, p.sub, r.dom)", "g(r.sub, p.sub, r.sub)"),
+            10,
+            None,
+        )
+        .unwrap();
+        assert!(own_domain.candidates(Context::default(), 0).is_none());
         // keyMatch is no comparison the rules can list values from.
         let keys = compile(
             &RBAC_DOM.replace("g2(r.obj, p.obj)", "keyMatch(r.obj, p.obj)"),

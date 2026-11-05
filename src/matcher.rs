@@ -697,9 +697,16 @@ impl Model {
                 && i == field
             {
                 // The first term reading the field lists its values; skipping the others only
-                // lists more.
+                // lists more. Its other arguments must not read the field, which is NULL here.
                 if value.is_none() {
                     let arg = usize::from(bound.resolve(&f.args[0]) != Some(Operand::R(field)));
+                    if f.args
+                        .iter()
+                        .enumerate()
+                        .any(|(k, a)| k != arg && bound.reads(a, field))
+                    {
+                        return Ok(None);
+                    }
                     value = Some(format!("c.{}", ["member", "role"][arg]));
                     join = format!(", {} c", self.closure_leaf_name(f.name.as_str()));
                     terms.push(bound.closure_row_sql(f, "c", Some(arg))?);
