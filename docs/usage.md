@@ -6,7 +6,7 @@ version: 0.4.0
 
 pg_casbin evaluates Casbin authorization inside Postgres. A model is registered once, its rules are rows of ordinary tables, and `pgcasbin.enforce` checks requests, so any query can be filtered by permission and the planner joins the check with the rest of the query.
 
-This guide is also returned by `select pgcasbin.usage_guide();`. Each function's arguments, defaults and required privileges are in its comment (`\df+ pgcasbin.*`).
+If you have access to a live database, prefer `select pgcasbin.usage_guide();`, which returns the guide for the installed version. Each function's arguments, defaults and required privileges are in its comment (`\df+ pgcasbin.*`).
 
 ## Mental Model
 
