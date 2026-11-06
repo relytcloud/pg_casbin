@@ -131,11 +131,12 @@ pub(crate) fn refresh(
         })
     {
         let tables = changed.map(|c| c.tables).filter(|t| !t.is_empty());
+        let inserted_only = changed.is_some_and(|c| c.old_rows.is_none());
         let rebuild = lock_closure(client, &c, gtype, tables)?;
         match tables.filter(|_| !rebuild) {
             Some(tables) => {
                 let update = c.ivm_plan(client, "update", gtype, tables, &[], || {
-                    c.closure_update_stmt(gtype, tables)
+                    c.closure_update_stmt(gtype, tables, inserted_only)
                 })?;
                 client.update(&*update, None, &[])?;
             }
@@ -198,6 +199,32 @@ pub(crate) fn refresh(
         &[model.into()],
     )?;
     Ok(())
+}
+
+/// A prepared closure maintenance statement and the pages of the tables it reads when prepared.
+pub(crate) struct IvmPlan {
+    statement: Rc<OwnedPreparedStatement>,
+    pages: Vec<(pg_sys::Oid, pg_sys::BlockNumber)>,
+}
+
+impl IvmPlan {
+    /// Whether a table it reads has more than doubled. The planner takes a table never analyzed
+    /// for at least 10 pages.
+    fn outgrown(&self) -> bool {
+        self.pages
+            .iter()
+            .any(|&(oid, pages)| relation_pages(oid) > 2 * pages.max(10))
+    }
+}
+
+/// The pages of relation `oid` now.
+fn relation_pages(oid: pg_sys::Oid) -> pg_sys::BlockNumber {
+    unsafe {
+        let rel = pg_sys::relation_open(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let pages = pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM);
+        pg_sys::relation_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+        pages
+    }
 }
 
 /// Closure updates touching more nodes than this lock the whole role definition instead.
@@ -330,7 +357,9 @@ impl Model {
     /// The statement `kind` of closure maintenance for role definition `gtype` and the transition
     /// `tables` a trigger registered, prepared from `sql` on first use and kept with the cached
     /// model, as planning these statements costs more than running them for small changes.
-    /// Postgres plans them again after DDL on the tables they read.
+    /// Postgres plans them again after DDL or ANALYZE on the tables they read; they are prepared
+    /// again here once one of those has grown well past its size when they were, as a plan for a
+    /// near-empty table scans it where an index would find the few rows wanted.
     fn ivm_plan(
         &self,
         client: &SpiClient,
@@ -341,12 +370,51 @@ impl Model {
         sql: impl FnOnce() -> String,
     ) -> Result<Rc<OwnedPreparedStatement>, Error> {
         let key = format!("{kind} {gtype} {}", tables.join(" "));
-        if let Some(plan) = self.ivm_plans.borrow().get(&key) {
-            return Ok(plan.clone());
+        if let Some(plan) = self.ivm_plans.borrow().get(&key)
+            && !plan.outgrown()
+        {
+            return Ok(plan.statement.clone());
         }
-        let plan = Rc::new(client.prepare_mut(sql().as_str(), args)?.keep());
-        self.ivm_plans.borrow_mut().insert(key, plan.clone());
-        Ok(plan)
+        let mut pages = vec![];
+        for table in self.ivm_tables(gtype) {
+            let oid = client
+                .select(
+                    "SELECT $1::pg_catalog.regclass::pg_catalog.oid",
+                    Some(1),
+                    &[table.as_str().into()],
+                )?
+                .first()
+                .get_one::<pg_sys::Oid>()?
+                .expect("the table exists");
+            pages.push((oid, relation_pages(oid)));
+        }
+        let statement = Rc::new(client.prepare_mut(sql().as_str(), args)?.keep());
+        self.ivm_plans.borrow_mut().insert(
+            key,
+            IvmPlan {
+                statement: statement.clone(),
+                pages,
+            },
+        );
+        Ok(statement)
+    }
+
+    /// The tables closure maintenance of role definition `gtype` reads: its closure, its nodes, its
+    /// links, and the rules whose values have reflexive closure rows.
+    fn ivm_tables(&self, gtype: Key<'g'>) -> Vec<String> {
+        [
+            self.closure_table(gtype),
+            self.node_table(gtype),
+            self.rule_table(gtype),
+        ]
+        .into_iter()
+        .chain(
+            self.reflexive_columns(gtype)
+                .into_iter()
+                .map(|(p, _)| self.rule_table(p))
+                .unique(),
+        )
+        .collect()
     }
 
     /// Creates the model's materialized tables, as (table, statement): per role definition, its
@@ -511,7 +579,12 @@ impl Model {
     /// member they leave it at, so the cost follows the rows recomputed, not the size of the model.
     /// A path takes the domain of its first concrete link, so paths of wildcard links only stay
     /// wildcard rows, which do not change; `target` is the domain whose rows a path is for.
-    fn closure_update_stmt(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
+    fn closure_update_stmt(
+        &self,
+        gtype: Key<'g'>,
+        transition_tables: &[&str],
+        inserted_only: bool,
+    ) -> String {
         let role_table = self.rule_table(gtype);
         let closure_table = self.closure_table(gtype);
         let closure_dom = self.dom_column(gtype, "c");
@@ -554,7 +627,25 @@ impl Model {
         // transition tables; these stay hashed subplans.
         let in_affected = "((paths.role, paths.target) IN (SELECT member, dom FROM affected))";
         // `stale` deletes and the INSERT upserts disjoint rows, so their order does not matter. It
-        // deletes the rows it found by ctid, which no join estimate can turn into a scan.
+        // deletes the rows it found by ctid, which no join estimate can turn into a scan. Links
+        // only added leave every path in place, so no row is stale.
+        let stale = if inserted_only {
+            String::new()
+        } else {
+            format!(
+                ", stale AS (
+                DELETE FROM {closure_table}
+                WHERE ctid = ANY (ARRAY(
+                    SELECT c.ctid FROM affected, LATERAL (
+                        SELECT ctid, role FROM {closure_table} c
+                        WHERE c.member = affected.member AND {closure_dom} = affected.dom AND c.depth > 0
+                        OFFSET 0
+                    ) c
+                    WHERE (affected.dom, affected.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
+                ))
+            )"
+            )
+        };
         format!(
             "WITH RECURSIVE {affected}, paths(member, role, target, dom, depth) AS (
                 SELECT start.member, links.role, start.dom, {start_dom}, 1
@@ -577,17 +668,7 @@ impl Model {
                 ) all_paths
                 WHERE dom = target AND member <> role
                 GROUP BY dom, member, role
-            ), stale AS (
-                DELETE FROM {closure_table}
-                WHERE ctid = ANY (ARRAY(
-                    SELECT c.ctid FROM affected, LATERAL (
-                        SELECT ctid, role FROM {closure_table} c
-                        WHERE c.member = affected.member AND {closure_dom} = affected.dom AND c.depth > 0
-                        OFFSET 0
-                    ) c
-                    WHERE (affected.dom, affected.member, c.role) NOT IN (SELECT dom, member, role FROM fresh)
-                ))
-            )
+            ){stale}
             INSERT INTO {closure_table} AS closure ({insert_columns})
             SELECT {insert_values} FROM fresh
             ON CONFLICT ({closure_key}) DO UPDATE SET depth = EXCLUDED.depth
@@ -653,12 +734,19 @@ impl Model {
             Some(w) => format!("IN (affected.dom, {})", w.quoted()),
             None => "= affected.dom".to_owned(),
         };
+        // Each node row is locked by a LATERAL lookup the planner cannot turn into a join on its
+        // poor estimate of `nodes`, in the order of the sorted nodes.
         let lock_nodes = |rewritten: &str, strength: &str| {
             format!(
-                "SELECT 1 FROM {node_table} n
-                WHERE (SELECT small FROM size)
-                AND ({node_dom}, n.member) IN (SELECT dom, member FROM nodes WHERE rewritten = {rewritten})
-                ORDER BY {node_dom}, n.member FOR {strength}{wait}"
+                "SELECT 1 FROM (
+                    SELECT dom, member FROM nodes
+                    WHERE (SELECT small FROM size) AND rewritten = {rewritten}
+                    ORDER BY dom, member
+                ) k, LATERAL (
+                    SELECT 1 FROM {node_table} n
+                    WHERE {node_dom} = k.dom AND n.member = k.member
+                    OFFSET 0 FOR {strength}{wait}
+                ) n"
             )
         };
         let (rewrite, reuse) = (

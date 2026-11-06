@@ -247,9 +247,10 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
           depth
         from level, generate_series(0, width - 1) k";
 
-    /// Adds the first `links` links of the tree, by depth, in one statement to a new model, as when
-    /// a model is loaded from existing data: its tables have no statistics yet.
-    fn drive_bulk_load(b: &mut Bencher, links: u64) {
+    /// Adds the first `links` links of the tree, by depth, to a new model in statements of `batch`
+    /// links, all in one transaction, as when a model is loaded from existing data: its tables
+    /// have no statistics yet.
+    fn drive_bulk_load(b: &mut Bencher, links: u64, batch: u64) {
         Spi::run(TREE_LINKS).unwrap();
         let mut i = 0;
         b.iter_batched(
@@ -263,11 +264,15 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
                 model
             },
             move |model| {
-                Spi::run(&format!(
-                    "insert into pgcasbin.rule_{model}__g2 (member, role)
-                     select child, parent from tree_links order by depth, child limit {links}"
-                ))
-                .unwrap()
+                for offset in (0..links).step_by(batch as usize) {
+                    Spi::run(&format!(
+                        "insert into pgcasbin.rule_{model}__g2 (member, role)
+                         select child, parent from tree_links order by depth, child
+                         limit {limit} offset {offset}",
+                        limit = batch.min(links - offset)
+                    ))
+                    .unwrap()
+                }
             },
             BatchSize::PerIteration,
         );
@@ -405,12 +410,17 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_bulk_load_2k_links(b: &mut Bencher) {
-        drive_bulk_load(b, 2_000);
+        drive_bulk_load(b, 2_000, 2_000);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_bulk_load_8k_links(b: &mut Bencher) {
-        drive_bulk_load(b, 8_000);
+        drive_bulk_load(b, 8_000, 8_000);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_bulk_load_8k_links_batched(b: &mut Bencher) {
+        drive_bulk_load(b, 8_000, 2_000);
     }
 
     /// A folder-tree model whose matcher reads the object inside a disjunction: a grant on the item

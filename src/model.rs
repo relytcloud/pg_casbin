@@ -135,7 +135,7 @@ pub struct Model {
     /// Closure maintenance statements (see [`crate::ivm`]), prepared on first use.
     ///
     /// Keyed by kind, role definition and transition tables, as in `update g new_rows`.
-    pub ivm_plans: RefCell<HashMap<String, Rc<spi::OwnedPreparedStatement>>>,
+    pub ivm_plans: RefCell<HashMap<String, crate::ivm::IvmPlan>>,
 }
 
 /// A definition's key in section `SEC`, numbered from 1 as Casbin loads them.
