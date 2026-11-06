@@ -465,8 +465,12 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
     /// The first page of 50 entries of folder `big` that `sub` may read, as an application lists
     /// it: folders, which inherit through g2, and files, which inherit from the folder they are
     /// in, each in its own branch so that the folder is a known request field.
-    fn folder_list(b: &mut Bencher, files: u64, sub: &str) {
+    fn folder_list(b: &mut Bencher, files: u64, sub: &str, candidate_limit: u32) {
         folder(files, 1000);
+        Spi::run(&format!(
+            "set local pgcasbin.candidate_limit = {candidate_limit}"
+        ))
+        .unwrap();
         let stmt = prepare(
             "select count(*) from (
                select id from (
@@ -491,16 +495,23 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
         });
     }
 
-    /// u1 may read 65 of the entries of `big`.
+    /// u1 may read 65 of the entries of `big`, but about 3700 nodes in all, more than the
+    /// default pgcasbin.candidate_limit.
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn drive_folder_list_few_visible_10k_files(b: &mut Bencher) {
-        folder_list(b, 10_000, "u1");
+    fn drive_folder_list_few_visible(b: &mut Bencher) {
+        folder_list(b, 10_000, "u1", 1000);
+    }
+
+    /// As above, listing up to 10000 candidates.
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_folder_list_few_visible_limit_10k(b: &mut Bencher) {
+        folder_list(b, 10_000, "u1", 10_000);
     }
 
     /// u2 may read every entry of `big`.
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn drive_folder_list_all_visible_10k_files(b: &mut Bencher) {
-        folder_list(b, 10_000, "u2");
+    fn drive_folder_list_all_visible(b: &mut Bencher) {
+        folder_list(b, 10_000, "u2", 1000);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]

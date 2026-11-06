@@ -4,6 +4,7 @@
 //! until it finds them. The check still decides; see `Model::compile_candidates_query`.
 
 use crate::EXTSCHEMA;
+use crate::matcher::CandidateQueries;
 use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, is_node};
 use crate::rewrite::{Substitution, check_as_owner, parse_select, substitute};
@@ -94,8 +95,8 @@ pub fn listed_sql(
     ctx: Context,
     field: usize,
     known: &[Option<Known>],
-) -> Option<String> {
-    let sql = model.candidates(ctx, field)?;
+) -> Option<CandidateQueries> {
+    let queries = model.candidates(ctx, field)?;
     let sets: Vec<(usize, &[String])> = known
         .iter()
         .enumerate()
@@ -105,13 +106,15 @@ pub fn listed_sql(
         })
         .collect();
     if sets.is_empty() {
-        return Some(sql.to_string());
+        return Some((*queries).clone());
     }
-    let body = bind_params(&sql, |k| {
-        sets.iter()
-            .any(|(i, _)| i + 1 == k)
-            .then(|| format!("known{}.v", k - 1))
-    });
+    let bind = |sql: &str| {
+        bind_params(sql, |k| {
+            sets.iter()
+                .any(|(i, _)| i + 1 == k)
+                .then(|| format!("known{}.v", k - 1))
+        })
+    };
     let known = sets
         .iter()
         .map(|(i, values)| {
@@ -121,9 +124,16 @@ pub fn listed_sql(
             )
         })
         .join(" CROSS JOIN ");
-    Some(format!(
-        "SELECT candidates.* FROM {known} CROSS JOIN LATERAL ({body}) candidates"
-    ))
+    Some(CandidateQueries {
+        list: format!(
+            "SELECT candidates.* FROM {known} CROSS JOIN LATERAL ({body}) candidates",
+            body = bind(&queries.list)
+        ),
+        open: queries
+            .open
+            .as_ref()
+            .map(|open| format!("EXISTS (SELECT FROM {known} WHERE {})", bind(open))),
+    })
 }
 
 /// `sql` with each parameter $k outside quotes replaced by `replace(k)`, where that is given.
@@ -187,14 +197,16 @@ pub unsafe fn filter(
     let [field] = listed[..] else {
         return None;
     };
-    if (0..fields.len()).any(|i| i != field && known[i].is_none()) {
+    // Whether values outside the candidates may be allowed is decided when the query runs.
+    let open = model.candidates(ctx, field)?.open.is_some();
+    if open || (0..fields.len()).any(|i| i != field && known[i].is_none()) {
         let q = *queries.last()?;
         return top_level
             .then(|| gate(model, ctx, fields, field, &known, q, limit))
             .flatten()
             .map(|(few, member)| Listing::Gate { few, member });
     }
-    let sql = listed_sql(model, ctx, field, &known)?;
+    let sql = listed_sql(model, ctx, field, &known)?.list;
     let values: Vec<Option<&str>> = known
         .iter()
         .map(|k| match k {
@@ -332,7 +344,10 @@ unsafe fn gate(
         .iter()
         .map(|k| k.clone().filter(|k| matches!(k, Known::Set(_))))
         .collect();
-    let candidates = listed_sql(model, ctx, field, &sets)?;
+    let CandidateQueries {
+        list: candidates,
+        open,
+    } = listed_sql(model, ctx, field, &sets)?;
     let n = fields.len();
     let key_param = format!("${}", n + 1);
     let member = if key_type == pg_sys::TEXTOID {
@@ -349,6 +364,10 @@ unsafe fn gate(
         "(SELECT count(*) <= {limit} FROM ({candidates} LIMIT {over_limit}) candidates)",
         over_limit = limit + 1
     );
+    let few = match open {
+        Some(open) => format!("(NOT ({open}) AND {few})"),
+        None => few,
+    };
     let types: Vec<pg_sys::Oid> = std::iter::repeat_n(pg_sys::TEXTOID, n)
         .chain([key_type])
         .collect();

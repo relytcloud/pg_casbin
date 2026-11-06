@@ -4,7 +4,7 @@
 //! run as the extension owner (execute revoked from public).
 
 use crate::EXTSCHEMA;
-use crate::matcher::{self, Unescape};
+use crate::matcher::{self, CandidateQueries, Unescape};
 use crate::pg::UnwrapOrPgError;
 use casbin::Model as _;
 use itertools::Itertools;
@@ -420,7 +420,7 @@ type Checks = HashMap<(Effect, Option<Key<'p'>>, u8), Rc<str>>;
 
 /// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads and
 /// the request field, None where the values cannot be listed.
-type Candidates = HashMap<(Effect, Option<Key<'p'>>, usize), Option<Rc<str>>>;
+type Candidates = HashMap<(Effect, Option<Key<'p'>>, usize), Option<Rc<CandidateQueries>>>;
 
 impl Matcher {
     /// The policy definition whose rules the matcher is evaluated against in a context with
@@ -759,7 +759,7 @@ impl Model {
 
     /// The values request field `field` may take to be allowed in context `ctx`, given the other
     /// fields as $1..$n (see [`Model::compile_candidates_query`]); None if they cannot be listed.
-    pub fn candidates(&self, ctx: Context, field: usize) -> Option<Rc<str>> {
+    pub fn candidates(&self, ctx: Context, field: usize) -> Option<Rc<CandidateQueries>> {
         let m = &self.matchers[ctx.m];
         let (effect, rules) = (self.effects[ctx.e], m.rules(ctx.p));
         let key = (effect, rules, field);
@@ -1342,15 +1342,16 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let c = compile(RBAC_DOM, 10, None).unwrap();
         let candidates = |field| c.candidates(Context::default(), field);
         // r.obj through g2's closure and r.sub through g's in domain $2; only allow rules can
-        // allow. r.dom is also g's domain, which lists nothing.
-        let obj = candidates(2).unwrap();
+        // allow. r.dom is listed by its equality; g, where it is the domain, is taken as true.
+        let obj = candidates(2).unwrap().list.clone();
         assert!(obj.starts_with("select c.member from"), "{obj}");
         assert!(
             obj.contains("c.role = p.v2") && obj.contains("p.v4 = 'allow'"),
             "{obj}"
         );
-        assert!(candidates(1).is_none());
-        assert!(candidates(0).unwrap().contains("c.dom = $2"));
+        let dom = candidates(1).unwrap().list.clone();
+        assert!(dom.starts_with("select p.v1 from"), "{dom}");
+        assert!(candidates(0).unwrap().list.contains("c.dom = $2"));
         // In g(r.sub, p.sub, r.sub) the domain would compare with the listed field, NULL there.
         let own_domain = compile(
             &RBAC_DOM.replace("g(r.sub, p.sub, r.dom)", "g(r.sub, p.sub, r.sub)"),
@@ -1359,14 +1360,66 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         )
         .unwrap();
         assert!(own_domain.candidates(Context::default(), 0).is_none());
-        // keyMatch is no comparison the rules can list values from.
+        // keyMatch lists a pattern without `*`; one with may allow any key.
         let keys = compile(
             &RBAC_DOM.replace("g2(r.obj, p.obj)", "keyMatch(r.obj, p.obj)"),
             10,
             None,
         )
         .unwrap();
-        assert!(keys.candidates(Context::default(), 2).is_none());
+        let obj = keys.candidates(Context::default(), 2).unwrap();
+        assert!(obj.list.contains("strpos(p.v2, '*') = 0"), "{}", obj.list);
+        assert!(
+            obj.open
+                .as_deref()
+                .unwrap()
+                .contains("strpos(p.v2, '*') > 0"),
+            "{:?}",
+            obj.open
+        );
+        // Each alternative of a disjunction lists its values, or opens the list when it names
+        // none: the parent's alternative, when a rule matches it.
+        let or = compile(
+            &RBAC_DOM
+                .replace("r = sub, dom, obj, act", "r = sub, dom, obj, act, parent")
+                .replace(
+                    "g2(r.obj, p.obj)",
+                    "(r.obj == p.obj || g2(r.obj, p.obj) || (r.parent != \"\" && g2(r.parent, p.obj)))",
+                ),
+            10,
+            None,
+        )
+        .unwrap();
+        let obj = or.candidates(Context::default(), 2).unwrap();
+        assert!(
+            obj.list.starts_with("select p.v2 from")
+                && obj.list.contains(" union all select c.member from"),
+            "{}",
+            obj.list
+        );
+        let open = obj.open.as_deref().unwrap();
+        assert!(
+            open.contains("($5 <> '')") && !open.contains("$3"),
+            "{open}"
+        );
+        // An alternative reading the field other than by naming values may allow any value once
+        // a rule matches the rest of the matcher.
+        let any = compile(
+            &RBAC_DOM.replace("g2(r.obj, p.obj)", "(g2(r.obj, p.obj) || r.obj != \"x\")"),
+            10,
+            None,
+        )
+        .unwrap();
+        let open = any
+            .candidates(Context::default(), 2)
+            .unwrap()
+            .open
+            .clone()
+            .unwrap();
+        assert!(
+            open.contains("($4 = p.v3)") && !open.contains("$3"),
+            "{open}"
+        );
         // Without a deny, a deny-override model allows what no rule names.
         let deny = compile(
             &RBAC_DOM.replace(

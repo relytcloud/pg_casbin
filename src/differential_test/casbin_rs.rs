@@ -199,6 +199,48 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         assert!(!pg_enforce("chain", &["u3", "data", "read"]));
     }
 
+    /// A matcher reading the object inside a disjunction: a grant on the item (keyMatch, with a
+    /// pattern), on a folder above it (g2) or on the parent the request names. Each request field
+    /// read from a row lists its candidates unless a rule matches an alternative naming none.
+    #[pg_test]
+    fn object_read_in_disjunction() {
+        differential(
+            "orobj",
+            "
+[request_definition]
+r = sub, dom, obj, act, parent
+[policy_definition]
+p = sub, dom, obj, act, eft, priority
+[role_definition]
+g = _, _, _
+g2 = _, _, _
+g3 = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj, r.dom) || (r.parent != \"\" && g2(r.parent, p.obj, r.dom)))
+",
+            "p, u2, d, d1, viewer, deny, 5
+             p, u1, d, f1, viewer, allow, 10
+             p, u2, d, root, viewer, allow, 10
+             p, u3, d, f*, viewer, allow, 10
+             p, grp, d, sub1, editor, allow, 10
+             g, u1, grp, d
+             g2, d1, root, d
+             g2, sub1, d1, d
+             g3, read, viewer
+             g3, viewer, editor
+             g3, write, editor",
+            &[
+                &["u1", "u2", "u3", "grp"],
+                &["d", "e"],
+                &["f1", "f2", "d1", "sub1", "root"],
+                &["read", "write"],
+                &["", "d1", "sub1", "root"],
+            ],
+        );
+    }
+
     /// Tenant wildcards, keyMatch prefixes, '*'-domain package roles and a higher-priority deny.
     /// Rules are listed in priority order, which is the order casbin-rs evaluates them in.
     #[pg_test]

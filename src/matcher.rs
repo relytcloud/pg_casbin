@@ -99,7 +99,8 @@ fn candidates(
         let ctx = c.context(context, [r, p, e, m])?;
         let field = usize::try_from(field).expect("a field index");
         let sql = crate::candidates::listed_sql(&c, ctx, field, &known)
-            .expect("enforce lists only fields it can list");
+            .expect("enforce lists only fields it can list")
+            .list;
         let sql = if valid_for == "text" {
             sql
         } else {
@@ -289,6 +290,45 @@ trait Deparse {
     fn deparse(&self, m: &Bound) -> Result<Sql, Error>;
 }
 
+/// The most alternatives a matcher's candidates are listed from (see `Bound::arms`).
+const MAX_ARMS: usize = 16;
+
+/// What `Model::compile_candidates_query` lists.
+#[derive(Clone)]
+pub struct CandidateQueries {
+    /// `select v from ...`: the candidates, a superset of the values allowed unless `open`.
+    pub list: String,
+    /// A condition that holds when values not in `list` may be allowed.
+    pub open: Option<String>,
+}
+
+/// An alternative under which a matcher may hold, as conditions on a rule row `p`.
+#[derive(Clone, Default)]
+struct Arm {
+    /// The value it allows the listed field, if it names one; otherwise any.
+    value: Option<Value>,
+    terms: Vec<String>,
+}
+
+/// A value of the listed field: `sql` over `p` and the closure rows `join` adds, which `term`
+/// selects.
+#[derive(Clone)]
+struct Value {
+    sql: String,
+    join: String,
+    term: Option<String>,
+}
+
+impl Arm {
+    /// Both `self` and `other`: the value of either, as the other only narrows it.
+    fn and(&self, other: &Arm) -> Arm {
+        Arm {
+            value: self.value.clone().or_else(|| other.value.clone()),
+            terms: self.terms.iter().chain(&other.terms).cloned().collect(),
+        }
+    }
+}
+
 /// A model with the r and p definitions whose fields a matcher reads.
 pub(crate) struct Bound<'a> {
     pub model: &'a Model,
@@ -387,6 +427,110 @@ impl Bound<'_> {
             });
         }
         Ok(format!("({})", conds.join(" and ")))
+    }
+
+    /// The alternatives under which `e` may hold for a rule row `p`, as conditions on it: each
+    /// names the values of request field `field` it allows, or allows any. Terms reading the field
+    /// in other ways are taken as true, so the alternatives may allow more than `e`. None if there
+    /// are more than MAX_ARMS of them.
+    fn arms(&self, e: &Expr, field: usize) -> Result<Option<Vec<Arm>>, Error> {
+        if !self.reads(e, field) {
+            return Ok(Some(vec![Arm {
+                value: None,
+                terms: vec![e.deparse(self)?.into_bool()?],
+            }]));
+        }
+        let arms = match e {
+            Expr::And(xs, _) => {
+                let mut acc = vec![Arm::default()];
+                for x in xs.iter() {
+                    let Some(next) = self.arms(x, field)? else {
+                        return Ok(None);
+                    };
+                    acc = acc
+                        .iter()
+                        .flat_map(|a| next.iter().map(move |b| a.and(b)))
+                        .collect();
+                    if acc.len() > MAX_ARMS {
+                        return Ok(None);
+                    }
+                }
+                acc
+            }
+            Expr::Or(xs, _) => {
+                let mut acc = vec![];
+                for x in xs.iter() {
+                    let Some(next) = self.arms(x, field)? else {
+                        return Ok(None);
+                    };
+                    acc.extend(next);
+                }
+                acc
+            }
+            _ => self.leaf_arms(e, field)?,
+        };
+        Ok((arms.len() <= MAX_ARMS).then_some(arms))
+    }
+
+    /// `arms` of a term reading request field `field` that is no `&&` or `||`.
+    fn leaf_arms(&self, e: &Expr, field: usize) -> Result<Vec<Arm>, Error> {
+        let listed = |sql: String, join: String, term: Option<String>| Arm {
+            value: Some(Value { sql, join, term }),
+            terms: vec![],
+        };
+        if let Some((f, g, i, j)) = self.role_join(e)
+            && i == field
+        {
+            // Its other arguments must not read the field, which is NULL here.
+            let arg = usize::from(self.resolve(&f.args[0]) != Some(Operand::R(field)));
+            if !f
+                .args
+                .iter()
+                .enumerate()
+                .any(|(k, a)| k != arg && self.reads(a, field))
+            {
+                let mut arms = vec![listed(
+                    format!("c.{}", ["member", "role"][arg]),
+                    format!(", {} c", self.model.closure_table(g)),
+                    Some(self.closure_row_filter(f, g, "c", Some(arg))?),
+                )];
+                // The closure holds reflexive rows for the rule fields of top-level calls only.
+                if !self
+                    .p
+                    .is_some_and(|p| self.model.reflexive_columns(g).contains(&(p, j)))
+                {
+                    arms.push(listed(format!("p.v{j}"), String::new(), None));
+                }
+                return Ok(arms);
+            }
+        } else if let Some((l, r)) = equality(e)
+            && let (Some(Operand::R(i)), Some(o @ Operand::P(_)))
+            | (Some(o @ Operand::P(_)), Some(Operand::R(i))) = (self.resolve(l), self.resolve(r))
+            && i == field
+        {
+            return Ok(vec![listed(o.deparse(self)?.sql, String::new(), None)]);
+        } else if let Expr::FnCall(f, _) = e
+            && f.name == "keyMatch"
+            && f.op_token.is_none()
+            && let [key, pattern] = &f.args[..]
+            && self.resolve(key) == Some(Operand::R(field))
+            && let Some(o @ Operand::P(_)) = self.resolve(pattern)
+        {
+            // A pattern without `*` names its key; one with may match any.
+            let p = o.deparse(self)?.sql;
+            return Ok(vec![
+                listed(
+                    p.clone(),
+                    String::new(),
+                    Some(format!("strpos({p}, '*') = 0")),
+                ),
+                Arm {
+                    value: None,
+                    terms: vec![format!("strpos({p}, '*') > 0")],
+                },
+            ]);
+        }
+        Ok(vec![Arm::default()])
     }
 
     /// Whether `e` reads request field `R(i)`.
@@ -674,19 +818,20 @@ impl Model {
         )
     }
 
-    /// `select v from ...`: values of request field `field` that matcher `m` with `effect` may
-    /// allow over the rules of policy definition `rules`, given the other request fields as
-    /// $1..$n: a superset of the values `compile_check_query` allows, possibly with duplicates.
-    /// None if they cannot be listed from the rules: when the field is read other than by a
-    /// top-level role call or equality with a rule field, or the effect allows requests that no
-    /// rule matches.
+    /// The values of request field `field` that matcher `m` with `effect` may allow over the rules
+    /// of policy definition `rules`, given the other request fields as $1..$n: `list` selects a
+    /// superset of the values `compile_check_query` allows, possibly with duplicates, unless
+    /// `open` holds. `open`, given when some alternative of the matcher allows a value no rule
+    /// names, holds when a rule matches such an alternative. None if the values cannot be listed:
+    /// when no alternative names them, one always may allow any value, or the effect allows
+    /// requests that no rule matches.
     pub(crate) fn compile_candidates_query(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
         field: usize,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<CandidateQueries>, Error> {
         let Some(p) = rules.filter(|_| effect != Effect::DenyOverride) else {
             return Ok(None);
         };
@@ -695,55 +840,57 @@ impl Model {
             r: m.r,
             p: m.p,
         };
-        let root = parse(&m.expr)?;
-        let (mut value, mut join, mut terms) = (None, String::new(), vec![]);
-        for term in conjuncts(&root) {
-            if let Some((f, g, i, _)) = bound.role_join(term)
-                && i == field
-            {
-                // The first term reading the field lists its values; skipping the others only
-                // lists more. Its other arguments must not read the field, which is NULL here.
-                if value.is_none() {
-                    let arg = usize::from(bound.resolve(&f.args[0]) != Some(Operand::R(field)));
-                    if f.args
-                        .iter()
-                        .enumerate()
-                        .any(|(k, a)| k != arg && bound.reads(a, field))
-                    {
-                        return Ok(None);
-                    }
-                    value = Some(format!("c.{}", ["member", "role"][arg]));
-                    join = format!(", {} c", self.closure_table(g));
-                    terms.push(bound.closure_row_filter(f, g, "c", Some(arg))?);
-                }
-            } else if let Some((l, r)) = equality(term)
-                && let (Some(Operand::R(i)), Some(o @ Operand::P(_)))
-                | (Some(o @ Operand::P(_)), Some(Operand::R(i))) =
-                    (bound.resolve(l), bound.resolve(r))
-                && i == field
-            {
-                value.get_or_insert(o.deparse(&bound)?.sql);
-            } else if bound.reads(term, field) {
-                return Ok(None);
-            } else {
-                terms.push(term.deparse(&bound)?.into_bool()?);
-            }
-        }
-        let Some(value) = value else {
+        let Some(arms) = bound.arms(&parse(&m.expr)?, field)? else {
             return Ok(None);
         };
+        let (mut listed, mut open): (Vec<Arm>, Vec<Arm>) =
+            arms.into_iter().partition(|a| a.value.is_some());
+        if listed.is_empty() || open.iter().any(|a| a.terms.is_empty()) {
+            return Ok(None);
+        }
         if let Some(eft) = self.policies[p]
             .iter()
             .position(|f| matches!(f, Field::Eft))
         {
-            terms.push(format!("p.v{eft} = 'allow'"));
+            for arm in listed.iter_mut().chain(&mut open) {
+                arm.terms.push(format!("p.v{eft} = 'allow'"));
+            }
         }
-        terms.push("true".into());
-        Ok(Some(format!(
-            "select {value} from {rules}{join} where {conds}",
-            rules = self.rules_from_item(rules),
-            conds = terms.join(" and ")
-        )))
+        let from = self.rules_from_item(rules);
+        let conds = |terms: &[String]| {
+            if terms.is_empty() {
+                "true".to_owned()
+            } else {
+                terms.join(" and ")
+            }
+        };
+        let list = listed
+            .iter()
+            .map(|a| {
+                let v = a.value.as_ref().expect("a listed arm");
+                let terms: Vec<String> = v
+                    .term
+                    .iter()
+                    .cloned()
+                    .chain(a.terms.iter().cloned())
+                    .collect();
+                format!(
+                    "select {} from {from}{} where {}",
+                    v.sql,
+                    v.join,
+                    conds(&terms)
+                )
+            })
+            .join(" union all ");
+        let open = (!open.is_empty()).then(|| {
+            format!(
+                "exists (select 1 from {from} where {})",
+                open.iter()
+                    .map(|a| format!("({})", conds(&a.terms)))
+                    .join(" or ")
+            )
+        });
+        Ok(Some(CandidateQueries { list, open }))
     }
 
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
