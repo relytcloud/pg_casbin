@@ -135,10 +135,14 @@ pub(crate) fn refresh(
         let rebuild = lock_closure(client, &c, gtype, tables)?;
         match tables.filter(|_| !rebuild) {
             Some(tables) => {
-                let update = c.ivm_plan(client, "update", gtype, tables, &[], || {
-                    c.closure_update_stmt(gtype, tables, inserted_only)
-                })?;
-                client.update(&*update, None, &[])?;
+                let changes = changed.expect("transition tables come with changes");
+                let tree = c.is_tree(gtype);
+                if !(tree && update_tree_link(client, &c, gtype, changes)?) {
+                    let update = c.ivm_plan(client, "update", gtype, tables, &[], || {
+                        c.closure_update_stmt(gtype, tables, inserted_only)
+                    })?;
+                    client.update(&*update, None, &[])?;
+                }
             }
             None => {
                 for sql in c.closure_rebuild_stmt_iter(gtype) {
@@ -225,6 +229,41 @@ fn relation_pages(oid: pg_sys::Oid) -> pg_sys::BlockNumber {
         pg_sys::relation_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
         pages
     }
+}
+
+/// Updates the closure of tree `gtype` for a statement that removed, added or moved one link, and
+/// returns true; false for other statements. In a tree, the pairs a link joins are those of the
+/// member and the members below it with the role and the roles above it, each reached by that
+/// link only, so they are deleted or inserted as a whole.
+fn update_tree_link(
+    client: &mut SpiClient,
+    c: &Model,
+    gtype: Key<'g'>,
+    changes: Changes,
+) -> Result<bool, Error> {
+    let count = |rows: Option<&str>| -> Result<i64, Error> {
+        let Some(rows) = rows else {
+            return Ok(0);
+        };
+        Ok(client
+            .select(&format!("SELECT count(*) FROM {rows} t"), Some(1), &[])?
+            .first()
+            .get_one::<i64>()?
+            .unwrap_or_default())
+    };
+    if count(changes.old_rows)? > 1 || count(changes.new_rows)? > 1 {
+        return Ok(false);
+    }
+    for (rows, insert) in [(changes.old_rows, false), (changes.new_rows, true)] {
+        if let Some(rows) = rows {
+            let kind = if insert { "tree insert" } else { "tree delete" };
+            let plan = c.ivm_plan(client, kind, gtype, &[rows], &[], || {
+                c.tree_link_stmt(gtype, rows, insert)
+            })?;
+            client.update(&*plan, None, &[])?;
+        }
+    }
+    Ok(true)
 }
 
 /// Closure updates touching more nodes than this lock the whole role definition instead.
@@ -438,9 +477,15 @@ impl Model {
                         role text NOT NULL,
                         {dom_def}
                         depth int NOT NULL CHECK (depth >= 0),
+                        {acyclic}
                         PRIMARY KEY ({closure_key})
                     )",
-                        closure_key = self.closure_key_columns(gtype)
+                        closure_key = self.closure_key_columns(gtype),
+                        acyclic = if self.is_tree(gtype) {
+                            "CONSTRAINT acyclic CHECK (member <> role OR depth = 0),".to_owned()
+                        } else {
+                            String::new()
+                        }
                     ),
                 );
                 let node_key = if role.has_domain() {
@@ -571,6 +616,50 @@ impl Model {
         ]
     }
 
+    /// Deletes (or, with `insert`, inserts) the closure rows of tree `gtype` that the one link of
+    /// `rows` makes: from its member and every member below it, to its role and every role above
+    /// it. The closure rows read are those of other links, unchanged by the statement. A link
+    /// closing a cycle makes a member its own role, which the closure's check rejects.
+    fn tree_link_stmt(&self, gtype: Key<'g'>, rows: &str, insert: bool) -> String {
+        let closure_table = self.closure_table(gtype);
+        let (link_dom, closure_dom) = (self.dom_column(gtype, "t"), self.dom_column(gtype, "c"));
+        let pairs = format!(
+            "{rows} t, LATERAL (
+                SELECT t.member, 0
+                UNION ALL
+                SELECT c.member, c.depth FROM {closure_table} c
+                WHERE c.role = t.member AND {closure_dom} = {link_dom} AND c.depth > 0
+            ) below(member, depth), LATERAL (
+                SELECT t.role, 0
+                UNION ALL
+                SELECT c.role, c.depth FROM {closure_table} c
+                WHERE c.member = t.role AND {closure_dom} = {link_dom} AND c.depth > 0
+            ) above(role, depth)"
+        );
+        if insert {
+            let (insert_columns, insert_values) = self.closure_insert_row(
+                gtype,
+                "below.member, above.role, below.depth + 1 + above.depth",
+                &link_dom,
+            );
+            format!(
+                "INSERT INTO {closure_table} AS closure ({insert_columns})
+                SELECT {insert_values} FROM {pairs}
+                WHERE below.depth + 1 + above.depth <= {max_depth}
+                ON CONFLICT ({closure_key}) DO UPDATE SET depth = EXCLUDED.depth
+                WHERE closure.depth <> EXCLUDED.depth",
+                max_depth = self.max_hierarchy_level,
+                closure_key = self.closure_key_columns(gtype)
+            )
+        } else {
+            format!(
+                "DELETE FROM {closure_table} c USING {pairs}
+                WHERE c.member = below.member AND c.role = above.role
+                AND {closure_dom} = {link_dom} AND c.depth > 0"
+            )
+        }
+    }
+
     /// Updates the closure of role definition `gtype` after a statement changed links of concrete
     /// domains (not a wildcard one), given its transition tables. Only the closure rows of the
     /// changed links' domains, and in each of the changed members and every member reaching one of
@@ -626,6 +715,12 @@ impl Model {
         // Not top-level IN, which the planner would turn into joins on estimates that are poor for
         // transition tables; these stay hashed subplans.
         let in_affected = "((paths.role, paths.target) IN (SELECT member, dom FROM affected))";
+        // A tree keeps a member reaching itself, which its closure's check rejects as a cycle.
+        let not_self = if self.is_tree(gtype) {
+            ""
+        } else {
+            " AND member <> role"
+        };
         // `stale` deletes and the INSERT upserts disjoint rows, so their order does not matter. It
         // deletes the rows it found by ctid, which no join estimate can turn into a scan. Links
         // only added leave every path in place, so no row is stale.
@@ -666,7 +761,7 @@ impl Model {
                     ) c
                     WHERE {in_affected} IS NOT TRUE AND paths.depth + c.depth <= {max_depth}
                 ) all_paths
-                WHERE dom = target AND member <> role
+                WHERE dom = target{not_self}
                 GROUP BY dom, member, role
             ){stale}
             INSERT INTO {closure_table} AS closure ({insert_columns})

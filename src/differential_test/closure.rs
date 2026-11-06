@@ -250,6 +250,110 @@ mod tests {
         }
     }
 
+    /// Runs `sql`, returning `ok` or the message of the error it raised, which rolls it back.
+    fn try_sql(sql: &str) -> String {
+        Spi::run(
+            "create or replace function pg_temp.try_sql(q text) returns text language plpgsql as $$
+             begin execute q; return 'ok'; exception when others then return sqlerrm; end $$",
+        )
+        .unwrap();
+        texts(&format!("select pg_temp.try_sql($q${sql}$q$)"))[0].clone()
+    }
+
+    /// Links of a tree have one role per member in each domain, none in the wildcard domain, and
+    /// no cycle, whether a statement writes one link or many.
+    #[pg_test]
+    fn tree_links_are_checked() {
+        let conf = RBAC_DOM.replace(
+            "g = _, _, _\n",
+            "g = _, _, _\n#[pg_casbin.constraints] tree\n",
+        );
+        setup_with("tlinks", &conf, "g, a, b, d1\ng, b, c, d1", Some("*"));
+        let insert = |values: &str| {
+            try_sql(&format!(
+                "insert into pgcasbin.rule_tlinks__g (member, role, dom) values {values}"
+            ))
+        };
+        assert!(insert("('a', 'c', 'd1')").contains("rule_tlinks__g_unique_parent"));
+        assert_eq!(insert("('a', 'c', 'd2')"), "ok");
+        assert!(insert("('x', 'y', '*')").contains("\"no_wildcard\""));
+        let cycle = "\"acyclic\"";
+        let closing = insert("('c', 'a', 'd1')");
+        assert!(closing.contains(cycle), "{closing}");
+        assert!(insert("('z', 'z', 'd1')").contains(cycle));
+        assert!(insert("('p', 'q', 'd1'), ('q', 'p', 'd1')").contains(cycle));
+        assert!(
+            try_sql(
+                "update pgcasbin.rule_tlinks__g set role = 'a' where member = 'b' and dom = 'd1'"
+            )
+            .contains(cycle)
+        );
+        assert_eq!(insert("('c', 'r', 'd1'), ('r', 's', 'd1')"), "ok");
+        assert!(pg_enforce_has_link("tlinks", "a", "s", "d1"));
+        assert_closure_matches_rebuild("tlinks", "checked links");
+    }
+
+    fn pg_enforce_has_link(model: &str, member: &str, role: &str, dom: &str) -> bool {
+        bools(&format!(
+            "select pgcasbin.has_link('{member}', '{role}', '{dom}', model => '{model}')"
+        ))
+    }
+
+    /// A declared tree under random moves, inheritance stops and restores, new files, and
+    /// statements of several links; moves into a member's own subtree are rejected.
+    #[pg_test]
+    fn closure_of_a_declared_tree_is_maintained_incrementally() {
+        for (model, gtype, dom, level) in [("dtree", "g2", "", 64), ("dtree_dom", "g", ", 'd1'", 4)]
+        {
+            let conf = RBAC_DOM
+                .replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.constraints] tree\n")
+                .replace(
+                    "g = _, _, _\n",
+                    "g = _, _, _\n#[pg_casbin.constraints] tree\n",
+                );
+            let columns = if dom.is_empty() {
+                "member, role"
+            } else {
+                "member, role, dom"
+            };
+            let links = format!("pgcasbin.rule_{model}__{gtype}");
+            Spi::run(&format!(
+                "select pgcasbin.create_model($c${conf}$c$, '{model}', {level});
+                 insert into {links} ({columns})
+                   select 'n' || k, 'n' || (k - 1) / 3{dom} from generate_series(1, 99) k"
+            ))
+            .unwrap();
+            assert_closure_matches_rebuild(model, "load");
+            let mut seed: u64 = 13;
+            let mut next = |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            for step in 0..80 {
+                let (node, to) = (1 + next(99), next(100));
+                let sql = match next(5) {
+                    0 | 1 => format!("update {links} set role = 'n{to}' where member = 'n{node}'"),
+                    2 => format!("delete from {links} where member = 'n{node}'"),
+                    3 => format!(
+                        "insert into {links} ({columns}) select 'n{node}', 'n{to}'{dom}
+                         where not exists (select 1 from {links} where member = 'n{node}')"
+                    ),
+                    _ => format!(
+                        "insert into {links} ({columns}) values ('f{step}', 'n{to}'{dom}), ('g{step}', 'f{step}'{dom})"
+                    ),
+                };
+                let outcome = try_sql(&sql);
+                assert!(
+                    outcome == "ok" || outcome.contains("\"acyclic\""),
+                    "{model} step {step}: {sql}: {outcome}"
+                );
+                assert_closure_matches_rebuild(model, &format!("step {step}: {sql}"));
+            }
+        }
+    }
+
     /// refresh_model rebuilds a lost role closure, keeping the model's rules and indexes.
     #[pg_test]
     fn refresh_model_rebuilds_what_is_derived() {

@@ -11,7 +11,8 @@
 //! moving a small and a big directory, stopping and restoring inheritance, adding a grant, the
 //! permission bits of one node, listing a directory where few children are visible, and loading a
 //! 20-level tree into a new model in one statement. The `drives_*` benches do the same writes on
-//! 100 drives in one model, as domains of g2.
+//! 100 drives in one model, as domains of g2. The `drive_tree_*` benches do the writes on folder
+//! links declared a tree.
 //! The `drive_folder_list_*` benches list a page of a big folder with a matcher that reads the
 //! object inside a disjunction, where few or all of its entries are visible.
 //!

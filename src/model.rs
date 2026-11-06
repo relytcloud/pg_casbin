@@ -12,7 +12,7 @@ use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::num::NonZeroU8;
 use std::ops::Index;
@@ -54,6 +54,14 @@ pub(crate) enum Error {
     DuplicateExtraColumns(String),
     #[error("{EXTRA_COLUMNS} follows {0}, which Casbin does not load")]
     ExtraColumnsOfUnloadedDefinition(String),
+    #[error("{CONSTRAINTS} must follow a role definition: {0}")]
+    MisplacedConstraints(String),
+    #[error("{CONSTRAINTS} given twice for {0}")]
+    DuplicateConstraints(String),
+    #[error("{CONSTRAINTS} follows {0}, which Casbin does not load")]
+    ConstraintsOfUnloadedDefinition(String),
+    #[error("unknown constraint {constraint} of {role}; supported: tree")]
+    UnknownConstraint { role: String, constraint: String },
     #[error("role definition {name} \"{value}\" is not supported")]
     UnsupportedRoleDefinition { name: String, value: String },
     #[error("policy effect {0} is not supported")]
@@ -124,10 +132,13 @@ pub struct Model {
     role_domain_wildcard: Option<String>,
 
     /// Column definitions a rule table has besides its fields, from `#[pg_casbin.extra_columns]`
-    /// lines (see [`parse_extra_columns`]).
+    /// lines (see [`parse_directives`]).
     ///
     /// `{p: "product text not null"}` adds column product to `pgcasbin.rule_{name}__p`.
     pub extra_columns: HashMap<PType, String>,
+    /// Role definitions declared `tree` by `#[pg_casbin.constraints]`: a member has at most one
+    /// role per domain, links never form a cycle, and none is in the wildcard domain.
+    pub trees: BTreeSet<Key<'g'>>,
 
     // Per-backend state, not stored in pgcasbin.model.
     /// The check of each [`Context`], prepared on its first enforce().
@@ -434,22 +445,61 @@ impl Matcher {
 /// The comment line declaring extra columns of a rule table.
 const EXTRA_COLUMNS: &str = "#[pg_casbin.extra_columns]";
 
-/// The `#[pg_casbin.extra_columns]` lines of a model config, by the policy or role definition each
-/// follows. Casbin skips them as comments. Columns are SQL column definitions:
+/// The comment line declaring constraints of a role definition.
+const CONSTRAINTS: &str = "#[pg_casbin.constraints]";
+
+/// The `#[pg_casbin.*]` lines of a model config, which Casbin skips as comments.
+#[derive(Default)]
+struct Directives {
+    /// SQL column definitions by the policy or role definition they follow.
+    extra_columns: HashMap<PType, String>,
+    /// Role definitions followed by `#[pg_casbin.constraints] tree`.
+    trees: BTreeSet<Key<'g'>>,
+}
+
+/// The directives of a model config, each on the line after the definition it is about:
 ///
 /// ```text
 /// [policy_definition]
 /// p = sub, obj, act
 /// #[pg_casbin.extra_columns] product text not null, created_at timestamptz default now()
+/// [role_definition]
+/// g2 = _, _, _
+/// #[pg_casbin.constraints] tree
 /// ```
 ///
-/// gives `{p: "product text not null, created_at timestamptz default now()"}`.
-fn parse_extra_columns(conf: &str) -> Result<HashMap<PType, String>, Error> {
-    let mut columns = HashMap::new();
+/// gives extra columns `{p: "product text not null, created_at timestamptz default now()"}` and
+/// trees `{g2}`.
+fn parse_directives(conf: &str) -> Result<Directives, Error> {
+    let mut directives = Directives::default();
+    let mut constrained = BTreeSet::new();
     let (mut section, mut key) = ("", None);
     for line in conf.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             (section, key) = (name, None);
+        } else if let Some(constraints) = line.strip_prefix(CONSTRAINTS) {
+            let key: &str = key
+                .filter(|_| section == "role_definition")
+                .ok_or_else(|| Error::MisplacedConstraints(line.to_owned()))?;
+            let gtype: Key<'g'> = key
+                .parse()
+                .map_err(|()| Error::ConstraintsOfUnloadedDefinition(key.to_owned()))?;
+            if !constrained.insert(gtype) {
+                return Err(Error::DuplicateConstraints(key.to_owned()));
+            }
+            for constraint in constraints.split(',').map(str::trim) {
+                match constraint {
+                    "tree" => {
+                        directives.trees.insert(gtype);
+                    }
+                    _ => {
+                        return Err(Error::UnknownConstraint {
+                            role: key.to_owned(),
+                            constraint: constraint.to_owned(),
+                        });
+                    }
+                }
+            }
         } else if line.starts_with("#[pg_casbin.") {
             let sql = line
                 .strip_prefix(EXTRA_COLUMNS)
@@ -462,7 +512,11 @@ fn parse_extra_columns(conf: &str) -> Result<HashMap<PType, String>, Error> {
                 _ => key.parse().map(PType::G),
             }
             .map_err(|()| Error::ExtraColumnsOfUnloadedDefinition(key.to_owned()))?;
-            if columns.insert(ptype, sql.trim().to_owned()).is_some() {
+            if directives
+                .extra_columns
+                .insert(ptype, sql.trim().to_owned())
+                .is_some()
+            {
                 return Err(Error::DuplicateExtraColumns(key.to_owned()));
             }
         } else if !line.starts_with(['#', ';'])
@@ -471,7 +525,7 @@ fn parse_extra_columns(conf: &str) -> Result<HashMap<PType, String>, Error> {
             key = Some(name.trim());
         }
     }
-    Ok(columns)
+    Ok(directives)
 }
 
 impl Model {
@@ -587,7 +641,10 @@ impl Model {
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
             return Err(Error::WildcardWithoutDomain);
         }
-        let extra_columns = parse_extra_columns(conf)?;
+        let Directives {
+            extra_columns,
+            trees,
+        } = parse_directives(conf)?;
         let mut m = Model {
             requests,
             policies,
@@ -598,6 +655,7 @@ impl Model {
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             extra_columns,
+            trees,
             prepared_checks: RefCell::default(),
             ivm_plans: RefCell::default(),
         };
@@ -607,6 +665,9 @@ impl Model {
             .find(|&&t| m.field_names(t).is_none())
         {
             return Err(Error::ExtraColumnsOfUnloadedDefinition(ptype.to_string()));
+        }
+        if let Some(gtype) = m.trees.iter().find(|&&g| m.role(g).is_none()) {
+            return Err(Error::ConstraintsOfUnloadedDefinition(gtype.to_string()));
         }
         // Casbin binds one r and one p definition per enforce context.
         let reads = Key::<'m'>::all()
@@ -878,6 +939,11 @@ impl Model {
         self.role_domain_wildcard
             .as_deref()
             .filter(|_| self.role(g).is_some_and(RoleDefinition::has_domain))
+    }
+
+    /// Whether role definition `g` is declared a tree.
+    pub fn is_tree(&self, g: Key<'g'>) -> bool {
+        self.trees.contains(&g)
     }
 }
 
@@ -1800,6 +1866,34 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             "p = sub, obj, act\n#[pg_casbin.extra_columns] x text\n",
         );
         assert!(compile(&conf.replace("r.act == p.act", "r.act == p.x"), 10, None).is_err());
+    }
+
+    #[test]
+    fn reads_constraints_of_role_definitions() {
+        let tree = |conf: &str| compile(conf, 10, None).map(|m| m.trees);
+        let conf = RBAC_DOM.replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.constraints] tree\n");
+        assert_eq!(tree(&conf).unwrap(), BTreeSet::from([Key::new(2)]));
+        // Casbin skips them as comments.
+        assert_eq!(assertions(&conf), assertions(RBAC_DOM));
+        let err = |conf: String| tree(&conf).err().unwrap();
+        assert!(
+            err(RBAC_DOM.replace(
+                "p = sub, dom, obj, act, eft\n",
+                "p = sub, dom, obj, act, eft\n#[pg_casbin.constraints] tree\n"
+            ))
+            .contains("must follow a role definition")
+        );
+        assert!(
+            err(RBAC_DOM.replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.constraints] dag\n"))
+                .contains("unknown constraint dag of g2")
+        );
+        assert!(
+            err(RBAC_DOM.replace(
+                "g2 = _, _\n",
+                "g2 = _, _\n#[pg_casbin.constraints] tree\n#[pg_casbin.constraints] tree\n"
+            ))
+            .contains("given twice for g2")
+        );
     }
 
     const MULTIPLE: &str = "

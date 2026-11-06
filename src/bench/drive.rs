@@ -24,13 +24,23 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
 
     const NOW: &str = "2026-11-02T00:00:00Z";
 
+    /// The drive model, with its folder links declared a tree if `tree`.
+    fn drive_conf(tree: bool) -> String {
+        if tree {
+            DRIVE.replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.constraints] tree\n")
+        } else {
+            DRIVE.to_owned()
+        }
+    }
+
     /// A drive of `nodes` nodes, n(k) a child of n((k - 1) / 10), where tenant may read
     /// everything, plus `homes` 20000 home directories (no g2 link) with one manager each.
     /// u1 may read 20 of them and holds `grants` more grants on tree nodes.
-    /// `inode(id, parent)` lists the nodes for directory listings.
-    fn drive(nodes: u64, grants: u64) {
+    /// `inode(id, parent)` lists the nodes for directory listings. With `tree`, the folder links
+    /// are declared a tree.
+    fn drive(nodes: u64, grants: u64, tree: bool) {
         Spi::run(&format!(
-            "select pgcasbin.create_model($m${DRIVE}$m$, 'drive', max_hierarchy_level => 64);
+            "select pgcasbin.create_model($m${conf}$m$, 'drive', max_hierarchy_level => 64);
              insert into pgcasbin.rule_drive__g (member, role) values
                ('viewer', 'read'), ('editor', 'viewer'), ('editor', 'update'),
                ('editor', 'create'), ('editor', 'delete'), ('manager', 'editor'),
@@ -54,7 +64,8 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
              create index on inode (parent);
              analyze inode;
              analyze pgcasbin.rule_drive__p, pgcasbin.rule_drive__g, pgcasbin.rule_drive__g2;
-             analyze pgcasbin._role_closure_drive__g, pgcasbin._role_closure_drive__g2;"
+             analyze pgcasbin._role_closure_drive__g, pgcasbin._role_closure_drive__g2;",
+            conf = drive_conf(tree)
         ))
         .unwrap();
     }
@@ -63,10 +74,11 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     fn drive_write(
         b: &mut Bencher,
         nodes: u64,
+        tree: bool,
         sql: &'static str,
         args: fn(u64, u64) -> Vec<Vec<String>>,
     ) {
-        drive(nodes, 44);
+        drive(nodes, 44, tree);
         write_loop(b, nodes, sql, args);
     }
 
@@ -94,10 +106,11 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     }
 
     /// A new file under node n(i % nodes).
-    fn drive_add_file(b: &mut Bencher, nodes: u64) {
+    fn drive_add_file(b: &mut Bencher, nodes: u64, tree: bool) {
         drive_write(
             b,
             nodes,
+            tree,
             "insert into pgcasbin.rule_drive__g2 (member, role) values ($1[1], $1[2]) returning 1",
             |i, nodes| vec![texts(&[&format!("f{i}"), &format!("n{}", i % nodes)])],
         );
@@ -106,10 +119,11 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     /// Moves one of the 100 directories n11..n110 (a 1/100 of the tree each) to the next of the
     /// top directories n1..n10. Rotating through them keeps the dead closure rows the uncommitted
     /// moves leave behind spread over many keys.
-    fn drive_move_dir(b: &mut Bencher, nodes: u64) {
+    fn drive_move_dir(b: &mut Bencher, nodes: u64, tree: bool) {
         drive_write(
             b,
             nodes,
+            tree,
             "update pgcasbin.rule_drive__g2 set role = $2[2] where (member, role) = ($1[1], $1[2]) returning 1",
             |i, _| {
                 let (dir, moves) = (11 + (i - 1) % 100, (i - 1) / 100);
@@ -128,6 +142,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         drive_write(
             b,
             nodes,
+            false,
             "insert into pgcasbin.rule_drive__p (sub, dom, obj, act, exp)
              values ($1[1], $1[2], $1[3], $1[4], $1[5]) returning 1",
             |i, nodes| {
@@ -145,7 +160,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     /// Lists the 100 first of the 20000 home directories under `homes` that u1 (with
     /// `grants` grants elsewhere) or tenant may read; 20 are readable.
     fn drive_sparse_list(b: &mut Bencher, grants: u64) {
-        drive(10_000, grants);
+        drive(10_000, grants, false);
         let stmt = prepare(
             &format!(
                 "select count(*) from (
@@ -168,10 +183,11 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
 
     /// Moves one of the top directories n1..n9 (a ninth of the tree each) under the next one and
     /// back, rotating through them as drive_move_dir does.
-    fn drive_move_big_dir(b: &mut Bencher, nodes: u64) {
+    fn drive_move_big_dir(b: &mut Bencher, nodes: u64, tree: bool) {
         drive_write(
             b,
             nodes,
+            tree,
             "update pgcasbin.rule_drive__g2 set role = $2[2] where (member, role) = ($1[1], $1[2]) returning 1",
             |i, _| {
                 let dir = 1 + (i - 1) / 2 % 9;
@@ -188,8 +204,8 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
 
     /// Stops and restores, alternately, inheritance of one of n11..n110 (a 1/100 of the tree each)
     /// from its parent, rotating through them as drive_move_dir does.
-    fn drive_stop_restore_inheritance(b: &mut Bencher, nodes: u64) {
-        drive(nodes, 44);
+    fn drive_stop_restore_inheritance(b: &mut Bencher, nodes: u64, tree: bool) {
+        drive(nodes, 44, tree);
         let link = PgOid::from(pg_sys::TEXTARRAYOID);
         let stop = prepare(
             "delete from pgcasbin.rule_drive__g2 where (member, role) = ($1[1], $1[2]) returning 1",
@@ -213,7 +229,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     /// The five permission bits (read 1, update 2, create 4, delete 8, manage 16) of node
     /// n(i % nodes) for u1 or tenant, planned on every call as an application sends it.
     fn drive_stat_bits(b: &mut Bencher, nodes: u64) {
-        drive(nodes, 44);
+        drive(nodes, 44, false);
         let mut i = 0;
         b.iter(move || {
             i += 1;
@@ -250,7 +266,8 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
     /// Adds the first `links` links of the tree, by depth, to a new model in statements of `batch`
     /// links, all in one transaction, as when a model is loaded from existing data: its tables
     /// have no statistics yet.
-    fn drive_bulk_load(b: &mut Bencher, links: u64, batch: u64) {
+    fn drive_bulk_load(b: &mut Bencher, links: u64, batch: u64, tree: bool) {
+        let conf = drive_conf(tree);
         Spi::run(TREE_LINKS).unwrap();
         let mut i = 0;
         b.iter_batched(
@@ -258,7 +275,7 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
                 i += 1;
                 let model = format!("bulk{i}");
                 Spi::run(&format!(
-                    "select pgcasbin.create_model($m${DRIVE}$m$, '{model}', max_hierarchy_level => 20)"
+                    "select pgcasbin.create_model($m${conf}$m$, '{model}', max_hierarchy_level => 20)"
                 ))
                 .unwrap();
                 model
@@ -363,12 +380,12 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
         ($($nodes:literal => $cell:ident;)*) => { pastey::paste! {$(
             #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
             fn [<drive_add_file $cell>](b: &mut Bencher) {
-                drive_add_file(b, $nodes);
+                drive_add_file(b, $nodes, false);
             }
 
             #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
             fn [<drive_move_dir $cell>](b: &mut Bencher) {
-                drive_move_dir(b, $nodes);
+                drive_move_dir(b, $nodes, false);
             }
 
             #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
@@ -385,12 +402,12 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_move_big_dir_10k_nodes(b: &mut Bencher) {
-        drive_move_big_dir(b, 10_000);
+        drive_move_big_dir(b, 10_000, false);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_stop_restore_inheritance_10k_nodes(b: &mut Bencher) {
-        drive_stop_restore_inheritance(b, 10_000);
+        drive_stop_restore_inheritance(b, 10_000, false);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
@@ -410,17 +427,49 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_bulk_load_2k_links(b: &mut Bencher) {
-        drive_bulk_load(b, 2_000, 2_000);
+        drive_bulk_load(b, 2_000, 2_000, false);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_bulk_load_8k_links(b: &mut Bencher) {
-        drive_bulk_load(b, 8_000, 8_000);
+        drive_bulk_load(b, 8_000, 8_000, false);
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_bulk_load_8k_links_batched(b: &mut Bencher) {
-        drive_bulk_load(b, 8_000, 2_000);
+        drive_bulk_load(b, 8_000, 2_000, false);
+    }
+
+    // The writes above on folder links declared a tree.
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_tree_add_file_10k_nodes(b: &mut Bencher) {
+        drive_add_file(b, 10_000, true);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_tree_move_dir_10k_nodes(b: &mut Bencher) {
+        drive_move_dir(b, 10_000, true);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_tree_move_big_dir_10k_nodes(b: &mut Bencher) {
+        drive_move_big_dir(b, 10_000, true);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_tree_stop_restore_10k_nodes(b: &mut Bencher) {
+        drive_stop_restore_inheritance(b, 10_000, true);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_tree_bulk_load_8k_links(b: &mut Bencher) {
+        drive_bulk_load(b, 8_000, 8_000, true);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_tree_bulk_load_8k_batched(b: &mut Bencher) {
+        drive_bulk_load(b, 8_000, 2_000, true);
     }
 
     /// A folder-tree model whose matcher reads the object inside a disjunction: a grant on the item

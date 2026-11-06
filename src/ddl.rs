@@ -91,11 +91,16 @@ impl Model {
                     .extra_columns
                     .get(&ptype)
                     .map_or_else(String::new, |c| format!("{c},"));
+                let tree_constraints = match ptype {
+                    PType::G(gtype) if self.is_tree(gtype) => self.tree_constraint_defs(gtype),
+                    _ => String::new(),
+                };
                 yield format!(
                     "CREATE TABLE {rule_table} (
                         id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}._rule_id_seq'),
                         {field_defs},
                         {extra_column_defs}
+                        {tree_constraints}
                         PRIMARY KEY ({primary_key})
                     )",
                     primary_key = field_columns.join(", ")
@@ -114,6 +119,28 @@ impl Model {
             let values_query = self.reflexive_values_query(gtype)?;
             Some(self.reflexive_insert_stmt(gtype, &values_query))
         }))
+    }
+
+    /// The table constraints of role definition `gtype`'s links as a tree, each followed by a
+    /// comma: one role per member in each domain, no self link, and no link in the wildcard
+    /// domain. A longer cycle makes a member its own role in the closure, whose check `acyclic`
+    /// rejects it. Constraint names are per table, but the unique one names an index, which is
+    /// per schema.
+    fn tree_constraint_defs(&self, gtype: Key<'g'>) -> String {
+        let one_role = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            "dom, member"
+        } else {
+            "member"
+        };
+        let mut defs = format!(
+            "CONSTRAINT rule_{name}__{gtype}_unique_parent UNIQUE ({one_role}),
+            CONSTRAINT acyclic CHECK (member <> role),",
+            name = self.name
+        );
+        if let Some(w) = self.wildcard(gtype) {
+            defs += &format!(" CONSTRAINT no_wildcard CHECK (dom <> {}),", w.quoted());
+        }
+        defs
     }
 
     /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables
