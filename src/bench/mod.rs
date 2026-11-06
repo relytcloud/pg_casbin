@@ -12,6 +12,8 @@
 //! permission bits of one node, listing a directory where few children are visible, and loading a
 //! 20-level tree into a new model in one statement. The `drives_*` benches do the same writes on
 //! 100 drives in one model, as domains of g2.
+//! The `drive_folder_list_*` benches list a page of a big folder with a matcher that reads the
+//! object inside a disjunction, where few or all of its entries are visible.
 //!
 //! The `topk_*` benches time a top-k search filtered by enforce at 50%, 10%, 1% and 0.1% of
 //! the items readable.
