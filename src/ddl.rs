@@ -5,7 +5,7 @@
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Bound, Operand, equality};
-use crate::model::{Matcher, Model, RULE_COLUMNS, RoleDefinition, key};
+use crate::model::{Key, MAX_RULE_COLUMNS, Matcher, Model, PType, RoleDefinition};
 use crate::pg::Quote;
 use itertools::Itertools;
 use rhai::Expr;
@@ -24,19 +24,19 @@ impl Model {
 
     /// `pgcasbin.rule_{name}__{ptype}`, the rules of one rule type.
     #[inline]
-    pub fn rule_table(&self, ptype: &str) -> String {
-        format!("{EXTSCHEMA}.rule_{}__{ptype}", self.name)
+    pub fn rule_table(&self, ptype: impl Into<PType>) -> String {
+        format!("{EXTSCHEMA}.rule_{}__{}", self.name, ptype.into())
     }
 
     /// `pgcasbin._role_closure_{name}__{gtype}`, the transitive closure of one role definition.
     #[inline]
-    pub fn closure_table(&self, gtype: &str) -> String {
+    pub fn closure_table(&self, gtype: Key<'g'>) -> String {
         format!("{EXTSCHEMA}._role_closure_{}__{gtype}", self.name)
     }
 
     /// `pgcasbin._role_node_{name}__{gtype}`, the lockable nodes of one role definition.
     #[inline]
-    pub fn node_table(&self, gtype: &str) -> String {
+    pub fn node_table(&self, gtype: Key<'g'>) -> String {
         format!("{EXTSCHEMA}._role_node_{}__{gtype}", self.name)
     }
 
@@ -48,7 +48,7 @@ impl Model {
 
     /// The domain column of role definition `gtype`'s tables, qualified by `alias`: `alias.dom`,
     /// or '' if it has no domain, as these tables then have no domain column.
-    pub fn dom_column(&self, gtype: &str, alias: &str) -> String {
+    pub fn dom_column(&self, gtype: Key<'g'>, alias: &str) -> String {
         if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
             format!("{alias}.dom")
         } else {
@@ -58,7 +58,7 @@ impl Model {
 
     /// The key of role definition `gtype`'s closure table: `member, dom, role`, without dom if it
     /// has no domain.
-    pub fn closure_key_columns(&self, gtype: &str) -> &'static str {
+    pub fn closure_key_columns(&self, gtype: Key<'g'>) -> &'static str {
         if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
             "member, dom, role"
         } else {
@@ -67,7 +67,7 @@ impl Model {
     }
 
     /// The columns of rule type `ptype`'s fields, quoted: `"sub", "obj", "act"`.
-    pub fn field_columns(&self, ptype: &str) -> Vec<String> {
+    pub fn field_columns(&self, ptype: impl Into<PType>) -> Vec<String> {
         self.field_names(ptype)
             .expect("listed rule type")
             .iter()
@@ -80,8 +80,8 @@ impl Model {
     pub fn create_stmt_iter(&self) -> impl Iterator<Item = String> {
         gen move {
             for ptype in self.ptypes() {
-                let rule_table = self.rule_table(&ptype);
-                let field_columns = self.field_columns(&ptype);
+                let rule_table = self.rule_table(ptype);
+                let field_columns = self.field_columns(ptype);
                 // Fields default to '', as Casbin's adapters store missing ones.
                 let field_defs = field_columns
                     .iter()
@@ -100,7 +100,7 @@ impl Model {
                     )",
                     primary_key = field_columns.join(", ")
                 );
-                for stmt in self.create_trigger_stmt_iter(&ptype) {
+                for stmt in self.create_trigger_stmt_iter(ptype) {
                     yield stmt;
                 }
             }
@@ -111,16 +111,16 @@ impl Model {
                 .map(|(_, stmt)| stmt),
         )
         .chain(self.role_types().filter_map(|(gtype, _)| {
-            let values_query = self.reflexive_values_query(&gtype)?;
-            Some(self.reflexive_insert_stmt(&gtype, &values_query))
+            let values_query = self.reflexive_values_query(gtype)?;
+            Some(self.reflexive_insert_stmt(gtype, &values_query))
         }))
     }
 
     /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables
     /// current. One per event: Postgres allows transition tables only on such triggers.
-    pub fn create_trigger_stmt_iter(&self, ptype: &str) -> impl Iterator<Item = String> + use<> {
+    pub fn create_trigger_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + use<> {
         let rule_table = self.rule_table(ptype);
-        let (model, ptype) = (self.name.quoted(), ptype.quoted());
+        let (model, ptype) = (self.name.quoted(), ptype.to_string().quoted());
         [
             ("INSERT", "REFERENCING NEW TABLE AS new_rows"),
             (
@@ -147,8 +147,8 @@ impl Model {
         let rule_selects = self
             .ptypes()
             .map(|ptype| {
-                let field_columns = self.field_columns(&ptype);
-                let adapter_columns = (0..RULE_COLUMNS)
+                let field_columns = self.field_columns(ptype);
+                let adapter_columns = (0..MAX_RULE_COLUMNS)
                     .map(|i| {
                         let column = field_columns.get(i).map_or("''::text", String::as_str);
                         format!("{column} AS v{i}")
@@ -156,8 +156,8 @@ impl Model {
                     .join(", ");
                 format!(
                     "SELECT id, {ptype}::text AS ptype, {adapter_columns} FROM {rule_table}",
-                    ptype = ptype.quoted(),
-                    rule_table = self.rule_table(&ptype)
+                    ptype = ptype.to_string().quoted(),
+                    rule_table = self.rule_table(ptype)
                 )
             })
             .join(" UNION ALL ");
@@ -173,14 +173,10 @@ impl Model {
         // Matchers comparing the same fields need the same indexes. Rule tables of role
         // definitions need none: closure maintenance looks links up by member, the leading column
         // of their primary key.
-        let policy_indexes = self
-            .matchers
-            .iter()
-            .filter(|m| m.bindable)
-            .flat_map(|m| self.policy_index_iter(m));
+        let policy_indexes = self.matchers.iter().flat_map(|m| self.policy_index_iter(m));
         // Closure tables are keyed by member; checks also look members up by role.
         let closure_indexes = self.role_types().flat_map(|(gtype, role)| {
-            let closure_table = self.closure_table(&gtype);
+            let closure_table = self.closure_table(gtype);
             let (by_role, columns) = if role.has_domain() {
                 ("role, dom, member", "dom, member, role")
             } else {
@@ -215,7 +211,7 @@ impl Model {
             let Some(p) = m.p else {
                 return;
             };
-            let policy_table = self.rule_table(&key("p", p));
+            let policy_table = self.rule_table(p);
             let root = matcher::parse(&m.expr).expect("compiled matcher parses");
             let bound_columns = Bound {
                 model: self,
@@ -223,7 +219,7 @@ impl Model {
                 p: m.p,
             }
             .bound_columns(&root);
-            let primary_key = self.field_columns(&key("p", p));
+            let primary_key = self.field_columns(p);
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
             // The primary key, on the fields in order, serves one whose columns lead it.
@@ -277,10 +273,10 @@ impl Model {
     /// the tables derived from them, found by name. Takes only the name: a model compiled by an
     /// older pg_casbin cannot be loaded, yet must stay droppable. `rule_{name}__` starts no other
     /// model's names, as model names have no `__`.
-    pub fn tables_query(name: &str, column: &str) -> String {
+    pub fn tables_query(model: &str, column: &str) -> String {
         let name_filters = ["rule", "_role_closure", "_role_node"]
             .map(|t| {
-                let prefix = format!("{t}_{name}__").quoted();
+                let prefix = format!("{t}_{model}__").quoted();
                 format!("pg_catalog.starts_with(relname, {prefix})")
             })
             .join(" OR ");
@@ -289,34 +285,33 @@ impl Model {
             WHERE relnamespace = {schema}::pg_catalog.regnamespace AND relkind = 'r'
             AND ({name_filters} OR relname = {subject_level_table})",
             schema = EXTSCHEMA.quoted(),
-            subject_level_table = format!("_subject_level_{name}").quoted()
+            subject_level_table = format!("_subject_level_{model}").quoted()
         )
     }
 
     /// Creates or replaces view pgcasbin.rule, every model's rules in Casbin's SQL adapter layout,
     /// over the views of `models`.
     pub fn create_rule_view_stmt(models: &[String]) -> String {
-        let rule_selects = if models.is_empty() {
-            "SELECT NULL::bigint AS id, NULL::text AS model, NULL::text AS ptype, \
-             NULL::text AS v0, NULL::text AS v1, NULL::text AS v2, \
-             NULL::text AS v3, NULL::text AS v4, NULL::text AS v5 WHERE false"
-                .to_owned()
-        } else {
-            models
-                .iter()
-                .map(|m| {
-                    format!(
-                        "SELECT id, {model}::text AS model, ptype, v0, v1, v2, v3, v4, v5 FROM {EXTSCHEMA}.rule_{m}",
-                        model = m.quoted()
-                    )
-                })
-                .join(" UNION ALL ")
-        };
+        let rule_selects = models
+            .iter()
+            .map(|m| {
+                format!(
+                    "SELECT id, {model}::text AS model, ptype, v0, v1, v2, v3, v4, v5 FROM {EXTSCHEMA}.rule_{m}",
+                    model = m.quoted()
+                )
+            })
+            .chain(std::iter::once(
+                "SELECT NULL::bigint AS id, NULL::text AS model, NULL::text AS ptype, \
+                 NULL::text AS v0, NULL::text AS v1, NULL::text AS v2, \
+                 NULL::text AS v3, NULL::text AS v4, NULL::text AS v5 WHERE false"
+                    .to_owned(),
+            ))
+            .join(" UNION ALL ");
         format!("CREATE OR REPLACE VIEW {EXTSCHEMA}.rule AS {rule_selects}")
     }
 
     /// Whether member $1 reaches role $2 through role definition `gtype` in domain $3 or $4.
-    pub fn has_link_query(&self, gtype: &str) -> String {
+    pub fn has_link_query(&self, gtype: Key<'g'>) -> String {
         let closure_table = self.closure_table(gtype);
         let closure_dom = self.dom_column(gtype, "c");
         format!(
@@ -359,7 +354,8 @@ impl Bound<'_> {
             }
             let role_args = match e {
                 Expr::FnCall(f, _)
-                    if f.op_token.is_none() && self.model.role(f.name.as_str()).is_some() =>
+                    if f.op_token.is_none()
+                        && f.name.parse().is_ok_and(|g| self.model.role(g).is_some()) =>
                 {
                     Some(&f.args)
                 }
@@ -378,8 +374,10 @@ impl Bound<'_> {
                 }
             }
         });
-        let fields = &self.model.policies[usize::from(self.p.expect("reads p fields"))];
-        cols.into_iter().map(|i| fields[i].ident()).collect()
+        let fields = &self.model.policies[self.p.expect("reads p fields")];
+        cols.into_iter()
+            .map(|i| fields[i].as_ref().ident())
+            .collect()
     }
 }
 

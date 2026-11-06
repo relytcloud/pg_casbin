@@ -1,14 +1,14 @@
 //! Incremental view maintenance of the tables derived from role links, which make enforce fast:
-//! each role definition's transitive closure (pgcasbin._role_closure_<model>__<gtype>), and subject
-//! levels (pgcasbin._subject_level_<model>) for subjectPriority models.
+//! each role definition's transitive closure (`pgcasbin._role_closure_<model>__<gtype>`), and subject
+//! levels (`pgcasbin._subject_level_<model>`) for subjectPriority models.
 //!
 //! A statement trigger on the rule tables reads the changed links from its transition tables and
 //! recomputes only the closure rows those changes can affect, at a cost that follows the rows
 //! recomputed rather than the size of the model. Concurrent updates lock the nodes they touch
-//! (rows of pgcasbin._role_node_<model>__<gtype>), so only overlapping ones wait for each other.
+//! (rows of `pgcasbin._role_node_<model>__<gtype>`), so only overlapping ones wait for each other.
 
 use crate::Error;
-use crate::model::{Effect, Model, RoleDefinition};
+use crate::model::{Effect, Key, Model, PType, RoleDefinition};
 use crate::pg::Quote;
 use itertools::Itertools;
 use pgrx::prelude::*;
@@ -30,6 +30,7 @@ fn rule_changed<'a>(
     let [model, ptype] = &trigger.extra_args()?[..] else {
         unreachable!("rule triggers name their model and rule type");
     };
+    let ptype: PType = ptype.parse().expect("rule triggers name a rule type");
     let Some(c) = Model::new_from_cached(model)? else {
         return Ok(None);
     };
@@ -94,7 +95,7 @@ fn rule_changed<'a>(
 /// TRUNCATE), and of those the ones of new and of old rows.
 #[derive(Clone, Copy)]
 pub(crate) struct Changes<'a> {
-    ptypes: &'a [&'a str],
+    ptypes: &'a [PType],
     tables: &'a [&'a str],
     new_rows: Option<&'a str>,
     old_rows: Option<&'a str>,
@@ -119,27 +120,27 @@ pub(crate) fn refresh(
             changed.is_none_or(|ch| {
                 // A truncated policy table leaves self rows of its values to drop.
                 let truncated_values = ch.tables.is_empty()
-                    && c.reflexive_columns(gtype)
+                    && c.reflexive_columns(*gtype)
                         .iter()
-                        .any(|(ptype, _)| ch.ptypes.contains(&ptype.as_str()));
-                ch.ptypes.contains(&gtype.as_str()) || truncated_values
+                        .any(|&(p, _)| ch.ptypes.contains(&p.into()));
+                ch.ptypes.contains(&(*gtype).into()) || truncated_values
             })
         })
         .inspect(|gtype| {
-            g_changed |= gtype == "g";
+            g_changed |= *gtype == Key::default();
         })
     {
         let tables = changed.map(|c| c.tables).filter(|t| !t.is_empty());
-        let rebuild = lock_closure(client, &c, &gtype, tables)?;
+        let rebuild = lock_closure(client, &c, gtype, tables)?;
         match tables.filter(|_| !rebuild) {
             Some(tables) => {
-                let update = c.ivm_plan(client, "update", &gtype, tables, &[], || {
-                    c.closure_update_stmt(&gtype, tables)
+                let update = c.ivm_plan(client, "update", gtype, tables, &[], || {
+                    c.closure_update_stmt(gtype, tables)
                 })?;
                 client.update(&*update, None, &[])?;
             }
             None => {
-                for sql in c.closure_rebuild_stmt_iter(&gtype) {
+                for sql in c.closure_rebuild_stmt_iter(gtype) {
                     client.update(sql.as_str(), None, &[])?;
                 }
             }
@@ -150,10 +151,10 @@ pub(crate) fn refresh(
     // its lock, so a concurrent rule with the same value keeps its row or adds it again.
     if let Some(changes) = changed {
         for (gtype, _) in c.role_types() {
-            let columns = c.reflexive_columns(&gtype);
+            let columns = c.reflexive_columns(gtype);
             let changed_columns: Vec<_> = columns
                 .iter()
-                .filter(|(ptype, _)| changes.ptypes.contains(&ptype.as_str()))
+                .filter(|&&(p, _)| changes.ptypes.contains(&p.into()))
                 .collect();
             if changed_columns.is_empty() {
                 continue;
@@ -161,14 +162,14 @@ pub(crate) fn refresh(
             let values_query = |table: &str| {
                 changed_columns
                     .iter()
-                    .map(|(ptype, j)| format!("SELECT {} FROM {table}", c.field_columns(ptype)[*j]))
+                    .map(|(p, j)| format!("SELECT {} FROM {table}", c.field_columns(*p)[*j]))
                     .join(" UNION ")
             };
-            let kind = |what: &str| format!("{what} {}", changes.ptypes.join(","));
+            let kind = |what: &str| format!("{what} {}", changes.ptypes.iter().join(","));
             if let Some(new_rows) = changes.new_rows {
                 let insert =
-                    c.ivm_plan(client, &kind("reflexive"), &gtype, &[new_rows], &[], || {
-                        c.reflexive_insert_stmt(&gtype, &values_query(new_rows))
+                    c.ivm_plan(client, &kind("reflexive"), gtype, &[new_rows], &[], || {
+                        c.reflexive_insert_stmt(gtype, &values_query(new_rows))
                     })?;
                 client.update(&*insert, None, &[])?;
             }
@@ -178,9 +179,9 @@ pub(crate) fn refresh(
                 unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
             if let Some(old_rows) = changes.old_rows.filter(|_| !fixed_snapshot) {
                 let [lock, delete] =
-                    c.reflexive_delete_stmts(&gtype, &values_query(old_rows), &columns);
+                    c.reflexive_delete_stmts(gtype, &values_query(old_rows), &columns);
                 for (what, sql) in [("reflexive lock", lock), ("reflexive delete", delete)] {
-                    let plan = c.ivm_plan(client, &kind(what), &gtype, &[old_rows], &[], || sql)?;
+                    let plan = c.ivm_plan(client, &kind(what), gtype, &[old_rows], &[], || sql)?;
                     client.update(&*plan, None, &[])?;
                 }
             }
@@ -218,7 +219,7 @@ const NODE_LOCK_LIMIT: i64 = 10_000;
 fn lock_closure(
     client: &mut SpiClient,
     c: &Model,
-    gtype: &str,
+    gtype: Key<'g'>,
     tables: Option<&[&str]>,
 ) -> Result<bool, Error> {
     let fixed_snapshot = unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
@@ -264,7 +265,7 @@ fn lock_closure(
             return Ok(true);
         }
     }
-    if gtype == "g" && c.effects.contains(&Effect::SubjectPriority) {
+    if gtype == Key::default() && c.effects.contains(&Effect::SubjectPriority) {
         lock_whole_table();
         return Ok(false);
     }
@@ -313,7 +314,12 @@ fn lock_closure(
 impl Model {
     /// The column list and the values of a row of role definition `gtype`'s closure: member, role
     /// and depth as `values` gives them, and the domain `dom` if the closure has one.
-    fn closure_insert_row(&self, gtype: &str, values: &str, dom: &str) -> (&'static str, String) {
+    fn closure_insert_row(
+        &self,
+        gtype: Key<'g'>,
+        values: &str,
+        dom: &str,
+    ) -> (&'static str, String) {
         if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
             ("member, role, depth, dom", format!("{values}, {dom}"))
         } else {
@@ -329,7 +335,7 @@ impl Model {
         &self,
         client: &SpiClient,
         kind: &str,
-        gtype: &str,
+        gtype: Key<'g'>,
         tables: &[&str],
         args: &[PgOid],
         sql: impl FnOnce() -> String,
@@ -349,7 +355,7 @@ impl Model {
         gen move {
             for (gtype, role) in self.role_types() {
                 let (closure_table, node_table) =
-                    (self.closure_table(&gtype), self.node_table(&gtype));
+                    (self.closure_table(gtype), self.node_table(gtype));
                 let dom_def = if role.has_domain() {
                     "dom text NOT NULL,"
                 } else {
@@ -366,7 +372,7 @@ impl Model {
                         depth int NOT NULL CHECK (depth >= 0),
                         PRIMARY KEY ({closure_key})
                     )",
-                        closure_key = self.closure_key_columns(&gtype)
+                        closure_key = self.closure_key_columns(gtype)
                     ),
                 );
                 let node_key = if role.has_domain() {
@@ -386,7 +392,9 @@ impl Model {
                 );
             }
             if self.effects.contains(&Effect::SubjectPriority) {
-                let has_domain = self.role("g").is_some_and(RoleDefinition::has_domain);
+                let has_domain = self
+                    .role(Key::default())
+                    .is_some_and(RoleDefinition::has_domain);
                 let (dom_def, level_key) = if has_domain {
                     ("dom text NOT NULL,", "dom, name")
                 } else {
@@ -409,7 +417,7 @@ impl Model {
     }
 
     /// Statements that recompute the whole closure of role definition `gtype`.
-    pub fn closure_rebuild_stmt_iter(&self, gtype: &str) -> impl Iterator<Item = String> {
+    pub fn closure_rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
         gen move {
             let closure_table = self.closure_table(gtype);
             let paths = self.closure_paths_cte(gtype);
@@ -433,15 +441,15 @@ impl Model {
     /// The values of role definition `gtype`'s reflexive columns in all rules, and '', the value
     /// of every field of the empty rule that checks read when there are no rules; None if it has
     /// no reflexive columns.
-    pub fn reflexive_values_query(&self, gtype: &str) -> Option<String> {
+    pub fn reflexive_values_query(&self, gtype: Key<'g'>) -> Option<String> {
         let columns = self.reflexive_columns(gtype);
         (!columns.is_empty()).then(|| {
             std::iter::once("SELECT ''".to_owned())
-                .chain(columns.iter().map(|(ptype, j)| {
+                .chain(columns.iter().map(|&(p, j)| {
                     format!(
                         "SELECT {column} FROM {rule_table}",
-                        column = self.field_columns(ptype)[*j],
-                        rule_table = self.rule_table(ptype)
+                        column = self.field_columns(p)[j],
+                        rule_table = self.rule_table(p)
                     )
                 }))
                 .join(" UNION ")
@@ -453,7 +461,7 @@ impl Model {
     /// match it. They hold in every domain, so they are stored in domain ''. Existing ones are
     /// locked against a concurrent delete (see `reflexive_delete_stmts`); all in value order, as the
     /// delete locks them.
-    pub fn reflexive_insert_stmt(&self, gtype: &str, values_query: &str) -> String {
+    pub fn reflexive_insert_stmt(&self, gtype: Key<'g'>, values_query: &str) -> String {
         let (insert_columns, insert_values) = self.closure_insert_row(gtype, "v, v, 0", "''");
         format!(
             "INSERT INTO {closure_table} ({insert_columns})
@@ -470,9 +478,9 @@ impl Model {
     /// rules a concurrent insert committed while it waited for the lock. '' stays.
     pub fn reflexive_delete_stmts(
         &self,
-        gtype: &str,
+        gtype: Key<'g'>,
         values_query: &str,
-        columns: &[(String, usize)],
+        columns: &[(Key<'p'>, usize)],
     ) -> [String; 2] {
         let closure_table = self.closure_table(gtype);
         let rows = format!(
@@ -481,11 +489,11 @@ impl Model {
         );
         let held = columns
             .iter()
-            .map(|(ptype, j)| {
+            .map(|&(p, j)| {
                 format!(
                     " AND NOT EXISTS (SELECT 1 FROM {rule_table} p WHERE p.{column} = c.member)",
-                    rule_table = self.rule_table(ptype),
-                    column = self.field_columns(ptype)[*j]
+                    rule_table = self.rule_table(p),
+                    column = self.field_columns(p)[j]
                 )
             })
             .join("");
@@ -503,7 +511,7 @@ impl Model {
     /// member they leave it at, so the cost follows the rows recomputed, not the size of the model.
     /// A path takes the domain of its first concrete link, so paths of wildcard links only stay
     /// wildcard rows, which do not change; `target` is the domain whose rows a path is for.
-    fn closure_update_stmt(&self, gtype: &str, transition_tables: &[&str]) -> String {
+    fn closure_update_stmt(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
         let role_table = self.rule_table(gtype);
         let closure_table = self.closure_table(gtype);
         let closure_dom = self.dom_column(gtype, "c");
@@ -590,7 +598,7 @@ impl Model {
     /// The `changed` and `affected` CTEs of a closure update, as (member, dom): the members of the
     /// links a statement changed in their links' domains ('' without one), and in each domain those
     /// members with every member that reaches one of them there or through wildcard links.
-    fn affected_ctes(&self, gtype: &str, transition_tables: &[&str]) -> String {
+    fn affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
         let closure_table = self.closure_table(gtype);
         let reaching_dom_filter = match self.wildcard(gtype) {
             Some(w) => format!("IN (changed.dom, {})", w.quoted()),
@@ -626,7 +634,7 @@ impl Model {
     /// node count, a digest of the node set and the rows locked or added.
     fn lock_nodes_stmt(
         &self,
-        gtype: &str,
+        gtype: Key<'g'>,
         transition_tables: &[&str],
         skip_locked: bool,
     ) -> String {
@@ -688,7 +696,7 @@ impl Model {
     /// Whether a path in domain `paths.dom` may continue with a link in domain `step_dom`, and its
     /// domain after the step. With a wildcard domain W, a path may mix W-links with links of one
     /// concrete domain.
-    fn path_step(&self, gtype: &str, step_dom: &str) -> (String, String) {
+    fn path_step(&self, gtype: Key<'g'>, step_dom: &str) -> (String, String) {
         match self.wildcard(gtype) {
             Some(wildcard) => {
                 let wildcard = wildcard.quoted();
@@ -707,7 +715,7 @@ impl Model {
     /// limit. Each step looks its links up per member in a LATERAL subquery the planner cannot
     /// flatten, so the walk costs an index probe per path, also when statistics are stale, as on a
     /// model loaded in the same transaction.
-    fn closure_paths_cte(&self, gtype: &str) -> String {
+    fn closure_paths_cte(&self, gtype: Key<'g'>) -> String {
         let role_table = self.rule_table(gtype);
         let max_depth = self.max_hierarchy_level;
         let (link_matches, next_dom) = self.path_step(gtype, "links.dom");
@@ -733,14 +741,16 @@ impl Model {
     fn subject_levels_stmt_iter(&self) -> impl Iterator<Item = String> {
         gen move {
             let subject_levels = self.subject_level_table();
-            let role_table = self.rule_table("g");
-            let link_dom = self.dom_column("g", "l");
-            let (insert_columns, dom_value) =
-                if self.role("g").is_some_and(RoleDefinition::has_domain) {
-                    ("dom, name, level", "nodes.dom, ")
-                } else {
-                    ("name, level", "")
-                };
+            let role_table = self.rule_table(Key::<'g'>::default());
+            let link_dom = self.dom_column(Key::default(), "l");
+            let (insert_columns, dom_value) = if self
+                .role(Key::default())
+                .is_some_and(RoleDefinition::has_domain)
+            {
+                ("dom, name, level", "nodes.dom, ")
+            } else {
+                ("name, level", "")
+            };
             yield format!("DELETE FROM {subject_levels}");
             yield format!(
                 "INSERT INTO {subject_levels} ({insert_columns})

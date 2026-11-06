@@ -98,7 +98,7 @@ ERROR:  null value in column "obj" of relation "rule_err__p" violates not-null c
 insert into pgcasbin.rule_err (ptype, v0) values ('p', 'alice');
 ERROR:  cannot insert into column "ptype" of view "rule_err"
 insert into pgcasbin.rule (model, ptype, v0) values ('err', 'p', 'alice');
-ERROR:  cannot insert into column "model" of view "rule"
+ERROR:  cannot insert into view "rule"
 -- A policy field cannot be named id, the column of insertion order.
 select pgcasbin.create_model(replace(conf, 'p = sub, obj, act', 'p = id, obj, act'), 'err2')
 from pgcasbin.model where name = 'err';

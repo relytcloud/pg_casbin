@@ -138,7 +138,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             for (g, _) in m.role_types() {
-                for sql in m.closure_rebuild_stmt_iter(&g) {
+                for sql in m.closure_rebuild_stmt_iter(g) {
                     client.update(sql.as_str(), None, &[]).unwrap();
                 }
             }

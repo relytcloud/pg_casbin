@@ -95,8 +95,8 @@ order by 1, 2;
 explain (costs off) select pgcasbin.enforce(array['root', 'x'], 'unread', m => 'm2');
 select pgcasbin.drop_model('unread');
 
--- A matcher reading fields of two policy definitions loads, as in casbin-go, but no context can
--- evaluate it (casbin's examples/rbac_with_multiple_policy_model.conf).
+-- A matcher reading fields of two policy definitions is rejected: no context can evaluate it,
+-- though casbin-go loads it (casbin's examples/rbac_with_multiple_policy_model.conf).
 select pgcasbin.create_model($$
 [request_definition]
 r = user, resource, action
@@ -112,9 +112,6 @@ e = some(where (p.eft == allow))
 m = g(r.user, p.role) && r.resource == p.resource && r.action == p.action
 m2 = g(r.user, p2.role) && r.action == p.action
 $$, 'twop');
-select pgcasbin.enforce(array['alice', 'data', 'read'], 'twop', m => 'm2');
-select pgcasbin.enforce(array['alice', 'data', 'read'], 'twop', p => 'p2', m => 'm2');
-select pgcasbin.drop_model('twop');
 
 -- Definitions are numbered without gaps: Casbin never loads r1, or p3 after a missing p2.
 select pgcasbin.create_model($$

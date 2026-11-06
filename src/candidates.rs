@@ -4,7 +4,7 @@
 //! until it finds them. The check still decides; see `Model::compile_candidates_query`.
 
 use crate::EXTSCHEMA;
-use crate::model::{Context, Model, key};
+use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, is_node};
 use crate::rewrite::{Substitution, check_as_owner, parse_select, substitute};
 use itertools::Itertools;
@@ -245,10 +245,15 @@ pub unsafe fn filter(
             type_name = t.quoted()
         ),
         (CandidateForm::Srf, _) => {
-            let context = [("r", ctx.r), ("p", ctx.p), ("e", ctx.e), ("m", ctx.m)]
-                .into_iter()
-                .map(|(sec, i)| key(sec, i).quoted())
-                .join(", ");
+            let context = [
+                ctx.r.to_string(),
+                ctx.p.to_string(),
+                ctx.e.to_string(),
+                ctx.m.to_string(),
+            ]
+            .into_iter()
+            .map(|k| k.quoted())
+            .join(", ");
             format!(
                 "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}._candidates({model}, ARRAY['', {context}], \
                  {field}, {request}::jsonb, {type_name}, {count}) candidates(v))",

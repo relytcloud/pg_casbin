@@ -19,15 +19,19 @@ fn has_link(
         return Ok(true);
     }
     let m = Model::new_from_cached(model)?.ok_or_else(|| Error::ModelNotFound(model.to_owned()))?;
-    m.role(gtype).ok_or_else(|| Error::UnknownRoleDefinition {
-        model: model.to_owned(),
-        gtype: gtype.to_owned(),
-    })?;
-    let wildcard = m.wildcard(gtype).unwrap_or(dom);
+    let g = gtype
+        .parse()
+        .ok()
+        .filter(|&g| m.role(g).is_some())
+        .ok_or_else(|| Error::UnknownRoleDefinition {
+            model: model.to_owned(),
+            gtype: gtype.to_owned(),
+        })?;
+    let wildcard = m.wildcard(g).unwrap_or(dom);
     let allowed = Spi::connect(|client| {
         client
             .select(
-                m.has_link_query(gtype).as_str(),
+                m.has_link_query(g).as_str(),
                 None,
                 &[member.into(), role.into(), dom.into(), wildcard.into()],
             )?

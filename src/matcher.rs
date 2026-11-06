@@ -2,7 +2,7 @@
 //! one rule row `p`, combined over the p rules by the policy effect.
 
 use crate::EXTSCHEMA;
-use crate::model::{Context, Effect, Matcher, Model, key};
+use crate::model::{Context, Effect, Field, Key, Matcher, Model, Token};
 use crate::pg::Quote;
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
@@ -56,7 +56,7 @@ fn enforce(
         let c = Model::new_from_cached(model)?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         let ctx = c.context(context, [r, p, e, m])?;
-        let expected = c.requests[usize::from(ctx.r)].len();
+        let expected = c.requests[ctx.r].len();
         (vals.len() == expected).ok_or_else(|| crate::Error::RequestFields {
             model: model.to_owned(),
             expected,
@@ -292,8 +292,8 @@ trait Deparse {
 /// A model with the r and p definitions whose fields a matcher reads.
 pub(crate) struct Bound<'a> {
     pub model: &'a Model,
-    pub r: Option<u8>,
-    pub p: Option<u8>,
+    pub r: Option<Key<'r'>>,
+    pub p: Option<Key<'p'>>,
 }
 
 impl Bound<'_> {
@@ -301,9 +301,9 @@ impl Bound<'_> {
     pub(crate) fn resolve<'e>(&self, e: &'e Expr) -> Option<Operand<'e>> {
         match e {
             Expr::StringConstant(s, _) => Some(Operand::Lit(s.as_str())),
-            Expr::Variable(v, _, _) => match self.model.field_of(v.1.as_str())? {
-                ('r', i, j) if Some(i) == self.r => Some(Operand::R(j)),
-                ('p', i, j) if Some(i) == self.p => Some(Operand::P(j)),
+            Expr::Variable(v, _, _) => match self.model.token(v.1.as_str())? {
+                Token::R(r, j) if Some(r) == self.r => Some(Operand::R(j.into())),
+                Token::P(p, j) if Some(p) == self.p => Some(Operand::P(j.into())),
                 _ => None,
             },
             _ => None,
@@ -339,27 +339,32 @@ impl Bound<'_> {
     }
 
     /// A role call `g(a, b)` or `g(a, b, dom)` comparing request field `R(i)` with rule field
-    /// `P(j)`, in either order: the call, `i` and `j`.
-    pub(crate) fn role_join<'e>(&self, e: &'e Expr) -> Option<(&'e FnCallExpr, usize, usize)> {
+    /// `P(j)`, in either order: the call, its role definition, `i` and `j`.
+    pub(crate) fn role_join<'e>(
+        &self,
+        e: &'e Expr,
+    ) -> Option<(&'e FnCallExpr, Key<'g'>, usize, usize)> {
         let Expr::FnCall(f, _) = e else {
             return None;
         };
-        let arity = self.model.role(f.name.as_str())?.fields().len();
+        let g = f.name.parse().ok()?;
+        let arity = self.model.role(g)?.fields().len();
         if f.op_token.is_some() || f.args.len() != arity {
             return None;
         }
         match (self.resolve(&f.args[0])?, self.resolve(&f.args[1])?) {
-            (Operand::R(i), Operand::P(j)) | (Operand::P(j), Operand::R(i)) => Some((f, i, j)),
+            (Operand::R(i), Operand::P(j)) | (Operand::P(j), Operand::R(i)) => Some((f, g, i, j)),
             _ => None,
         }
     }
 
-    /// Role call `f` as conditions on the closure rows `alias` of its role definition, whose
+    /// Role call `f` as conditions on the closure rows `alias` of its role definition `g`, whose
     /// reflexive rows (depth 0) hold in every domain; without the condition on argument `omit`
     /// (0 for the member, 1 for the role), if given.
     fn closure_row_filter(
         &self,
         f: &FnCallExpr,
+        g: Key<'g'>,
         alias: &str,
         omit: Option<usize>,
     ) -> Result<String, Error> {
@@ -373,7 +378,7 @@ impl Bound<'_> {
         // Role definitions without a domain have closures without one.
         if f.args.len() == 3 {
             let d = f.args[2].deparse(self)?.into_text()?;
-            conds.push(match self.model.wildcard(f.name.as_str()) {
+            conds.push(match self.model.wildcard(g) {
                 Some(w) => format!(
                     "({alias}.depth = 0 or {alias}.dom in ({d}, {wildcard}))",
                     wildcard = w.quoted()
@@ -480,11 +485,12 @@ impl Deparse for FnCallExpr {
         }
 
         // g(member, role) through the role closure
-        if let Some(arity) = m.model.role(name).map(|r| r.fields().len()) {
-            let g = name;
+        if let Ok(g) = name.parse()
+            && let Some(arity) = m.model.role(g).map(|r| r.fields().len())
+        {
             if args.len() != arity {
                 return Err(Error::RoleArity {
-                    role: g.to_owned(),
+                    role: name.to_owned(),
                     arity,
                     got: args.len(),
                 });
@@ -644,23 +650,25 @@ impl Model {
     /// The rules of policy definition `rules` as FROM item `p`(id, v0, v1, ...), its fields by
     /// position. Without rules, casbin-go evaluates the matcher once against an empty rule, as it
     /// does when there are no rules: a single all-empty allow rule.
-    fn rules_from_item(&self, rules: Option<u8>) -> String {
+    fn rules_from_item(&self, rules: Option<Key<'p'>>) -> String {
         let Some(rules) = rules else {
             return "(select null::bigint) p(id)".into();
         };
-        let ptype = key("p", rules);
-        let policy = &self.policies[usize::from(rules)];
+        let policy = &self.policies[rules];
         let empty = policy
             .iter()
-            .map(|f| if f == "eft" { "'allow'" } else { "''" })
+            .map(|f| match f {
+                Field::Eft => "'allow'",
+                _ => "''",
+            })
             .join(", ");
         let columns = self
-            .field_columns(&ptype)
+            .field_columns(rules)
             .iter()
             .enumerate()
             .map(|(i, c)| format!("{c} as v{i}"))
             .join(", ");
-        let p = self.rule_table(&ptype);
+        let p = self.rule_table(rules);
         format!(
             "(select id, {columns} from {p} union all select null, {empty} where not exists (select 1 from {p})) p"
         )
@@ -676,7 +684,7 @@ impl Model {
         &self,
         m: &Matcher,
         effect: Effect,
-        rules: Option<u8>,
+        rules: Option<Key<'p'>>,
         field: usize,
     ) -> Result<Option<String>, Error> {
         let Some(p) = rules.filter(|_| effect != Effect::DenyOverride) else {
@@ -690,7 +698,7 @@ impl Model {
         let root = parse(&m.expr)?;
         let (mut value, mut join, mut terms) = (None, String::new(), vec![]);
         for term in conjuncts(&root) {
-            if let Some((f, i, _)) = bound.role_join(term)
+            if let Some((f, g, i, _)) = bound.role_join(term)
                 && i == field
             {
                 // The first term reading the field lists its values; skipping the others only
@@ -705,8 +713,8 @@ impl Model {
                         return Ok(None);
                     }
                     value = Some(format!("c.{}", ["member", "role"][arg]));
-                    join = format!(", {} c", self.closure_table(f.name.as_str()));
-                    terms.push(bound.closure_row_filter(f, "c", Some(arg))?);
+                    join = format!(", {} c", self.closure_table(g));
+                    terms.push(bound.closure_row_filter(f, g, "c", Some(arg))?);
                 }
             } else if let Some((l, r)) = equality(term)
                 && let (Some(Operand::R(i)), Some(o @ Operand::P(_)))
@@ -724,9 +732,9 @@ impl Model {
         let Some(value) = value else {
             return Ok(None);
         };
-        if let Some(eft) = self.policies[usize::from(p)]
+        if let Some(eft) = self.policies[p]
             .iter()
-            .position(|f| f == "eft")
+            .position(|f| matches!(f, Field::Eft))
         {
             terms.push(format!("p.v{eft} = 'allow'"));
         }
@@ -746,7 +754,7 @@ impl Model {
         &self,
         m: &Matcher,
         effect: Effect,
-        rules: Option<u8>,
+        rules: Option<Key<'p'>>,
         varying_rindex_bitmap: u8,
     ) -> Result<String, Error> {
         let bound = Bound {
@@ -761,36 +769,36 @@ impl Model {
         let terms = conjuncts(&root)
             .into_iter()
             .map(|term| match bound.role_join(term) {
-                Some((f, i, _))
+                Some((f, g, i, _))
                     if varying_rindex_bitmap.checked_shr(i as u32).unwrap_or(0) & 1 == 1 =>
                 {
                     let alias = format!("c{}", joins.len() + 1);
-                    joins.push(format!(", {} {alias}", self.closure_table(f.name.as_str())));
-                    bound.closure_row_filter(f, &alias, None)
+                    joins.push(format!(", {} {alias}", self.closure_table(g)));
+                    bound.closure_row_filter(f, g, &alias, None)
                 }
                 _ => term.deparse(&bound)?.into_bool(),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let matched = format!("({})", terms.join(" and "));
         let no_fields = vec![];
-        let policy = rules.map_or(&no_fields, |p| &self.policies[usize::from(p)]);
+        let policy = rules.map_or(&no_fields, |p| &self.policies[p]);
         let rows = format!("{}{}", self.rules_from_item(rules), joins.concat());
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
-        let column = |name: &str| {
+        let column = |field: Field| {
             policy
                 .iter()
-                .position(|f| f == name)
+                .position(|f| *f == field)
                 .map(|i| format!("p.v{i}"))
         };
-        let exists_matching = |eft_value: &str| match column("eft") {
+        let exists_matching = |eft_value: &str| match column(Field::Eft) {
             Some(e) => format!(
                 "exists (select 1 from {rows} where {e} = {eft_value} and {matched})",
                 eft_value = eft_value.quoted()
             ),
             None => format!("exists (select 1 from {rows} where {matched})"),
         };
-        let decision = match (effect, column("eft")) {
+        let decision = match (effect, column(Field::Eft)) {
             (Effect::DenyOverride, Some(_)) => format!("not {}", exists_matching("deny")),
             (Effect::DenyOverride, None) => "true".into(),
             (Effect::AllowAndNotDeny, Some(_)) => {
@@ -802,16 +810,16 @@ impl Model {
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 let mut keys = vec![];
-                if let Some(pr) = column("priority") {
+                if let Some(pr) = column(Field::Priority) {
                     keys.push(format!("nullif({pr}, '')::int nulls last"));
                 }
                 if effect == Effect::SubjectPriority {
-                    let policy_dom = column("dom").unwrap_or_else(|| "''".into());
+                    let policy_dom = column(Field::Dom).unwrap_or_else(|| "''".into());
                     keys.push(format!(
                         "coalesce((select l.level from {subject_levels} l \
                          where {level_dom} = {policy_dom} and l.name = p.v0), 0) desc",
                         subject_levels = self.subject_level_table(),
-                        level_dom = self.dom_column("g", "l")
+                        level_dom = self.dom_column(Key::default(), "l")
                     ));
                 }
                 keys.push("p.id".into());

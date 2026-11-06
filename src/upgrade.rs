@@ -4,7 +4,7 @@
 #![allow(deprecated)]
 
 use crate::EXTSCHEMA;
-use crate::model::{Model, RULE_COLUMNS};
+use crate::model::{MAX_RULE_COLUMNS, Model};
 use itertools::Itertools;
 use pgrx::prelude::*;
 
@@ -22,8 +22,8 @@ fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
         .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
     Spi::connect_mut(|client| -> Result<(), crate::Error> {
         for ptype in c.ptypes() {
-            let rule_table = c.rule_table(&ptype);
-            let field_columns = c.field_columns(&ptype);
+            let rule_table = c.rule_table(ptype);
+            let field_columns = c.field_columns(ptype);
             client.update(
                 &format!("ALTER TABLE {EXTSCHEMA}.rule_{model} DETACH PARTITION {rule_table}"),
                 None,
@@ -45,7 +45,7 @@ fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
                 )?
                 .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
                 .collect::<Result<Vec<_>, _>>()?;
-            let unused_columns = (field_columns.len()..RULE_COLUMNS)
+            let unused_columns = (field_columns.len()..MAX_RULE_COLUMNS)
                 .map(|i| format!(", DROP COLUMN v{i}"))
                 .join("");
             let renames = field_columns.iter().enumerate().map(|(i, column)| {
@@ -62,7 +62,7 @@ fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
             for stmt in drops
                 .into_iter()
                 .chain(rebuilt)
-                .chain(c.create_trigger_stmt_iter(&ptype))
+                .chain(c.create_trigger_stmt_iter(ptype))
             {
                 client.update(&stmt, None, &[])?;
             }

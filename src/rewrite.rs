@@ -285,7 +285,7 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     let ctx = model
         .context(context, [r, p, e, m])
         .map_err(NotInlined::Context)?;
-    let arity = model.requests[usize::from(ctx.r)].len();
+    let arity = model.requests[ctx.r].len();
     let request = args.get_ptr(0).expect("enforce takes a request");
     let (fields, guard): (Vec<*mut pg_sys::Node>, _) = if is_node(request, NodeTag::T_ArrayExpr)
         && !(*request.cast::<pg_sys::ArrayExpr>()).multidims

@@ -51,7 +51,7 @@ mod tests {
         let ids: Vec<i64> = rows.iter().map(|r| r[0].parse().unwrap()).collect();
         let model = crate::model::Model::new_from_cached(name).unwrap().unwrap();
         for ptype in model.ptypes() {
-            let columns = model.field_columns(&ptype);
+            let columns = model.field_columns(ptype);
             let values = (0..columns.len()).map(|i| format!("v{i}")).join(", ");
             Spi::run_with_args(
                 &format!(
@@ -69,7 +69,7 @@ mod tests {
                     col(5).into(),
                     col(6).into(),
                     col(7).into(),
-                    ptype.as_str().into(),
+                    ptype.to_string().into(),
                 ],
             )
             .unwrap();
