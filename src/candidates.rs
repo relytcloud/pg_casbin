@@ -389,14 +389,15 @@ unsafe fn gate(
 /// unioned under `q`'s ORDER BY again:
 ///
 /// ```sql
-/// select .. from (select <few> as few offset 0) g, lateral (
-///   <q and g.few and member> union all <q and not g.few>
+/// with g as materialized (select <few> as few)
+/// select .. from (
+///   <q and (select few from g) and member> union all <q and not (select few from g)>
 /// ) u order by ..
 /// ```
 ///
-/// Only one copy returns rows, so this is `q`'s result; `few` is counted once (see `gate`), in g,
-/// which OFFSET 0 keeps the planner from pulling up into the copies. The planner turns `g.few`
-/// into a one-time filter in each copy and plans each for itself.
+/// Only one copy returns rows, so this is `q`'s result; `few` is counted once (see `gate`), in g.
+/// The planner turns `(select few from g)` into a one-time filter in each copy, plans each for
+/// itself and merges their ordered rows, reading only as many as its caller does.
 pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *mut pg_sys::Node) {
     let entries: Vec<*mut pg_sys::TargetEntry> =
         PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList)
@@ -472,14 +473,17 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
     };
     let new = crate::rewrite::parse_query(
         &format!(
-            "SELECT {select} FROM (SELECT NULL::boolean AS few OFFSET 0) g, \
-             LATERAL (SELECT {branch} UNION ALL SELECT {branch}) u{order}"
+            "WITH g AS MATERIALIZED (SELECT NULL::boolean AS few) SELECT {select} FROM \
+             (SELECT {branch} WHERE (SELECT few FROM g) UNION ALL SELECT {branch}) u{order}"
         ),
         &[],
     );
+    let cte = PgList::<pg_sys::CommonTableExpr>::from_pg((*new).cteList)
+        .get_ptr(0)
+        .expect("g");
+    let g = (*cte).ctequery.cast::<pg_sys::Query>();
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*new).rtable);
-    let g = (*rtable.get_ptr(0).expect("g")).subquery;
-    let union = (*rtable.get_ptr(1).expect("the union")).subquery;
+    let union = (*rtable.get_ptr(0).expect("the union")).subquery;
     // `few` moves one level down, into g.
     pg_sys::IncrementVarSublevelsUp(few, 1, 0);
     (*PgList::<pg_sys::TargetEntry>::from_pg((*g).targetList)
@@ -487,19 +491,22 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
         .expect("few"))
     .expr = few.cast();
     (*g).hasSubLinks = true;
-    // g.few, from a copy two levels below.
-    let g_few =
-        pg_sys::makeVar(1, 1, pg_sys::BOOLOID, -1, pg_sys::InvalidOid, 2).cast::<pg_sys::Node>();
+    let branches: Vec<*mut pg_sys::RangeTblEntry> =
+        PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable)
+            .iter_ptr()
+            .collect();
+    // (SELECT few FROM g), at the level of a copy.
+    let g_few = (*(*(*branches[0]).subquery).jointree)
+        .quals
+        .cast::<pg_sys::Node>();
+    // Each reference counts, though g is materialized whatever the count.
+    (*cte).cterefcount += 2;
     let not = |e: *mut pg_sys::Node| {
         let mut args = PgList::<pg_sys::Node>::new();
         args.push(e);
         pg_sys::makeBoolExpr(pg_sys::BoolExprType::NOT_EXPR, args.into_pg(), -1)
             .cast::<pg_sys::Node>()
     };
-    let branches: Vec<*mut pg_sys::RangeTblEntry> =
-        PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable)
-            .iter_ptr()
-            .collect();
     for (rte, drive) in branches.into_iter().zip([true, false]) {
         let copy = pg_sys::copyObjectImpl(q.cast()).cast::<pg_sys::Query>();
         for e in PgList::<pg_sys::TargetEntry>::from_pg((*copy).targetList).iter_ptr() {
@@ -549,10 +556,10 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
     (*setop).colCollations = collations
         .iter()
         .fold(null_mut(), |list, &c| pg_sys::lappend_oid(list, c));
-    for (list, varno) in [((*union).targetList, 1), ((*new).targetList, 2)] {
+    for list in [(*union).targetList, (*new).targetList] {
         for e in PgList::<pg_sys::TargetEntry>::from_pg(list).iter_ptr() {
             let expr = (*e).expr.cast::<pg_sys::Node>();
-            if is_node(expr, NodeTag::T_Var) && (*expr.cast::<pg_sys::Var>()).varno == varno {
+            if is_node(expr, NodeTag::T_Var) && (*expr.cast::<pg_sys::Var>()).varno == 1 {
                 let v = expr.cast::<pg_sys::Var>();
                 (*v).varcollid = collations[(*v).varattno as usize - 1];
             }
