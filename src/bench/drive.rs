@@ -404,6 +404,11 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj, r.dom) && g(p.act, r.ac
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_bulk_load_2k_links(b: &mut Bencher) {
+        drive_bulk_load(b, 2_000);
+    }
+
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_bulk_load_8k_links(b: &mut Bencher) {
         drive_bulk_load(b, 8_000);
     }
@@ -512,6 +517,34 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
     fn drive_folder_list_all_visible(b: &mut Bencher) {
         folder_list(b, 10_000, "u2", 1000);
+    }
+
+    /// Checks 100 entries of `big` for u1 by id, as a batch check does: the folder is a request
+    /// field read per row, so each entry is checked on its own.
+    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
+    fn drive_folder_batch_100(b: &mut Bencher) {
+        folder(10_000, 1000);
+        let stmt = prepare(
+            "select count(*) filter (where allowed) from (
+               select pgcasbin.enforce(array[$1, 'd', e.id, 'read',
+                        case when e.is_dir then '' else e.parent end], 'folder') allowed
+               from entry e where e.id = any($2)
+             ) checks",
+            &[
+                PgOid::from(pg_sys::TEXTOID),
+                PgOid::from(pg_sys::TEXTARRAYOID),
+            ],
+        );
+        let ids: Vec<String> = (0..90)
+            .map(|k| format!("f{}", k * 111))
+            .chain((0..10).map(|k| format!("d{}", k * 10)))
+            .collect();
+        let args = ["u1".into(), ids.into()];
+        b.iter(move || {
+            let n =
+                Spi::connect(|client| client.select(&stmt, None, &args)?.first().get_one::<i64>());
+            assert!(n.unwrap().is_some());
+        });
     }
 
     #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
