@@ -18,3 +18,10 @@ check-ext:
 	$(pg_regress_installcheck) --temp-instance=tests/pg_regress_ext/tmp_check \
 		--temp-config=tests/pg_regress_ext/postgresql.conf --inputdir=tests/pg_regress_ext \
 		--outputdir=tests/pg_regress_ext --load-extension=pg_casbin --launcher=$(CURDIR)/tests/pg_regress/launcher $(REGRESS_EXT)
+
+# `make check-repl` runs tests/pg_regress_repl, logical replication between two databases of a
+# temporary instance with wal_level = logical.
+check-repl:
+	$(pg_regress_installcheck) --temp-instance=tests/pg_regress_repl/tmp_check \
+		--temp-config=tests/pg_regress_repl/postgresql.conf --inputdir=tests/pg_regress_repl \
+		--outputdir=tests/pg_regress_repl --load-extension=pg_casbin --launcher=$(CURDIR)/tests/pg_regress/launcher replication

@@ -1,3 +1,8 @@
+---
+version: 0.4.0
+brief: Upgrading from 0.3 to 0.4: rule tables and application code
+---
+
 # Migrating from pg_casbin 0.3 to 0.4
 
 0.4 stores each rule type of a model in its own table, with a column per field, and drops the rule management functions: rules are read and written with plain SQL. Checks (`enforce`, `has_link`) and models (`create_model`, `drop_model`, `refresh_model`) keep their signatures and answers.

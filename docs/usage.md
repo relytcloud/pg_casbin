@@ -1,12 +1,13 @@
 ---
 version: 0.4.1
+brief: Models, rules, checks and their options
 ---
 
 # Using pg_casbin
 
 pg_casbin evaluates Casbin authorization inside Postgres. A model is registered once, its rules are rows of ordinary tables, and `pgcasbin.enforce` checks requests, so any query can be filtered by permission and the planner joins the check with the rest of the query.
 
-If you have access to a live database, prefer `select pgcasbin.usage_guide();`, which returns the guide for the installed version. Each function's arguments, defaults and required privileges are in its comment (`\df+ pgcasbin.*`).
+If you have access to a live database, prefer `select pgcasbin.guide();`, which returns this guide for the installed version; `select * from pgcasbin.guides();` lists the others, such as `guide('logical_replication')`. Each function's arguments, defaults and required privileges are in its comment (`\df+ pgcasbin.*`).
 
 ## Mental Model
 
@@ -61,6 +62,7 @@ A model is Casbin `.conf` text registered under a name of up to 32 lowercase let
 - `create_model(conf, model, max_hierarchy_level, role_domain_wildcard)`: register a model and create its tables and views.
 - `drop_model(model)`: drop a model with its tables and views. To change a model, drop and re-create it.
 - `refresh_model(model)`: re-create a model's views and suggested indexes and rebuild its role closures, keeping its rules. Run it for each model after restoring a dump, which loses the dependencies that let `DROP EXTENSION` drop the models' tables.
+- Logical replication: on a subscriber of `pgcasbin.model`, replicated models' tables are created and dropped with their rows; publish the schema `pgcasbin`, or `model_tables(model)` for some models, and write only on the primary (`guide('logical_replication')`).
 - Table `pgcasbin.model`: registered models, their `.conf` text and options. Each session compiles a model on first use and keeps up to `pgcasbin.model_cache_size` (default 64) compiled models.
 
 Supported:

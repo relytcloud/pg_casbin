@@ -685,29 +685,31 @@ impl Deparse for FnCallExpr {
                     Ty::Bool,
                 ))
             }
-            // Built-ins without a native SQL form call casbin-rs through the SQL function named
-            // after them in snake case (see `builtins!`): keyMatch2 is pgcasbin.key_match2.
-            (
-                f @ ("keyMatch2" | "keyMatch3" | "keyMatch4" | "keyMatch5" | "regexMatch"
-                | "globMatch" | "ipMatch"),
-                2,
-            ) => {
-                let function = f.chars().fold(format!("{EXTSCHEMA}."), |mut function, c| {
-                    if c.is_ascii_uppercase() {
-                        function.push('_');
-                    }
-                    function.push(c.to_ascii_lowercase());
-                    function
-                });
-                Ok(Sql::new(
-                    format!("{function}({}, {})", text_arg(0)?, text_arg(1)?),
-                    Ty::Bool,
-                ))
-            }
+            (f, 2) if BUILTINS.contains_key(f) => Ok(Sql::new(
+                format!(
+                    "{EXTSCHEMA}.{}({}, {})",
+                    BUILTINS[f],
+                    text_arg(0)?,
+                    text_arg(1)?
+                ),
+                Ty::Bool,
+            )),
             _ => Err(Error::UnsupportedFunction(name.to_owned())),
         }
     }
 }
+
+/// Built-ins without a native SQL form, which call casbin-rs through their SQL function (see
+/// `builtins!`).
+static BUILTINS: phf::Map<&str, &str> = phf::phf_map! {
+    "keyMatch2" => "key_match2",
+    "keyMatch3" => "key_match3",
+    "keyMatch4" => "key_match4",
+    "keyMatch5" => "key_match5",
+    "regexMatch" => "regex_match",
+    "globMatch" => "glob_match",
+    "ipMatch" => "ip_match",
+};
 
 /// Defines a SQL function per Casbin built-in, evaluated by casbin-rs's function of the same
 /// name. Matchers translate keyMatch to SQL instead, so it can use indexes. Stable rather than

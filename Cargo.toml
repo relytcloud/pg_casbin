@@ -27,6 +27,7 @@ rhai = { version = "1", features = ["internals"] }
 serde_json = "1"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
+phf = { version = "0.14.0", features = ["macros"] }
 
 [dev-dependencies]
 [dev-dependencies.pgrx-tests]

@@ -378,12 +378,16 @@ bitflags::bitflags! {
     }
 }
 
-impl RoleFlags {
-    /// The flag a constraints or hints line names, if it is one of `allowed`.
-    fn named(name: &str, allowed: RoleFlags) -> Option<RoleFlags> {
-        RoleFlags::from_name(&name.to_uppercase()).filter(|f| allowed.contains(*f))
-    }
-}
+/// The flags a `#[pg_casbin.constraints]` line names.
+static CONSTRAINT_FLAGS: phf::Map<&str, RoleFlags> = phf::phf_map! {
+    "tree" => RoleFlags::TREE,
+};
+
+/// The flags a `#[pg_casbin.hints]` line names.
+static HINT_FLAGS: phf::Map<&str, RoleFlags> = phf::phf_map! {
+    "leafy" => RoleFlags::LEAFY,
+    "deep" => RoleFlags::DEEP,
+};
 
 impl RoleDefinition {
     pub const fn has_domain(self) -> bool {
@@ -528,12 +532,12 @@ fn parse_directives(conf: &str) -> Result<Directives, Error> {
                 return Err(Error::DuplicateConstraints(key.to_owned()));
             }
             for constraint in constraints.split(',').map(str::trim) {
-                let flag = RoleFlags::named(constraint, RoleFlags::TREE).ok_or_else(|| {
-                    Error::UnknownConstraint {
+                let flag = *CONSTRAINT_FLAGS
+                    .get(&constraint.to_lowercase())
+                    .ok_or_else(|| Error::UnknownConstraint {
                         role: key.to_owned(),
                         constraint: constraint.to_owned(),
-                    }
-                })?;
+                    })?;
                 *directives.role_flags.entry(gtype).or_default() |= flag;
             }
         } else if let Some(hints) = line.strip_prefix(HINTS) {
@@ -547,12 +551,13 @@ fn parse_directives(conf: &str) -> Result<Directives, Error> {
                 return Err(Error::DuplicateHints(key.to_owned()));
             }
             for hint in hints.split(',').map(str::trim) {
-                let flag = RoleFlags::named(hint, RoleFlags::LEAFY | RoleFlags::DEEP).ok_or_else(
-                    || Error::UnknownHint {
-                        role: key.to_owned(),
-                        hint: hint.to_owned(),
-                    },
-                )?;
+                let flag =
+                    *HINT_FLAGS
+                        .get(&hint.to_lowercase())
+                        .ok_or_else(|| Error::UnknownHint {
+                            role: key.to_owned(),
+                            hint: hint.to_owned(),
+                        })?;
                 *directives.role_flags.entry(gtype).or_default() |= flag;
             }
         } else if line.starts_with("#[pg_casbin.") {
@@ -1257,17 +1262,104 @@ fn create_model(
             )?
             .len();
         (inserted > 0).ok_or_else(|| crate::Error::ModelExists(model.to_owned()))?;
-        for sql in c
-            .create_stmt_iter()
-            .chain(c.create_suggested_index_stmt_iter())
-        {
-            client.update(sql.as_str(), None, &[])?;
-        }
-        create_rule_view(client)?;
-        record_dependencies_on_model(client, model)
+        create_model_relations(client, &c, true)
     })?;
     invalidate_model_relcache();
     Ok(())
+}
+
+/// Creates model `c`'s tables, views and suggested indexes, with the rows a new model starts with
+/// if `seed`.
+fn create_model_relations(
+    client: &mut SpiClient,
+    c: &Model,
+    seed: bool,
+) -> Result<(), crate::Error> {
+    // Seeded before indexes are built, which estimate the tables' sizes.
+    let seeds = c.seed_stmt_iter().filter(|_| seed);
+    for sql in c
+        .create_stmt_iter()
+        .chain(seeds)
+        .chain(c.create_suggested_index_stmt_iter())
+    {
+        client.update(sql.as_str(), None, &[])?;
+    }
+    create_rule_view(client)?;
+    record_dependencies_on_model(client, &c.name)
+}
+
+/// Drops the tables and views of model `name`, whose row of pgcasbin.model is gone.
+fn drop_model_relations(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
+    create_rule_view(client)?;
+    client.update(
+        &format!("DROP VIEW IF EXISTS {EXTSCHEMA}.rule_{name}"),
+        None,
+        &[],
+    )?;
+    let tables = client
+        .select(
+            &Model::tables_query(name, "oid::pg_catalog.regclass::text"),
+            None,
+            &[],
+        )?
+        .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !tables.is_empty() {
+        client.update(&format!("DROP TABLE {}", tables.join(", ")), None, &[])?;
+    }
+    Ok(())
+}
+
+/// Model `name` compiled from its row of pgcasbin.model, read with `locking`.
+fn stored_model(
+    client: &mut SpiClient,
+    name: &str,
+    locking: &str,
+) -> Result<Option<Model>, crate::Error> {
+    #[allow(deprecated)]
+    let stored = client.update(&stored_model_query(locking), Some(1), &[name.into()])?;
+    if stored.is_empty() {
+        return Ok(None);
+    }
+    let (conf, level, wildcard) = stored.first().get_three::<String, i32, String>()?;
+    let c = Model::new(
+        name,
+        &conf.unwrap_or_default(),
+        level.unwrap_or(10),
+        wildcard.as_deref(),
+    )
+    .map_err(|source| crate::Error::Config {
+        name: name.to_owned(),
+        source,
+    })?;
+    Ok(Some(c))
+}
+
+/// On a logical replication subscriber, creates the tables of a model whose row of pgcasbin.model
+/// is replicated, or drops them with it; the subscription copies their rows once refreshed. Its
+/// trigger is enabled for replicas only, as create_model and drop_model do this on the primary.
+#[pg_trigger(
+    sql = "CREATE FUNCTION \"_model_changed\"() RETURNS TRIGGER LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';"
+)]
+fn model_changed<'a>(
+    trigger: &'a PgTrigger<'a>,
+) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, crate::Error> {
+    let name = |row: PgHeapTuple<'_, AllocatedByPostgres>| {
+        let name = row.get_by_name::<String>("name").ok().flatten();
+        name.expect("model rows have a name")
+    };
+    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
+        if let Some(new) = trigger.new() {
+            let c = stored_model(client, &name(new), "")?.expect("the inserted model is stored");
+            create_model_relations(client, &c, false)
+        } else if let Some(old) = trigger.old() {
+            drop_model_relations(client, &name(old))
+        } else {
+            Ok(())
+        }
+    })?;
+    invalidate_model_relcache();
+    Ok(None)
 }
 
 /// Makes DROP EXTENSION drop model `name`'s tables and views and pgcasbin.rule. They are not
@@ -1339,27 +1431,28 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
             )?
             .len();
         (deleted > 0).ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        create_rule_view(client)?;
-        client.update(
-            &format!("DROP VIEW IF EXISTS {EXTSCHEMA}.rule_{model}"),
-            None,
-            &[],
-        )?;
-        let tables = client
-            .select(
-                &Model::tables_query(model, "oid::pg_catalog.regclass::text"),
-                None,
-                &[],
-            )?
-            .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-            .collect::<Result<Vec<_>, _>>()?;
-        if !tables.is_empty() {
-            client.update(&format!("DROP TABLE {}", tables.join(", ")), None, &[])?;
-        }
-        Ok(())
+        drop_model_relations(client, model)
     })?;
     invalidate_model_relcache();
     Ok(())
+}
+
+/// The tables of model `model`, rule and derived, which a logical replication publication of it
+/// lists.
+#[pg_extern(
+    stable,
+    parallel_safe,
+    sql = "CREATE FUNCTION \"model_tables\"(\"model\" text) RETURNS SETOF regclass STABLE PARALLEL SAFE STRICT LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';"
+)]
+fn model_tables(model: &str) -> Result<SetOfIterator<'static, pg_sys::Oid>, crate::Error> {
+    let tables = pgrx::spi::Spi::connect(|client| {
+        let query = format!("{} ORDER BY relname", Model::tables_query(model, "oid"));
+        client
+            .select(&query, None, &[])?
+            .map(|row| row.get::<pg_sys::Oid>(1).map(Option::unwrap_or_default))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    Ok(SetOfIterator::new(tables))
 }
 
 /// Compiles a model from its stored conf and options with the installed pg_casbin, adds missing
@@ -1369,22 +1462,8 @@ fn drop_model(model: &str) -> Result<(), crate::Error> {
 fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        #[allow(deprecated)]
-        let stored = client.update(&stored_model_query("FOR UPDATE"), Some(1), &[model.into()])?;
-        if stored.is_empty() {
-            return Err(crate::Error::ModelNotFound(model.to_owned()));
-        }
-        let (conf, level, wildcard) = stored.first().get_three::<String, i32, String>()?;
-        let c = Model::new(
-            model,
-            &conf.unwrap_or_default(),
-            level.unwrap_or(10),
-            wildcard.as_deref(),
-        )
-        .map_err(|source| crate::Error::Config {
-            name: model.to_owned(),
-            source,
-        })?;
+        let c = stored_model(client, model, "FOR UPDATE")?
+            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         MODELS.with(|ms| ms.borrow_mut().remove(model));
         let drops = client
             .select(c.drop_suggested_index_stmts_query().as_str(), None, &[])?

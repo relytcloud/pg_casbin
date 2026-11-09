@@ -40,12 +40,6 @@ pub extern "C-unwind" fn _PG_init() {
     rewrite::register_planner_hook();
 }
 
-/// docs/usage.md: `select pgcasbin.usage_guide();`
-#[pg_extern(immutable, parallel_safe)]
-fn usage_guide() -> &'static str {
-    include_str!("../docs/usage.md")
-}
-
 /// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.
 const EXTSCHEMA: &str = "pgcasbin";
 
@@ -95,6 +89,10 @@ enum Error {
     #[error("model \"{model}\" has no role definition \"{gtype}\"")]
     UnknownRoleDefinition { model: String, gtype: String },
 
+    // Guides.
+    #[error("guide \"{name}\" does not exist; guides: {names}")]
+    UnknownGuide { name: String, names: String },
+
     // From pgrx.
     #[error(transparent)]
     Spi(#[from] pgrx::spi::Error),
@@ -112,4 +110,52 @@ pub mod pg_test {
     pub fn postgresql_conf_options() -> Vec<&'static str> {
         vec!["session_preload_libraries = 'pg_casbin'"]
     }
+}
+
+static GUIDES: phf::OrderedMap<&str, &str> = phf::phf_ordered_map! {
+    "usage" => include_str!("../docs/usage.md"),
+    "logical_replication" => include_str!("../docs/logical_replication.md"),
+    "migrate_0_3_to_0_4" => include_str!("../docs/migrate_0_3_to_0_4.md"),
+};
+
+#[pg_extern(immutable, parallel_safe)]
+fn guides() -> TableIterator<
+    'static,
+    (
+        name!(name, &'static str),
+        name!(brief, Option<&'static str>),
+    ),
+> {
+    fn brief(guide: &str) -> Option<&str> {
+        let front_matter = guide.strip_prefix("---\n")?.split("\n---\n").next()?;
+        front_matter
+            .lines()
+            .find_map(|line| line.strip_prefix("brief:"))
+            .map(str::trim)
+    }
+
+    TableIterator::new(GUIDES.entries().map(|(&name, &text)| (name, brief(text))))
+}
+
+#[pg_extern(immutable, parallel_safe)]
+fn guide(name: default!(&str, "'usage'")) -> Result<&'static str, Error> {
+    GUIDES
+        .get(name)
+        .copied()
+        .ok_or_else(|| Error::UnknownGuide {
+            name: name.to_owned(),
+            names: GUIDES.keys().copied().collect::<Vec<_>>().join(", "),
+        })
+}
+
+#[pg_extern(immutable, parallel_safe)]
+fn usage_guide() -> &'static str {
+    pgrx::pg_sys::panic::ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_WARNING_DEPRECATED_FEATURE,
+        "usage_guide() is deprecated",
+        "usage_guide",
+    )
+    .set_hint("Use pgcasbin.guide(), and pgcasbin.guides() for the other guides.")
+    .report(PgLogLevel::NOTICE);
+    GUIDES["usage"]
 }

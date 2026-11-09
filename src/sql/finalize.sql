@@ -1,5 +1,10 @@
 -- Objects that depend on the tables and on pg_casbin's functions.
 
+-- On a logical replication subscriber, creates and drops the tables of replicated models.
+create trigger model_changed after insert or delete on @extschema@.model
+  for each row execute function @extschema@._model_changed();
+alter table @extschema@.model enable replica trigger model_changed;
+
 grant usage on schema @extschema@ to public;
 grant select on @extschema@.model to public;
 -- Inserting into a rule table needs only INSERT on it.
@@ -10,8 +15,12 @@ revoke execute on function
   from public;
 
 -- Reference for each object, shown by \df+ / \dt+ and obj_description(); docs/usage.md is the overview.
+comment on function @extschema@.guides() is
+'Lists the pg_casbin guides (name, brief) that guide(name) returns.';
+comment on function @extschema@.guide(text) is
+'guide(name => ''usage''): returns a pg_casbin guide (markdown) for the installed version; guides() lists them. Per-function details are these comments: \df+ pgcasbin.*';
 comment on function @extschema@.usage_guide() is
-'Returns the pg_casbin usage guide (markdown). Per-function details are these comments: \df+ pgcasbin.*';
+'Deprecated: use guide(), which returns the same guide, and guides() for the others.';
 
 comment on function @extschema@.create_model(text, text, int, text) is
 'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores, and creates its rule tables pgcasbin.rule_<model>__<ptype>, with a column per field and the column definitions of a #[pg_casbin.extra_columns] comment line after the definition (after a role definition, a #[pg_casbin.constraints] tree line makes its links a tree, and a #[pg_casbin.hints] line gives hints: leafy, most of its nodes are never roles, so that its closure keeps rows of roles only; deep, for a tree, keeping a path per node in place of closure rows), and view pgcasbin.rule_<model>. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Superuser or granted.';
@@ -19,6 +28,9 @@ comment on function @extschema@.drop_model(text) is
 'drop_model(model): drops a model with its rule tables and view. Re-create a model to change it. Superuser or granted.';
 comment on function @extschema@.refresh_model(text) is
 'refresh_model(model): recompiles a model from its stored conf with the installed pg_casbin, re-creates its views and suggested indexes (named <table>_casbin<n>) and rebuilds its role closures; rules are kept. Run by extension upgrades. Superuser or granted.';
+
+comment on function @extschema@.model_tables(text) is
+'model_tables(model): the tables of a model, its rule tables and the derived tables named with a leading _, to list in a logical replication publication of the model: alter publication p add table <each>. Empty for a model that does not exist.';
 
 comment on function @extschema@.enforce(text[], text, text, text, text, text, text) is
 'enforce(request text[], model => ''default'', context => '''', r, p, e, m => '''') returns bool: true if the model allows the request, given in request_definition order: enforce(array[''alice'', d.id, ''read''], ''docs''). Like Casbin''s enforce contexts, the request is checked with definitions r<context>, p<context>, e<context> and m<context>; r, p, e or m name one of them instead: enforce(req, ''docs'', ''2'', e => ''e''). False if any argument is NULL; an error if the field count differs from the request definition, a definition does not exist, or the matcher reads fields of definitions outside the context. With literal model and context arguments, the planner inlines it into joins with the rule tables; otherwise it runs per row and a NOTICE says so.';

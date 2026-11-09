@@ -1,0 +1,32 @@
+-- Guides by name, with the heading after each one's front matter.
+select name, brief, split_part(split_part(pgcasbin.guide(name), E'\n---\n\n', 2), E'\n', 1) as heading
+from pgcasbin.guides();
+        name         |                                     brief                                      |                         heading                         
+---------------------+--------------------------------------------------------------------------------+---------------------------------------------------------
+ usage               | Models, rules, checks and their options                                        | # Using pg_casbin
+ logical_replication | Replicating models and rules from a primary to logical replication subscribers | # Guide: Replicating pg_casbin with logical replication
+ migrate_0_3_to_0_4  | Upgrading from 0.3 to 0.4: rule tables and application code                    | # Migrating from pg_casbin 0.3 to 0.4
+(3 rows)
+
+select pgcasbin.guide() = pgcasbin.guide('usage') as default_is_usage;
+ default_is_usage 
+------------------
+ t
+(1 row)
+
+select pgcasbin.guide('replication');
+ERROR:  guide "replication" does not exist; guides: usage, logical_replication, migrate_0_3_to_0_4
+select pgcasbin.guide(null) is null as null_guide;
+ null_guide 
+------------
+ t
+(1 row)
+
+-- Deprecated.
+select pgcasbin.usage_guide() = pgcasbin.guide() as usage_guide_is_usage;
+NOTICE:  usage_guide() is deprecated
+ usage_guide_is_usage 
+----------------------
+ t
+(1 row)
+

@@ -48,7 +48,7 @@ impl Model {
     }
 
     /// Creates the model's rule tables, their change triggers, its adapter view and materialized
-    /// tables, with the reflexive closure rows of value ''.
+    /// tables.
     pub fn create_stmt_iter(&self) -> impl Iterator<Item = String> {
         gen move {
             for ptype in self.ptypes() {
@@ -87,10 +87,14 @@ impl Model {
             self.create_materialized_table_stmt_iter()
                 .map(|(_, stmt)| stmt),
         )
-        .chain(self.role_types().filter_map(|(gtype, _)| {
+    }
+
+    /// Adds the reflexive closure rows of value '' to a new model's materialized tables.
+    pub fn seed_stmt_iter(&self) -> impl Iterator<Item = String> {
+        self.role_types().filter_map(|(gtype, _)| {
             let values_query = self.self_values_query(gtype)?;
             Some(self.reflexive_insert_stmt(gtype, &values_query))
-        }))
+        })
     }
 
     /// The table constraints of role definition `gtype`'s links as a tree, each followed by a
