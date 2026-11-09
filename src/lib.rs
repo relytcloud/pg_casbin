@@ -17,12 +17,11 @@ mod candidates;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential_test;
-mod ivm;
 mod matcher;
 mod model;
-mod paths;
 mod pg;
 mod rewrite;
+mod roles;
 mod rules;
 mod upgrade;
 

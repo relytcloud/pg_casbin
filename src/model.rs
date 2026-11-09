@@ -1,6 +1,6 @@
 //! Casbin models as pg_casbin supports them: read from casbin-rs's [`casbin::DefaultModel`],
 //! compiled to SQL over per-model rule tables and the tables derived from them (see [`crate::ddl`],
-//! [`crate::ivm`] and [`crate::matcher`]), and managed by pgcasbin.create_model/drop_model, which
+//! [`crate::roles`] and [`crate::matcher`]), and managed by pgcasbin.create_model/drop_model, which
 //! run as the extension owner (execute revoked from public).
 
 use crate::EXTSCHEMA;
@@ -152,10 +152,10 @@ pub struct Model {
     // Per-backend state, not stored in pgcasbin.model.
     /// The check of each [`Context`], prepared on its first enforce().
     pub prepared_checks: RefCell<HashMap<Context, Rc<spi::OwnedPreparedStatement>>>,
-    /// Closure maintenance statements (see [`crate::ivm`]), prepared on first use.
+    /// Closure maintenance statements (see [`crate::roles`]), prepared on first use.
     ///
     /// Keyed by kind, role definition and transition tables, as in `update g new_rows`.
-    pub ivm_plans: RefCell<HashMap<String, crate::ivm::IvmPlan>>,
+    pub ivm_plans: RefCell<HashMap<String, crate::roles::IvmPlan>>,
 }
 
 /// A definition's key in section `SEC`, numbered from 1 as Casbin loads them.
@@ -367,10 +367,10 @@ bitflags::bitflags! {
         /// and none is in the wildcard domain.
         const TREE = 1;
         /// Hint `leafy`: most nodes are members only, never roles, so the closure keeps rows of
-        /// roles only (see [`crate::ivm`]).
+        /// roles only (see [`crate::roles`]).
         const LEAFY = 1 << 1;
         /// Hint `deep`, of a tree: each node's path to the root is kept, one row per node, in
-        /// place of a closure row per role (see [`crate::paths`]).
+        /// place of a closure row per role (see [`crate::roles`]).
         const DEEP = 1 << 2;
     }
 }
@@ -1412,7 +1412,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                 },
             )
         }?;
-        crate::ivm::refresh(client, model, None)
+        crate::roles::refresh(client, model, None)
     })?;
     invalidate_model_relcache();
     Ok(())

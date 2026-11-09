@@ -4,6 +4,7 @@
 use crate::EXTSCHEMA;
 use crate::model::{Context, Effect, Field, Key, Matcher, Model, Token};
 use crate::pg::Quote;
+use crate::roles::ClosureRows;
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -329,16 +330,6 @@ impl Arm {
     }
 }
 
-/// Closure rows of a role call, as `Bound::closure_rows` gives them.
-pub(crate) struct ClosureRows {
-    /// FROM items, comma-separated.
-    pub from: String,
-    pub conds: String,
-    /// The columns of the member and of the role.
-    pub member: String,
-    pub role: String,
-}
-
 /// A model with the r and p definitions whose fields a matcher reads.
 pub(crate) struct Bound<'a> {
     pub model: &'a Model,
@@ -408,10 +399,8 @@ impl Bound<'_> {
         }
     }
 
-    /// The closure rows of role call `f` of role definition `g` (see `closure_row_filter`): FROM
-    /// items, their conditions, and the columns of the member and the role. A leafy role
-    /// definition's closure holds rows of roles only, which its members reach through their
-    /// anchors `{alias}_a` (see `Model::anchor_source`), one link deeper.
+    /// The closure rows of role call `f` of role definition `g` (see `Model::closure_rows`),
+    /// without the condition on argument `omit` (0 for the member, 1 for the role), if given.
     pub(crate) fn closure_rows(
         &self,
         f: &FnCallExpr,
@@ -419,166 +408,15 @@ impl Bound<'_> {
         alias: &str,
         omit: Option<usize>,
     ) -> Result<ClosureRows, Error> {
-        if self.model.is_deep(g) {
-            return self.path_rows(f, g, alias, omit);
-        }
-        let closure_table = self.model.closure_table(g);
-        if !self.model.is_leafy(g) {
-            return Ok(ClosureRows {
-                from: format!("{closure_table} {alias}"),
-                conds: self.closure_row_filter(f, g, alias, omit)?,
-                member: format!("{alias}.member"),
-                role: format!("{alias}.role"),
-            });
-        }
-        let anchor = format!("{alias}_a");
-        let mut conds = vec![
-            format!("{alias}.member = {anchor}.anchor"),
-            format!(
-                "({anchor}.member = {anchor}.anchor or {alias}.depth < {max})",
-                max = self.model.max_hierarchy_level
-            ),
-        ];
-        if omit != Some(0) {
-            let member = f.args[0].deparse(self)?.into_text()?;
-            conds.push(format!("{anchor}.member = {member}"));
-        }
-        if omit != Some(1) {
-            let role = f.args[1].deparse(self)?.into_text()?;
-            conds.push(format!("{alias}.role = {role}"));
-        }
-        if f.args.len() == 3 {
-            let d = f.args[2].deparse(self)?.into_text()?;
-            let doms = match self.model.wildcard(g) {
-                Some(w) => format!("in ({d}, {})", w.quoted()),
-                None => format!("= {d}"),
-            };
-            conds.push(format!(
-                "({anchor}.member = {anchor}.anchor or {anchor}.dom {doms})"
-            ));
-            conds.push(format!("({alias}.depth = 0 or {alias}.dom {doms})"));
-        }
-        Ok(ClosureRows {
-            from: format!(
-                "{anchors} {anchor}, {closure_table} {alias}",
-                anchors = self.model.anchor_source(g)
-            ),
-            conds: format!("({})", conds.join(" and ")),
-            member: format!("{anchor}.member"),
-            role: format!("{alias}.role"),
-        })
-    }
-
-    /// `closure_rows` of deep tree `g`, from the paths `alias` (see [`crate::paths`]): a role of a
-    /// member is in its path, or with leafy, in the path of an anchor `{alias}_a` of it, within the
-    /// hierarchy limit. A value is its own role in every domain, as the closure's depth-0 rows.
-    fn path_rows(
-        &self,
-        f: &FnCallExpr,
-        g: Key<'g'>,
-        alias: &str,
-        omit: Option<usize>,
-    ) -> Result<ClosureRows, Error> {
-        let paths = self.model.path_table(g);
-        let member = (omit != Some(0))
-            .then(|| f.args[0].deparse(self).and_then(Sql::into_text))
-            .transpose()?;
-        let role = (omit != Some(1))
-            .then(|| f.args[1].deparse(self).and_then(Sql::into_text))
-            .transpose()?;
-        let dom = (f.args.len() == 3)
-            .then(|| f.args[2].deparse(self).and_then(Sql::into_text))
-            .transpose()?;
-        let leafy = self.model.is_leafy(g);
-        let anchor = format!("{alias}_a");
-        let mut conds = vec![];
-        if leafy {
-            conds.push(format!("{alias}.member = {anchor}.anchor"));
-        }
-        if let Some(m) = &member {
-            let holder = if leafy { &anchor } else { alias };
-            conds.push(format!("{holder}.member = {m}"));
-        }
-        if let Some(r) = &role {
-            conds.push(format!("{alias}.path @> array[{r}]"));
-            if leafy {
-                conds.push(format!(
-                    "({anchor}.member = {anchor}.anchor or array_position({alias}.path, {r}) <= {max})",
-                    max = self.model.max_hierarchy_level
-                ));
-            }
-        }
-        if let Some(d) = &dom {
-            if leafy {
-                conds.push(format!(
-                    "({anchor}.member = {anchor}.anchor or {anchor}.dom = {d})"
-                ));
-            }
-            conds.push(match &role {
-                Some(r) => format!("({alias}.dom in ({d}, '') or {alias}.member = {r})"),
-                None => format!("{alias}.dom in ({d}, '')"),
-            });
-        }
-        let path = if leafy {
-            format!(
-                "case when {anchor}.member = {anchor}.anchor then {alias}.path else {alias}.path[1:{max}] end",
-                max = self.model.max_hierarchy_level
-            )
-        } else {
-            format!("{alias}.path")
+        let arg = |i: usize| {
+            (omit != Some(i) && i < f.args.len())
+                .then(|| f.args[i].deparse(self).and_then(Sql::into_text))
+                .transpose()
         };
-        Ok(ClosureRows {
-            from: if leafy {
-                format!(
-                    "{anchors} {anchor}, {paths} {alias}",
-                    anchors = self.model.anchor_source(g)
-                )
-            } else {
-                format!("{paths} {alias}")
-            },
-            conds: if conds.is_empty() {
-                "true".to_owned()
-            } else {
-                format!("({})", conds.join(" and "))
-            },
-            member: if leafy {
-                format!("{anchor}.member")
-            } else {
-                format!("{alias}.member")
-            },
-            role: format!("unnest({path})"),
-        })
-    }
-
-    /// Role call `f` as conditions on the closure rows `alias` of its role definition `g`, whose
-    /// reflexive rows (depth 0) hold in every domain; without the condition on argument `omit`
-    /// (0 for the member, 1 for the role), if given.
-    fn closure_row_filter(
-        &self,
-        f: &FnCallExpr,
-        g: Key<'g'>,
-        alias: &str,
-        omit: Option<usize>,
-    ) -> Result<String, Error> {
-        let mut conds = vec![];
-        for (i, column) in ["member", "role"].into_iter().enumerate() {
-            if omit != Some(i) {
-                let arg = f.args[i].deparse(self)?.into_text()?;
-                conds.push(format!("{alias}.{column} = {arg}"));
-            }
-        }
-        // Role definitions without a domain have closures without one.
-        if f.args.len() == 3 {
-            let d = f.args[2].deparse(self)?.into_text()?;
-            conds.push(match self.model.wildcard(g) {
-                Some(w) => format!(
-                    "({alias}.depth = 0 or {alias}.dom in ({d}, {wildcard}))",
-                    wildcard = w.quoted()
-                ),
-                None => format!("({alias}.depth = 0 or {alias}.dom = {d})"),
-            });
-        }
-        Ok(format!("({})", conds.join(" and ")))
+        let (member, role, dom) = (arg(0)?, arg(1)?, arg(2)?);
+        Ok(self
+            .model
+            .closure_rows(g, alias, member.as_deref(), role.as_deref(), dom.as_deref()))
     }
 
     /// The alternatives under which `e` may hold for a rule row `p`, as conditions on it: each

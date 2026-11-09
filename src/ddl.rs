@@ -1,7 +1,7 @@
 //! SQL for a model's objects: table names, and the statements that create and drop its rule
 //! tables, read-only adapter views and the tables derived from them (with indexes, statistics and
-//! change triggers). Keeping the derived tables current is in `ivm`; their names start with `_`, as
-//! they are not for users to write.
+//! change triggers). The derived tables and keeping them current are in `roles`; their names start
+//! with `_`, as they are not for users to write.
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Bound, Operand, equality};
@@ -28,51 +28,6 @@ impl Model {
         format!("{EXTSCHEMA}.rule_{}__{}", self.name, ptype.into())
     }
 
-    /// `pgcasbin._role_closure_{name}__{gtype}`, the transitive closure of one role definition.
-    #[inline]
-    pub fn closure_table(&self, gtype: Key<'g'>) -> String {
-        format!("{EXTSCHEMA}._role_closure_{}__{gtype}", self.name)
-    }
-
-    /// The anchors of leafy role definition `gtype`'s members, as a FROM item with columns member,
-    /// anchor and, with a domain, dom: each link from a member to its role, and the closure's
-    /// depth-0 rows, which every role and every value of a reflexive column has. A member reaches
-    /// what its anchors reach in the closure, which holds rows of roles only. The planner joins the
-    /// union as its two tables, by index on either side.
-    pub fn anchor_source(&self, gtype: Key<'g'>) -> String {
-        let (link_dom, self_dom) = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-            (", l.dom", ", s.dom")
-        } else {
-            ("", "")
-        };
-        let links = self.rule_table(gtype);
-        // A deep tree's nodes reach their own paths.
-        if self.is_deep(gtype) {
-            return format!(
-                "(SELECT l.member, l.role AS anchor{link_dom} FROM {links} l WHERE l.member <> l.role
-                UNION ALL SELECT s.member, s.member{self_dom} FROM {paths} s)",
-                paths = self.path_table(gtype)
-            );
-        }
-        format!(
-            "(SELECT l.member, l.role AS anchor{link_dom} FROM {links} l WHERE l.member <> l.role
-            UNION ALL SELECT s.member, s.role{self_dom} FROM {closure} s WHERE s.depth = 0)",
-            closure = self.closure_table(gtype)
-        )
-    }
-
-    /// `pgcasbin._role_node_{name}__{gtype}`, the lockable nodes of one role definition.
-    #[inline]
-    pub fn node_table(&self, gtype: Key<'g'>) -> String {
-        format!("{EXTSCHEMA}._role_node_{}__{gtype}", self.name)
-    }
-
-    /// `pgcasbin._subject_level_{name}`, the level of each subject of role definition g.
-    #[inline]
-    pub fn subject_level_table(&self) -> String {
-        format!("{EXTSCHEMA}._subject_level_{}", self.name)
-    }
-
     /// The domain column of role definition `gtype`'s tables, qualified by `alias`: `alias.dom`,
     /// or '' if it has no domain, as these tables then have no domain column.
     pub fn dom_column(&self, gtype: Key<'g'>, alias: &str) -> String {
@@ -80,16 +35,6 @@ impl Model {
             format!("{alias}.dom")
         } else {
             "''::text".to_owned()
-        }
-    }
-
-    /// The key of role definition `gtype`'s closure table: `member, dom, role`, without dom if it
-    /// has no domain.
-    pub fn closure_key_columns(&self, gtype: Key<'g'>) -> &'static str {
-        if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-            "member, dom, role"
-        } else {
-            "member, role"
         }
     }
 
@@ -144,11 +89,7 @@ impl Model {
         )
         .chain(self.role_types().filter_map(|(gtype, _)| {
             let values_query = self.self_values_query(gtype)?;
-            Some(if self.is_deep(gtype) {
-                self.path_reflexive_insert_stmt(gtype, &values_query)
-            } else {
-                self.reflexive_insert_stmt(gtype, &values_query)
-            })
+            Some(self.reflexive_insert_stmt(gtype, &values_query))
         }))
     }
 
@@ -395,37 +336,6 @@ impl Model {
             ))
             .join(" UNION ALL ");
         format!("CREATE OR REPLACE VIEW {EXTSCHEMA}.rule AS {rule_selects}")
-    }
-
-    /// Whether member $1 reaches role $2 through role definition `gtype` in domain $3 or $4: by
-    /// at least one link, so not by the closure's depth-0 rows alone.
-    pub fn has_link_query(&self, gtype: Key<'g'>) -> String {
-        if self.is_deep(gtype) {
-            return self.path_has_link_query(gtype);
-        }
-        let closure_table = self.closure_table(gtype);
-        let closure_dom = self.dom_column(gtype, "c");
-        if !self.is_leafy(gtype) {
-            return format!(
-                "SELECT EXISTS (
-                    SELECT 1 FROM {closure_table} c
-                    WHERE c.member = $1 AND c.role = $2 AND {closure_dom} IN ($3, $4)
-                )"
-            );
-        }
-        // Through an anchor: its own link, then a role's rows, its depth-0 one included.
-        let anchor_dom = self.dom_column(gtype, "a");
-        format!(
-            "SELECT EXISTS (
-                SELECT 1 FROM {anchors} a, {closure_table} c
-                WHERE a.member = $1 AND c.member = a.anchor AND c.role = $2
-                AND CASE WHEN a.member = a.anchor THEN c.depth > 0 AND {closure_dom} IN ($3, $4)
-                    ELSE {anchor_dom} IN ($3, $4) AND (c.depth = 0 OR {closure_dom} IN ($3, $4))
-                        AND c.depth < {max} END
-            )",
-            anchors = self.anchor_source(gtype),
-            max = self.max_hierarchy_level
-        )
     }
 }
 

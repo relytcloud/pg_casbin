@@ -8,8 +8,26 @@
 //! a row of their own in domain '', whose path is the value alone, unless the value is a node of
 //! domain '' already.
 
+use super::{Changes, ClosureRows};
+use crate::Error;
 use crate::model::{Key, Model, RoleDefinition};
 use itertools::Itertools;
+use pgrx::spi::SpiClient;
+
+/// Updates the paths of deep tree `gtype` for the links a statement changed.
+pub fn update(
+    client: &mut SpiClient,
+    c: &Model,
+    gtype: Key<'g'>,
+    changes: Changes,
+) -> Result<(), Error> {
+    let tables = changes.tables;
+    let update = c.ivm_plan(client, "paths", gtype, tables, &[], || {
+        c.path_update_stmt(gtype, tables, changes.new_rows)
+    })?;
+    client.update(&*update, None, &[])?;
+    Ok(())
+}
 
 impl Model {
     /// `pgcasbin._role_path_{name}__{gtype}`, the paths of tree `gtype`.
@@ -281,7 +299,7 @@ impl Model {
 
     /// Adds the rows of the values `values_query` selects, in domain '', unless they have one;
     /// existing ones are locked against a concurrent delete, in value order, as the delete locks
-    /// them (see `Model::reflexive_insert_stmt`).
+    /// them (see `Model::closure_reflexive_insert_stmt`).
     pub fn path_reflexive_insert_stmt(&self, gtype: Key<'g'>, values_query: &str) -> String {
         let (columns, values) = self.path_row(gtype, "v", "''", "ARRAY[v]");
         format!(
@@ -295,7 +313,7 @@ impl Model {
 
     /// Statements that lock and then drop the rows in domain '' of the values `values_query`
     /// selects that no rule holds in a reflexive column any more and that are no nodes there (see
-    /// `Model::reflexive_delete_stmts`).
+    /// `Model::closure_reflexive_delete_stmts`).
     pub fn path_reflexive_delete_stmts(&self, gtype: Key<'g'>, values_query: &str) -> [String; 2] {
         let table = self.path_table(gtype);
         let rows = format!(
@@ -334,5 +352,78 @@ impl Model {
             )",
             max = self.max_hierarchy_level
         )
+    }
+
+    /// `closure_rows` of deep tree `gtype`, from the paths `alias`: a role of a member is in its
+    /// path, or with leafy, in the path of an anchor `{alias}_a` of it, within the hierarchy limit.
+    /// A value is its own role in every domain, as the closure's depth-0 rows.
+    pub fn path_rows(
+        &self,
+        gtype: Key<'g'>,
+        alias: &str,
+        member: Option<&str>,
+        role: Option<&str>,
+        dom: Option<&str>,
+    ) -> ClosureRows {
+        let paths = self.path_table(gtype);
+        let leafy = self.is_leafy(gtype);
+        let anchor = format!("{alias}_a");
+        let mut conds = vec![];
+        if leafy {
+            conds.push(format!("{alias}.member = {anchor}.anchor"));
+        }
+        if let Some(m) = member {
+            let holder = if leafy { &anchor } else { alias };
+            conds.push(format!("{holder}.member = {m}"));
+        }
+        if let Some(r) = role {
+            conds.push(format!("{alias}.path @> array[{r}]"));
+            if leafy {
+                conds.push(format!(
+                    "({anchor}.member = {anchor}.anchor or array_position({alias}.path, {r}) <= {max})",
+                    max = self.max_hierarchy_level
+                ));
+            }
+        }
+        if let Some(d) = dom {
+            if leafy {
+                conds.push(format!(
+                    "({anchor}.member = {anchor}.anchor or {anchor}.dom = {d})"
+                ));
+            }
+            conds.push(match role {
+                Some(r) => format!("({alias}.dom in ({d}, '') or {alias}.member = {r})"),
+                None => format!("{alias}.dom in ({d}, '')"),
+            });
+        }
+        let path = if leafy {
+            format!(
+                "case when {anchor}.member = {anchor}.anchor then {alias}.path else {alias}.path[1:{max}] end",
+                max = self.max_hierarchy_level
+            )
+        } else {
+            format!("{alias}.path")
+        };
+        ClosureRows {
+            from: if leafy {
+                format!(
+                    "{anchors} {anchor}, {paths} {alias}",
+                    anchors = self.anchor_source(gtype)
+                )
+            } else {
+                format!("{paths} {alias}")
+            },
+            conds: if conds.is_empty() {
+                "true".to_owned()
+            } else {
+                format!("({})", conds.join(" and "))
+            },
+            member: if leafy {
+                format!("{anchor}.member")
+            } else {
+                format!("{alias}.member")
+            },
+            role: format!("unnest({path})"),
+        }
     }
 }

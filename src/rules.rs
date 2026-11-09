@@ -1,5 +1,5 @@
 //! Role queries after Casbin's management API. Rules themselves are rows of the rule tables, which
-//! are read and written with SQL; the change trigger that keeps closures current is in `ivm`.
+//! are read and written with SQL; the change trigger that keeps closures current is in `roles`.
 
 use crate::Error;
 use crate::model::Model;
