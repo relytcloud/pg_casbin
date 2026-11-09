@@ -16,6 +16,7 @@ pg_test = []
 pg_bench = ["dep:pgrx-bench", "dep:pastey", "casbin/incremental"]
 
 [dependencies]
+bitflags = "2"
 casbin = { version = "2.20.0", default-features = false, features = ["runtime-tokio", "glob", "ip"] }
 itertools = "0.13"
 pgrx = "=0.18.1"

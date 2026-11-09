@@ -1,0 +1,31 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_drop_member s2_begin s2_member_of_d s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_drop_member: delete from pgcasbin.rule_iso__g where (member, role) = ('x', 'd');
+step s2_begin: begin;
+step s2_member_of_d: insert into pgcasbin.rule_iso__g (member, role) values ('z', 'd'); <waiting ...>
+step s1_commit: commit;
+step s2_member_of_d: <... completed>
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('z', 'root', model => 'iso') as z_reaches_root, pgcasbin.has_link('y', 'd', model => 'iso') as y_reaches_d;
+closure_ok|z_reaches_root|y_reaches_d
+----------+--------------+-----------
+t         |t             |f          
+(1 row)
+
+
+starting permutation: s1_begin s1_member_of_e s2_begin s2_move_e s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_member_of_e: insert into pgcasbin.rule_iso__g (member, role) values ('y', 'e');
+step s2_begin: begin;
+step s2_move_e: update pgcasbin.rule_iso__g set role = 'd' where (member, role) = ('e', 'root'); <waiting ...>
+step s1_commit: commit;
+step s2_move_e: <... completed>
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('z', 'root', model => 'iso') as z_reaches_root, pgcasbin.has_link('y', 'd', model => 'iso') as y_reaches_d;
+closure_ok|z_reaches_root|y_reaches_d
+----------+--------------+-----------
+t         |f             |t          
+(1 row)
+

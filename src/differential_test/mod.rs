@@ -276,6 +276,7 @@ fn differential(name: &str, conf: &str, policy: &str, domains: &[&[&str]]) {
     differential_with(name, conf, policy, domains, None);
 }
 
+/// Also checks a copy of the model, `<name>_leafy`, whose role definitions are hinted leafy.
 fn differential_with(
     name: &str,
     conf: &str,
@@ -283,17 +284,49 @@ fn differential_with(
     domains: &[&[&str]],
     wildcard: Option<&str>,
 ) {
+    let leafy = format!("{name}_leafy");
     setup_with(name, conf, policy, wildcard);
+    setup_with(&leafy, &leafy_conf(conf), policy, wildcard);
     let e = casbin(conf, policy, wildcard.is_some());
     let allowed = |req: Vec<String>| e.enforce(req).unwrap();
     let owned = |req: &[&str]| -> Vec<String> { req.iter().map(ToString::to_string).collect() };
     for req in cartesian(domains) {
+        let want = allowed(owned(&req));
+        assert_eq!(pg_enforce(name, &req), want, "enforce {req:?}");
         assert_eq!(
-            pg_enforce(name, &req),
-            allowed(owned(&req)),
-            "enforce {req:?}"
+            pg_enforce(&leafy, &req),
+            want,
+            "enforce {req:?} with leafy roles"
         );
     }
+}
+
+/// `conf` with every role definition hinted leafy, on its own hints line or one it has.
+fn leafy_conf(conf: &str) -> String {
+    let (mut out, mut in_roles, mut pending) = (vec![], false, false);
+    for line in conf.lines() {
+        let trimmed = line.trim();
+        if let Some(hints) = trimmed.strip_prefix("#[pg_casbin.hints]")
+            && pending
+        {
+            out.push(format!("#[pg_casbin.hints] {}, leafy", hints.trim()));
+            pending = false;
+            continue;
+        }
+        if pending && !trimmed.starts_with("#[pg_casbin.") {
+            out.push("#[pg_casbin.hints] leafy".to_owned());
+            pending = false;
+        }
+        if trimmed.starts_with('[') {
+            in_roles = trimmed == "[role_definition]";
+        }
+        pending |= in_roles && trimmed.starts_with('g') && trimmed.contains('=');
+        out.push(line.to_owned());
+    }
+    if pending {
+        out.push("#[pg_casbin.hints] leafy".to_owned());
+    }
+    out.join("\n")
 }
 
 /// The closure rows of every role definition of `model`, as `gtype dom member role depth`.
@@ -304,6 +337,13 @@ fn closure_rows(model: &str) -> Vec<String> {
     let rows = m
         .role_types()
         .map(|(g, _)| {
+            if m.is_deep(g) {
+                return format!(
+                    "select concat_ws(' ', '{g}', {}, member, path::text) from {} c",
+                    m.dom_column(g, "c"),
+                    m.path_table(g)
+                );
+            }
             format!(
                 "select concat_ws(' ', '{g}', {}, member, role, depth) from {} c",
                 m.dom_column(g, "c"),

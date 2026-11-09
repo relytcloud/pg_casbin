@@ -92,8 +92,10 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 - **Views.** `pgcasbin.rule_<model>` and `pgcasbin.rule` (with a `model` column) show the rules in Casbin's SQL adapter layout, `id`, `ptype`, `v0`..`v5`, for reading.
 - **Extra columns.** Rule tables can hold what the application keeps with a rule (where it came from, who wrote it, which writer it belongs to) in columns that checks never read. Declare them as SQL column definitions in a `#[pg_casbin.extra_columns]` comment line after the definition; Casbin skips the line, so the same config loads in Casbin enforcers. Extra columns are not part of a rule's identity, nor of the views. To add some to an existing model, use `alter table`.
 - **Trees.** A `#[pg_casbin.constraints] tree` comment line after a role definition declares its links a tree, such as folders: each member has at most one role per domain, no link is in the wildcard domain, and no link closes a cycle. Writes that break this fail with a unique or check violation. Changes of one link at a time then update the closure as a whole subtree, without walking paths. The constraint is set when the model is created.
+- **Leafy roles.** A `#[pg_casbin.hints] leafy` comment line after a role definition says most of its nodes are members only, never roles: users in groups, files in folders. Its closure then keeps the ancestors of roles only, and members reach them through their own links, so adding or removing such a member writes no closure rows, the closure is smaller by about the number of members per role, and moving a folder rewrites the rows of its subfolders only. Checks join one more table. The hint is set when the model is created; it changes no decision.
+- **Deep trees.** On a role definition declared a tree, `#[pg_casbin.hints] deep` keeps each node's path to the root, one row per node, in place of a closure row per ancestor: storage shrinks by about the depth, and moving a folder rewrites one row per folder below it. With `leafy` too (`#[pg_casbin.hints] leafy, deep`), only folders with children have a path. Checks look roles up in the paths through a GIN index. Without `#[pg_casbin.constraints] tree`, `deep` is an error.
 - **Indexes, constraints and row-level security** on rule tables, extra columns included, are yours to add. Checks read the tables as the extension owner, so row-level security limits who writes rules, not what checks see. `refresh_model` re-creates only the indexes and statistics it names `<table>_casbin<n>`.
-- `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin._role_closure_<model>__<gtype>`.
+- `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin._role_closure_<model>__<gtype>`; for a deep tree on `pgcasbin._role_path_<model>__<gtype>` instead; and for a leafy role definition on `pgcasbin.rule_<model>__<gtype>` too.
 
 ```
 # Extra columns of p, in a model config:
@@ -101,10 +103,11 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 p = sub, obj, act
 #[pg_casbin.extra_columns] product text not null, created_at timestamptz not null default now()
 
-# Folder links as a tree:
+# Folder links as a deep tree, most of whose nodes are files:
 [role_definition]
 g2 = _, _, _
 #[pg_casbin.constraints] tree
+#[pg_casbin.hints] leafy, deep
 ```
 
 ```sql

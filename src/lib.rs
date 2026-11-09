@@ -20,6 +20,7 @@ mod differential_test;
 mod ivm;
 mod matcher;
 mod model;
+mod paths;
 mod pg;
 mod rewrite;
 mod rules;

@@ -241,6 +241,42 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
         );
     }
 
+    /// Folders as a tree whose paths are kept (deep), and with leafy, those of roles only: grants on
+    /// a folder reach the files and folders below it, in its domain, up to the hierarchy limit.
+    #[pg_test]
+    fn deep_folder_trees() {
+        let conf = RBAC_DOM
+            .replace(
+                "g = _, _, _\n",
+                "g = _, _, _\n#[pg_casbin.constraints] tree\n#[pg_casbin.hints] deep\n",
+            )
+            .replace(
+                "g2 = _, _\n",
+                "g2 = _, _\n#[pg_casbin.constraints] tree\n#[pg_casbin.hints] deep\n",
+            );
+        differential(
+            "deeptree",
+            &conf,
+            "p, alice, d1, root, read, allow
+             p, bob, d1, f2, read, allow
+             p, carol, d2, sub, read, allow
+             p, alice, d1, sub, read, deny
+             g, alice, admins, d1
+             g, admins, staff, d1
+             g, carol, staff, d2
+             g2, sub, root
+             g2, f1, root
+             g2, f2, sub
+             g2, f3, f2",
+            &[
+                &["alice", "bob", "carol", "admins"],
+                &["d1", "d2"],
+                &["root", "sub", "f1", "f2", "f3", "other"],
+                &["read", "write"],
+            ],
+        );
+    }
+
     /// Tenant wildcards, keyMatch prefixes, '*'-domain package roles and a higher-priority deny.
     /// Rules are listed in priority order, which is the order casbin-rs evaluates them in.
     #[pg_test]

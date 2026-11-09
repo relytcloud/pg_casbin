@@ -1,0 +1,30 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_move s2_begin s2_below_moved s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_move: update pgcasbin.rule_iso__g set role = 'e' where (member, role) = ('d', 'root');
+step s2_begin: begin;
+step s2_below_moved: insert into pgcasbin.rule_iso__g (member, role) values ('f2', 'f'); <waiting ...>
+step s1_commit: commit;
+step s2_below_moved: <... completed>
+step s2_commit: commit;
+step s3_check: select paths_ok(), pgcasbin.has_link('f2', 'e', model => 'iso') as f2_below_e;
+paths_ok|f2_below_e
+--------+----------
+t       |t         
+(1 row)
+
+
+starting permutation: s1_begin s1_move s2_begin s2_at_target s2_commit s1_commit s3_check
+step s1_begin: begin;
+step s1_move: update pgcasbin.rule_iso__g set role = 'e' where (member, role) = ('d', 'root');
+step s2_begin: begin;
+step s2_at_target: insert into pgcasbin.rule_iso__g (member, role) values ('e2', 'e');
+step s2_commit: commit;
+step s1_commit: commit;
+step s3_check: select paths_ok(), pgcasbin.has_link('f2', 'e', model => 'iso') as f2_below_e;
+paths_ok|f2_below_e
+--------+----------
+t       |f         
+(1 row)
+

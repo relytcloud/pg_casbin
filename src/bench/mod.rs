@@ -16,6 +16,14 @@
 //! The `drive_folder_list_*` benches list a page of a big folder with a matcher that reads the
 //! object inside a disjunction, where few or all of its entries are visible.
 //!
+//! The `drive_leafy_*`, `drive_deep_*` and `drive_deep_leafy_*` benches hint the folder tree leafy,
+//! deep, or both, and the `groups_*` benches compare users
+//! in a DAG of groups, plain and hinted leafy: adding a member, a check, a listing and a load.
+//!
+//! The `deep_tree_*` benches do writes, a check and a load on a deep and narrow folder tree, 500
+//! chains of 20 folders, with each
+//! declaration of its links: tree, leafy, deep, and leafy and deep.
+//!
 //! The `topk_*` benches time a top-k search filtered by enforce at 50%, 10%, 1% and 0.1% of
 //! the items readable.
 //!
@@ -26,6 +34,7 @@
 
 mod bulk;
 mod drive;
+mod groups;
 mod rbac;
 mod topk;
 

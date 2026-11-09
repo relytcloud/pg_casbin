@@ -329,6 +329,16 @@ impl Arm {
     }
 }
 
+/// Closure rows of a role call, as `Bound::closure_rows` gives them.
+pub(crate) struct ClosureRows {
+    /// FROM items, comma-separated.
+    pub from: String,
+    pub conds: String,
+    /// The columns of the member and of the role.
+    pub member: String,
+    pub role: String,
+}
+
 /// A model with the r and p definitions whose fields a matcher reads.
 pub(crate) struct Bound<'a> {
     pub model: &'a Model,
@@ -396,6 +406,148 @@ impl Bound<'_> {
             (Operand::R(i), Operand::P(j)) | (Operand::P(j), Operand::R(i)) => Some((f, g, i, j)),
             _ => None,
         }
+    }
+
+    /// The closure rows of role call `f` of role definition `g` (see `closure_row_filter`): FROM
+    /// items, their conditions, and the columns of the member and the role. A leafy role
+    /// definition's closure holds rows of roles only, which its members reach through their
+    /// anchors `{alias}_a` (see `Model::anchor_source`), one link deeper.
+    pub(crate) fn closure_rows(
+        &self,
+        f: &FnCallExpr,
+        g: Key<'g'>,
+        alias: &str,
+        omit: Option<usize>,
+    ) -> Result<ClosureRows, Error> {
+        if self.model.is_deep(g) {
+            return self.path_rows(f, g, alias, omit);
+        }
+        let closure_table = self.model.closure_table(g);
+        if !self.model.is_leafy(g) {
+            return Ok(ClosureRows {
+                from: format!("{closure_table} {alias}"),
+                conds: self.closure_row_filter(f, g, alias, omit)?,
+                member: format!("{alias}.member"),
+                role: format!("{alias}.role"),
+            });
+        }
+        let anchor = format!("{alias}_a");
+        let mut conds = vec![
+            format!("{alias}.member = {anchor}.anchor"),
+            format!(
+                "({anchor}.member = {anchor}.anchor or {alias}.depth < {max})",
+                max = self.model.max_hierarchy_level
+            ),
+        ];
+        if omit != Some(0) {
+            let member = f.args[0].deparse(self)?.into_text()?;
+            conds.push(format!("{anchor}.member = {member}"));
+        }
+        if omit != Some(1) {
+            let role = f.args[1].deparse(self)?.into_text()?;
+            conds.push(format!("{alias}.role = {role}"));
+        }
+        if f.args.len() == 3 {
+            let d = f.args[2].deparse(self)?.into_text()?;
+            let doms = match self.model.wildcard(g) {
+                Some(w) => format!("in ({d}, {})", w.quoted()),
+                None => format!("= {d}"),
+            };
+            conds.push(format!(
+                "({anchor}.member = {anchor}.anchor or {anchor}.dom {doms})"
+            ));
+            conds.push(format!("({alias}.depth = 0 or {alias}.dom {doms})"));
+        }
+        Ok(ClosureRows {
+            from: format!(
+                "{anchors} {anchor}, {closure_table} {alias}",
+                anchors = self.model.anchor_source(g)
+            ),
+            conds: format!("({})", conds.join(" and ")),
+            member: format!("{anchor}.member"),
+            role: format!("{alias}.role"),
+        })
+    }
+
+    /// `closure_rows` of deep tree `g`, from the paths `alias` (see [`crate::paths`]): a role of a
+    /// member is in its path, or with leafy, in the path of an anchor `{alias}_a` of it, within the
+    /// hierarchy limit. A value is its own role in every domain, as the closure's depth-0 rows.
+    fn path_rows(
+        &self,
+        f: &FnCallExpr,
+        g: Key<'g'>,
+        alias: &str,
+        omit: Option<usize>,
+    ) -> Result<ClosureRows, Error> {
+        let paths = self.model.path_table(g);
+        let member = (omit != Some(0))
+            .then(|| f.args[0].deparse(self).and_then(Sql::into_text))
+            .transpose()?;
+        let role = (omit != Some(1))
+            .then(|| f.args[1].deparse(self).and_then(Sql::into_text))
+            .transpose()?;
+        let dom = (f.args.len() == 3)
+            .then(|| f.args[2].deparse(self).and_then(Sql::into_text))
+            .transpose()?;
+        let leafy = self.model.is_leafy(g);
+        let anchor = format!("{alias}_a");
+        let mut conds = vec![];
+        if leafy {
+            conds.push(format!("{alias}.member = {anchor}.anchor"));
+        }
+        if let Some(m) = &member {
+            let holder = if leafy { &anchor } else { alias };
+            conds.push(format!("{holder}.member = {m}"));
+        }
+        if let Some(r) = &role {
+            conds.push(format!("{alias}.path @> array[{r}]"));
+            if leafy {
+                conds.push(format!(
+                    "({anchor}.member = {anchor}.anchor or array_position({alias}.path, {r}) <= {max})",
+                    max = self.model.max_hierarchy_level
+                ));
+            }
+        }
+        if let Some(d) = &dom {
+            if leafy {
+                conds.push(format!(
+                    "({anchor}.member = {anchor}.anchor or {anchor}.dom = {d})"
+                ));
+            }
+            conds.push(match &role {
+                Some(r) => format!("({alias}.dom in ({d}, '') or {alias}.member = {r})"),
+                None => format!("{alias}.dom in ({d}, '')"),
+            });
+        }
+        let path = if leafy {
+            format!(
+                "case when {anchor}.member = {anchor}.anchor then {alias}.path else {alias}.path[1:{max}] end",
+                max = self.model.max_hierarchy_level
+            )
+        } else {
+            format!("{alias}.path")
+        };
+        Ok(ClosureRows {
+            from: if leafy {
+                format!(
+                    "{anchors} {anchor}, {paths} {alias}",
+                    anchors = self.model.anchor_source(g)
+                )
+            } else {
+                format!("{paths} {alias}")
+            },
+            conds: if conds.is_empty() {
+                "true".to_owned()
+            } else {
+                format!("({})", conds.join(" and "))
+            },
+            member: if leafy {
+                format!("{anchor}.member")
+            } else {
+                format!("{alias}.member")
+            },
+            role: format!("unnest({path})"),
+        })
     }
 
     /// Role call `f` as conditions on the closure rows `alias` of its role definition `g`, whose
@@ -489,11 +641,9 @@ impl Bound<'_> {
                 .enumerate()
                 .any(|(k, a)| k != arg && self.reads(a, field))
             {
-                let mut arms = vec![listed(
-                    format!("c.{}", ["member", "role"][arg]),
-                    format!(", {} c", self.model.closure_table(g)),
-                    Some(self.closure_row_filter(f, g, "c", Some(arg))?),
-                )];
+                let rows = self.closure_rows(f, g, "c", Some(arg))?;
+                let value = if arg == 0 { rows.member } else { rows.role };
+                let mut arms = vec![listed(value, format!(", {}", rows.from), Some(rows.conds))];
                 // The closure holds reflexive rows for the rule fields of top-level calls only.
                 if !self
                     .p
@@ -640,27 +790,32 @@ impl Deparse for FnCallExpr {
                 });
             }
             let (member, role) = (text_arg(0)?, text_arg(1)?);
-            let dom = if arity == 3 { Some(text_arg(2)?) } else { None };
-            let closure_table = m.model.closure_table(g);
-            let dom_filter = match (dom, m.model.wildcard(g)) {
-                (Some(d), Some(w)) => format!(" and c.dom in ({d}, {})", w.quoted()),
-                (Some(d), None) => format!(" and c.dom = {d}"),
-                (None, _) => String::new(),
-            };
             let rule_bound =
                 |a: &Expr| !matches!(m.resolve(a), Some(Operand::R(_) | Operand::Lit(_)));
             // With the request side fixed, the rule column takes one of a few values: as an array,
             // they probe the rule indexes, where an IN join could scan every rule of the other fields.
             let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
-                (false, true) => format!(
-                    "({role} = any (array(select {member} union all select c.role from {closure_table} c where c.member = {member}{dom_filter})))"
-                ),
-                (true, false) => format!(
-                    "({member} = any (array(select {role} union all select c.member from {closure_table} c where c.role = {role}{dom_filter})))"
-                ),
-                _ => format!(
-                    "({member} = {role} or exists (select 1 from {closure_table} c where c.member = {member} and c.role = {role}{dom_filter}))"
-                ),
+                (false, true) => {
+                    let c = m.closure_rows(self, g, "c", Some(1))?;
+                    format!(
+                        "({role} = any (array(select {member} union all select {} from {} where {})))",
+                        c.role, c.from, c.conds
+                    )
+                }
+                (true, false) => {
+                    let c = m.closure_rows(self, g, "c", Some(0))?;
+                    format!(
+                        "({member} = any (array(select {role} union all select {} from {} where {})))",
+                        c.member, c.from, c.conds
+                    )
+                }
+                _ => {
+                    let c = m.closure_rows(self, g, "c", None)?;
+                    format!(
+                        "({member} = {role} or exists (select 1 from {} where {}))",
+                        c.from, c.conds
+                    )
+                }
             };
             return Ok(Sql::new(sql, Ty::Bool));
         }
@@ -920,8 +1075,9 @@ impl Model {
                     if varying_rindex_bitmap.checked_shr(i as u32).unwrap_or(0) & 1 == 1 =>
                 {
                     let alias = format!("c{}", joins.len() + 1);
-                    joins.push(format!(", {} {alias}", self.closure_table(g)));
-                    bound.closure_row_filter(f, g, &alias, None)
+                    let rows = bound.closure_rows(f, g, &alias, None)?;
+                    joins.push(format!(", {}", rows.from));
+                    Ok(rows.conds)
                 }
                 _ => term.deparse(&bound)?.into_bool(),
             })

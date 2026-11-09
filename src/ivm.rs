@@ -136,12 +136,25 @@ pub(crate) fn refresh(
         match tables.filter(|_| !rebuild) {
             Some(tables) => {
                 let changes = changed.expect("transition tables come with changes");
+                if c.is_deep(gtype) {
+                    let update = c.ivm_plan(client, "paths", gtype, tables, &[], || {
+                        c.path_update_stmt(gtype, tables, changes.new_rows)
+                    })?;
+                    client.update(&*update, None, &[])?;
+                    continue;
+                }
                 let tree = c.is_tree(gtype);
+                if c.is_leafy(gtype) {
+                    add_new_roles(client, &c, gtype, changes)?;
+                }
                 if !(tree && update_tree_link(client, &c, gtype, changes)?) {
                     let update = c.ivm_plan(client, "update", gtype, tables, &[], || {
                         c.closure_update_stmt(gtype, tables, inserted_only)
                     })?;
                     client.update(&*update, None, &[])?;
+                }
+                if c.is_leafy(gtype) {
+                    drop_old_roles(client, &c, gtype, changes)?;
                 }
             }
             None => {
@@ -174,7 +187,11 @@ pub(crate) fn refresh(
             if let Some(new_rows) = changes.new_rows {
                 let insert =
                     c.ivm_plan(client, &kind("reflexive"), gtype, &[new_rows], &[], || {
-                        c.reflexive_insert_stmt(gtype, &values_query(new_rows))
+                        if c.is_deep(gtype) {
+                            c.path_reflexive_insert_stmt(gtype, &values_query(new_rows))
+                        } else {
+                            c.reflexive_insert_stmt(gtype, &values_query(new_rows))
+                        }
                     })?;
                 client.update(&*insert, None, &[])?;
             }
@@ -183,8 +200,11 @@ pub(crate) fn refresh(
             let fixed_snapshot =
                 unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
             if let Some(old_rows) = changes.old_rows.filter(|_| !fixed_snapshot) {
-                let [lock, delete] =
-                    c.reflexive_delete_stmts(gtype, &values_query(old_rows), &columns);
+                let [lock, delete] = if c.is_deep(gtype) {
+                    c.path_reflexive_delete_stmts(gtype, &values_query(old_rows))
+                } else {
+                    c.reflexive_delete_stmts(gtype, &values_query(old_rows), &columns)
+                };
                 for (what, sql) in [("reflexive lock", lock), ("reflexive delete", delete)] {
                     let plan = c.ivm_plan(client, &kind(what), gtype, &[old_rows], &[], || sql)?;
                     client.update(&*plan, None, &[])?;
@@ -264,6 +284,67 @@ fn update_tree_link(
         }
     }
     Ok(true)
+}
+
+/// Adds the rows of the roles that just got their first member in leafy `gtype`, before the closure
+/// update, which reads them for the members reaching those roles: a role reaches the roles it
+/// links to and what they reach, whose rows they have had as roles before. A role whose links the
+/// statement changed is then recomputed with the other members it changed.
+fn add_new_roles(
+    client: &mut SpiClient,
+    c: &Model,
+    gtype: Key<'g'>,
+    changes: Changes,
+) -> Result<(), Error> {
+    let Some(new_rows) = changes.new_rows else {
+        return Ok(());
+    };
+    let rows = c.ivm_plan(client, "new roles", gtype, &[new_rows], &[], || {
+        c.new_role_rows_stmt(gtype, new_rows)
+    })?;
+    client.update(&*rows, None, &[])?;
+    let own = c.ivm_plan(client, "new roles self", gtype, &[new_rows], &[], || {
+        c.reflexive_insert_stmt(gtype, &format!("SELECT t.role FROM {new_rows} t"))
+    })?;
+    client.update(&*own, None, &[])?;
+    Ok(())
+}
+
+/// Drops the rows of the roles that lost their last member in leafy `gtype`, after the closure
+/// update, and their depth-0 rows unless a rule holds the value.
+fn drop_old_roles(
+    client: &mut SpiClient,
+    c: &Model,
+    gtype: Key<'g'>,
+    changes: Changes,
+) -> Result<(), Error> {
+    let Some(old_rows) = changes.old_rows else {
+        return Ok(());
+    };
+    let rows = c.ivm_plan(client, "old roles", gtype, &[old_rows], &[], || {
+        let links = c.rule_table(gtype);
+        format!(
+            "DELETE FROM {closure_table} c USING (
+                SELECT DISTINCT t.role FROM {old_rows} t
+                WHERE NOT EXISTS (SELECT 1 FROM {links} l WHERE l.role = t.role)
+            ) r
+            WHERE c.member = r.role AND c.depth > 0",
+            closure_table = c.closure_table(gtype)
+        )
+    })?;
+    client.update(&*rows, None, &[])?;
+    // As for reflexive rows (see `refresh`).
+    let fixed_snapshot = unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
+    if !fixed_snapshot {
+        let columns = c.reflexive_columns(gtype);
+        let [lock, delete] =
+            c.reflexive_delete_stmts(gtype, &format!("SELECT t.role FROM {old_rows} t"), &columns);
+        for (what, sql) in [("old roles lock", lock), ("old roles self", delete)] {
+            let plan = c.ivm_plan(client, what, gtype, &[old_rows], &[], || sql)?;
+            client.update(&*plan, None, &[])?;
+        }
+    }
+    Ok(())
 }
 
 /// Closure updates touching more nodes than this lock the whole role definition instead.
@@ -447,6 +528,7 @@ impl Model {
             self.rule_table(gtype),
         ]
         .into_iter()
+        .chain(self.is_deep(gtype).then(|| self.path_table(gtype)))
         .chain(
             self.reflexive_columns(gtype)
                 .into_iter()
@@ -457,7 +539,8 @@ impl Model {
     }
 
     /// Creates the model's materialized tables, as (table, statement): per role definition, its
-    /// closure and its lockable nodes, and the subject levels of a subjectPriority model.
+    /// closure, its lockable nodes and the paths of a deep tree, and the subject levels of a
+    /// subjectPriority model.
     pub fn create_materialized_table_stmt_iter(&self) -> impl Iterator<Item = (String, String)> {
         gen move {
             for (gtype, role) in self.role_types() {
@@ -503,6 +586,9 @@ impl Model {
                     )"
                     ),
                 );
+                if self.is_deep(gtype) {
+                    yield (self.path_table(gtype), self.create_path_table_stmt(gtype));
+                }
             }
             if self.effects.contains(&Effect::SubjectPriority) {
                 let has_domain = self
@@ -532,6 +618,13 @@ impl Model {
     /// Statements that recompute the whole closure of role definition `gtype`.
     pub fn closure_rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
         gen move {
+            // A deep tree keeps paths in place of closure rows.
+            if self.is_deep(gtype) {
+                for stmt in self.path_rebuild_stmt_iter(gtype) {
+                    yield stmt;
+                }
+                return;
+            }
             let closure_table = self.closure_table(gtype);
             let paths = self.closure_paths_cte(gtype);
             let (insert_columns, insert_values) =
@@ -545,10 +638,25 @@ impl Model {
                 WHERE member <> role
                 GROUP BY dom, member, role"
             );
-            if let Some(values_query) = self.reflexive_values_query(gtype) {
+            if let Some(values_query) = self.self_values_query(gtype) {
                 yield self.reflexive_insert_stmt(gtype, &values_query);
             }
         }
+    }
+
+    /// The values role definition `gtype` keeps depth-0 closure rows for: those of
+    /// `reflexive_values_query`, and if it is leafy, every role, which its members reach the
+    /// closure rows of through their anchors (see `Model::anchor_source`).
+    pub fn self_values_query(&self, gtype: Key<'g'>) -> Option<String> {
+        let reflexive = self.reflexive_values_query(gtype);
+        if !self.is_leafy(gtype) {
+            return reflexive;
+        }
+        let roles = format!("SELECT role FROM {}", self.rule_table(gtype));
+        Some(format!(
+            "{} UNION {roles}",
+            reflexive.unwrap_or_else(|| "SELECT ''".to_owned())
+        ))
     }
 
     /// The values of role definition `gtype`'s reflexive columns in all rules, and '', the value
@@ -600,6 +708,12 @@ impl Model {
             "{closure_dom} = '' AND c.depth = 0 AND c.member <> '' AND c.member IN ({values_query})",
             closure_dom = self.dom_column(gtype, "c")
         );
+        let roles_held = self.is_leafy(gtype).then(|| {
+            format!(
+                " AND NOT EXISTS (SELECT 1 FROM {links} l WHERE l.role = c.member)",
+                links = self.rule_table(gtype)
+            )
+        });
         let held = columns
             .iter()
             .map(|&(p, j)| {
@@ -609,11 +723,53 @@ impl Model {
                     column = self.field_columns(p)[j]
                 )
             })
+            .chain(roles_held)
             .join("");
         [
             format!("SELECT 1 FROM {closure_table} c WHERE {rows} ORDER BY c.member FOR UPDATE"),
             format!("DELETE FROM {closure_table} c WHERE {rows}{held}"),
         ]
+    }
+
+    /// Inserts the rows of the roles of `new_rows` of leafy `gtype` that have none: each just got
+    /// its first member, or is a root. A role reaches the roles it links to, and what those reach.
+    fn new_role_rows_stmt(&self, gtype: Key<'g'>, new_rows: &str) -> String {
+        let links = self.rule_table(gtype);
+        let closure_table = self.closure_table(gtype);
+        let (link_dom, closure_dom) = (self.dom_column(gtype, "l"), self.dom_column(gtype, "c"));
+        let (step, dom) = match self.wildcard(gtype).map(Quote::quoted) {
+            Some(w) => (
+                format!("({closure_dom} = {link_dom} OR {closure_dom} = {w} OR {link_dom} = {w})"),
+                format!("CASE WHEN {link_dom} = {w} THEN {closure_dom} ELSE {link_dom} END"),
+            ),
+            None => (format!("{closure_dom} = {link_dom}"), link_dom.clone()),
+        };
+        let not_self = if self.is_tree(gtype) {
+            ""
+        } else {
+            " WHERE member <> role"
+        };
+        let (insert_columns, insert_values) =
+            self.closure_insert_row(gtype, "member, role, min(depth)", "dom");
+        format!(
+            "WITH roles AS (
+                SELECT DISTINCT t.role FROM {new_rows} t
+                WHERE NOT EXISTS (SELECT 1 FROM {closure_table} c WHERE c.member = t.role AND c.depth > 0)
+            )
+            INSERT INTO {closure_table} ({insert_columns})
+            SELECT {insert_values} FROM (
+                SELECT r.role AS member, l.role, {link_dom} AS dom, 1 AS depth
+                FROM roles r, {links} l WHERE l.member = r.role AND l.member <> l.role
+                UNION ALL
+                SELECT r.role, c.role, {dom}, 1 + c.depth
+                FROM roles r, {links} l, {closure_table} c
+                WHERE l.member = r.role AND l.member <> l.role AND c.member = l.role
+                AND c.depth > 0 AND {step} AND 1 + c.depth <= {max}
+            ) derived{not_self}
+            GROUP BY dom, member, role
+            ON CONFLICT DO NOTHING",
+            max = self.max_hierarchy_level
+        )
     }
 
     /// Deletes (or, with `insert`, inserts) the closure rows of tree `gtype` that the one link of
@@ -623,17 +779,41 @@ impl Model {
     fn tree_link_stmt(&self, gtype: Key<'g'>, rows: &str, insert: bool) -> String {
         let closure_table = self.closure_table(gtype);
         let (link_dom, closure_dom) = (self.dom_column(gtype, "t"), self.dom_column(gtype, "c"));
+        // A leafy tree's closure holds rows of roles only: a member that is no role has none, and
+        // the link's role, which may have just become one, reaches its roles through its own link.
+        let (member_has_rows, role_rows) = if self.is_leafy(gtype) {
+            let links = self.rule_table(gtype);
+            let parent_dom = self.dom_column(gtype, "l");
+            (
+                format!(" WHERE EXISTS (SELECT 1 FROM {links} r WHERE r.role = t.member)"),
+                format!(
+                    "SELECT l.role, 1 FROM {links} l
+                    WHERE l.member = t.role AND {parent_dom} = {link_dom} AND l.member <> l.role
+                    UNION ALL
+                    SELECT c.role, 1 + c.depth FROM {links} l, {closure_table} c
+                    WHERE l.member = t.role AND {parent_dom} = {link_dom} AND l.member <> l.role
+                    AND c.member = l.role AND {closure_dom} = {link_dom} AND c.depth > 0"
+                ),
+            )
+        } else {
+            (
+                String::new(),
+                format!(
+                    "SELECT c.role, c.depth FROM {closure_table} c
+                    WHERE c.member = t.role AND {closure_dom} = {link_dom} AND c.depth > 0"
+                ),
+            )
+        };
         let pairs = format!(
             "{rows} t, LATERAL (
-                SELECT t.member, 0
+                SELECT t.member, 0{member_has_rows}
                 UNION ALL
                 SELECT c.member, c.depth FROM {closure_table} c
                 WHERE c.role = t.member AND {closure_dom} = {link_dom} AND c.depth > 0
             ) below(member, depth), LATERAL (
                 SELECT t.role, 0
                 UNION ALL
-                SELECT c.role, c.depth FROM {closure_table} c
-                WHERE c.member = t.role AND {closure_dom} = {link_dom} AND c.depth > 0
+                {role_rows}
             ) above(role, depth)"
         );
         if insert {
@@ -715,6 +895,12 @@ impl Model {
         // Not top-level IN, which the planner would turn into joins on estimates that are poor for
         // transition tables; these stay hashed subplans.
         let in_affected = "((paths.role, paths.target) IN (SELECT member, dom FROM affected))";
+        // A leafy definition's closure holds rows of roles only.
+        let roles_only = if self.is_leafy(gtype) {
+            format!(" WHERE EXISTS (SELECT 1 FROM {role_table} r WHERE r.role = start.member)")
+        } else {
+            String::new()
+        };
         // A tree keeps a member reaching itself, which its closure's check rejects as a cycle.
         let not_self = if self.is_tree(gtype) {
             ""
@@ -744,7 +930,7 @@ impl Model {
         format!(
             "WITH RECURSIVE {affected}, paths(member, role, target, dom, depth) AS (
                 SELECT start.member, links.role, start.dom, {start_dom}, 1
-                FROM affected start, {start_links}
+                FROM affected start, {start_links}{roles_only}
                 UNION
                 SELECT paths.member, links.role, paths.target, {walk_dom}, paths.depth + 1
                 FROM paths, {walk_links}
@@ -815,7 +1001,11 @@ impl Model {
         skip_locked: bool,
     ) -> String {
         let role_table = self.rule_table(gtype);
-        let affected = self.affected_ctes(gtype, transition_tables);
+        let affected = if self.is_deep(gtype) {
+            self.path_affected_ctes(gtype, transition_tables)
+        } else {
+            self.affected_ctes(gtype, transition_tables)
+        };
         let node_table = self.node_table(gtype);
         let node_dom = self.dom_column(gtype, "n");
         let node_columns = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
@@ -831,6 +1021,28 @@ impl Model {
         };
         // Each node row is locked by a LATERAL lookup the planner cannot turn into a join on its
         // poor estimate of `nodes`, in the order of the sorted nodes.
+        // A leafy definition's role gains or loses its rows, in every domain, with its first or last
+        // member, from the rows of the roles it links to. Updates changing the links of a node, or
+        // the links to it, lock it in domain '' too, and the roles it links to as reused.
+        let changed_roles = if self.is_leafy(gtype) {
+            let role_table = self.rule_table(gtype);
+            let link_dom = self.dom_column(gtype, "l");
+            transition_tables
+                .iter()
+                .map(|table| {
+                    format!(
+                        " UNION SELECT '', t.member, true FROM {table} t
+                        UNION SELECT '', t.role, true FROM {table} t
+                        UNION SELECT l.dom, l.role, false FROM {table} t, LATERAL (
+                            SELECT {link_dom} AS dom, l.role FROM {role_table} l
+                            WHERE l.member = t.role AND l.member <> l.role OFFSET 0
+                        ) l"
+                    )
+                })
+                .join("")
+        } else {
+            String::new()
+        };
         let lock_nodes = |rewritten: &str, strength: &str| {
             format!(
                 "SELECT 1 FROM (
@@ -849,8 +1061,8 @@ impl Model {
             lock_nodes("false", "KEY SHARE"),
         );
         format!(
-            "WITH {affected}, nodes(dom, member, rewritten) AS MATERIALIZED (
-                SELECT dom, member, true FROM affected
+            "WITH RECURSIVE {affected}, nodes(dom, member, rewritten) AS MATERIALIZED (
+                SELECT dom, member, true FROM affected{changed_roles}
                 UNION
                 SELECT affected.dom, l.role, false FROM affected, LATERAL (
                     SELECT l.role FROM {role_table} l
@@ -903,10 +1115,15 @@ impl Model {
         let max_depth = self.max_hierarchy_level;
         let (link_matches, next_dom) = self.path_step(gtype, "links.dom");
         let link_dom = self.dom_column(gtype, "l");
+        let roles_only = if self.is_leafy(gtype) {
+            format!(" AND EXISTS (SELECT 1 FROM {role_table} r WHERE r.role = l.member)")
+        } else {
+            String::new()
+        };
         format!(
             "paths(member, role, dom, depth) AS (
                 SELECT l.member, l.role, {link_dom}, 1
-                FROM {role_table} l WHERE l.member <> l.role
+                FROM {role_table} l WHERE l.member <> l.role{roles_only}
                 UNION
                 SELECT paths.member, links.role, {next_dom}, paths.depth + 1
                 FROM paths, LATERAL (

@@ -34,6 +34,33 @@ impl Model {
         format!("{EXTSCHEMA}._role_closure_{}__{gtype}", self.name)
     }
 
+    /// The anchors of leafy role definition `gtype`'s members, as a FROM item with columns member,
+    /// anchor and, with a domain, dom: each link from a member to its role, and the closure's
+    /// depth-0 rows, which every role and every value of a reflexive column has. A member reaches
+    /// what its anchors reach in the closure, which holds rows of roles only. The planner joins the
+    /// union as its two tables, by index on either side.
+    pub fn anchor_source(&self, gtype: Key<'g'>) -> String {
+        let (link_dom, self_dom) = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+            (", l.dom", ", s.dom")
+        } else {
+            ("", "")
+        };
+        let links = self.rule_table(gtype);
+        // A deep tree's nodes reach their own paths.
+        if self.is_deep(gtype) {
+            return format!(
+                "(SELECT l.member, l.role AS anchor{link_dom} FROM {links} l WHERE l.member <> l.role
+                UNION ALL SELECT s.member, s.member{self_dom} FROM {paths} s)",
+                paths = self.path_table(gtype)
+            );
+        }
+        format!(
+            "(SELECT l.member, l.role AS anchor{link_dom} FROM {links} l WHERE l.member <> l.role
+            UNION ALL SELECT s.member, s.role{self_dom} FROM {closure} s WHERE s.depth = 0)",
+            closure = self.closure_table(gtype)
+        )
+    }
+
     /// `pgcasbin._role_node_{name}__{gtype}`, the lockable nodes of one role definition.
     #[inline]
     pub fn node_table(&self, gtype: Key<'g'>) -> String {
@@ -116,8 +143,12 @@ impl Model {
                 .map(|(_, stmt)| stmt),
         )
         .chain(self.role_types().filter_map(|(gtype, _)| {
-            let values_query = self.reflexive_values_query(gtype)?;
-            Some(self.reflexive_insert_stmt(gtype, &values_query))
+            let values_query = self.self_values_query(gtype)?;
+            Some(if self.is_deep(gtype) {
+                self.path_reflexive_insert_stmt(gtype, &values_query)
+            } else {
+                self.reflexive_insert_stmt(gtype, &values_query)
+            })
         }))
     }
 
@@ -198,8 +229,8 @@ impl Model {
     /// `<table>_casbin<n>` so that refresh_model can tell them from the user's.
     pub fn create_suggested_index_stmt_iter(&self) -> impl Iterator<Item = String> {
         // Matchers comparing the same fields need the same indexes. Rule tables of role
-        // definitions need none: closure maintenance looks links up by member, the leading column
-        // of their primary key.
+        // definitions need none but for leafy ones: closure maintenance looks links up by member,
+        // the leading column of their primary key.
         let policy_indexes = self.matchers.iter().flat_map(|m| self.policy_index_iter(m));
         // Closure tables are keyed by member; checks also look members up by role.
         let closure_indexes = self.role_types().flat_map(|(gtype, role)| {
@@ -214,21 +245,50 @@ impl Model {
                 (closure_table, Suggested::Statistics, columns.to_owned()),
             ]
         });
-        policy_indexes.chain(closure_indexes).unique().scan(
-            HashMap::new(),
-            |counts, (table, kind, columns)| {
+        // Members of a leafy definition reach its closure through their links, which reverse
+        // lookups find by role, as path updates find children. Paths are found by the nodes they
+        // hold.
+        let anchor_indexes = self
+            .role_types()
+            .filter(|&(gtype, _)| self.is_leafy(gtype) || self.is_deep(gtype))
+            .map(|(gtype, role)| {
+                let columns = if role.has_domain() {
+                    "role, dom"
+                } else {
+                    "role"
+                };
+                (self.rule_table(gtype), Suggested::Index, columns.to_owned())
+            });
+        let path_indexes = self
+            .role_types()
+            .filter(|&(gtype, _)| self.is_deep(gtype))
+            .map(|(gtype, _)| {
+                (
+                    self.path_table(gtype),
+                    Suggested::GinIndex,
+                    "path".to_owned(),
+                )
+            });
+        policy_indexes
+            .chain(closure_indexes)
+            .chain(anchor_indexes)
+            .chain(path_indexes)
+            .unique()
+            .scan(HashMap::new(), |counts, (table, kind, columns)| {
                 let n = counts.entry(table.clone()).or_insert(0);
                 *n += 1;
                 let (schema, relation) = table.split_once('.').expect("qualified name");
                 let name = format!("{relation}{SUGGESTED_SUFFIX}{n}");
                 Some(match kind {
                     Suggested::Index => format!("CREATE INDEX {name} ON {table} ({columns})"),
+                    Suggested::GinIndex => {
+                        format!("CREATE INDEX {name} ON {table} USING gin ({columns})")
+                    }
                     Suggested::Statistics => {
                         format!("CREATE STATISTICS {schema}.{name} ON {columns} FROM {table}")
                     }
                 })
-            },
-        )
+            })
     }
 
     /// Indexes and statistics on the rules of the policy definition `m` reads, over the columns it
@@ -301,7 +361,7 @@ impl Model {
     /// older pg_casbin cannot be loaded, yet must stay droppable. `rule_{name}__` starts no other
     /// model's names, as model names have no `__`.
     pub fn tables_query(model: &str, column: &str) -> String {
-        let name_filters = ["rule", "_role_closure", "_role_node"]
+        let name_filters = ["rule", "_role_closure", "_role_node", "_role_path"]
             .map(|t| {
                 let prefix = format!("{t}_{model}__").quoted();
                 format!("pg_catalog.starts_with(relname, {prefix})")
@@ -337,15 +397,34 @@ impl Model {
         format!("CREATE OR REPLACE VIEW {EXTSCHEMA}.rule AS {rule_selects}")
     }
 
-    /// Whether member $1 reaches role $2 through role definition `gtype` in domain $3 or $4.
+    /// Whether member $1 reaches role $2 through role definition `gtype` in domain $3 or $4: by
+    /// at least one link, so not by the closure's depth-0 rows alone.
     pub fn has_link_query(&self, gtype: Key<'g'>) -> String {
+        if self.is_deep(gtype) {
+            return self.path_has_link_query(gtype);
+        }
         let closure_table = self.closure_table(gtype);
         let closure_dom = self.dom_column(gtype, "c");
+        if !self.is_leafy(gtype) {
+            return format!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM {closure_table} c
+                    WHERE c.member = $1 AND c.role = $2 AND {closure_dom} IN ($3, $4)
+                )"
+            );
+        }
+        // Through an anchor: its own link, then a role's rows, its depth-0 one included.
+        let anchor_dom = self.dom_column(gtype, "a");
         format!(
             "SELECT EXISTS (
-                SELECT 1 FROM {closure_table} c
-                WHERE c.member = $1 AND c.role = $2 AND {closure_dom} IN ($3, $4)
-            )"
+                SELECT 1 FROM {anchors} a, {closure_table} c
+                WHERE a.member = $1 AND c.member = a.anchor AND c.role = $2
+                AND CASE WHEN a.member = a.anchor THEN c.depth > 0 AND {closure_dom} IN ($3, $4)
+                    ELSE {anchor_dom} IN ($3, $4) AND (c.depth = 0 OR {closure_dom} IN ($3, $4))
+                        AND c.depth < {max} END
+            )",
+            anchors = self.anchor_source(gtype),
+            max = self.max_hierarchy_level
         )
     }
 }
@@ -412,5 +491,7 @@ impl Bound<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Suggested {
     Index,
+    /// A GIN index, for the paths of a deep tree.
+    GinIndex,
     Statistics,
 }

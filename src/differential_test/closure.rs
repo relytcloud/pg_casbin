@@ -62,12 +62,20 @@ mod tests {
     /// concrete domain in that domain.
     #[pg_test]
     fn wildcard_links_lead_to_new_links_of_a_domain() {
-        setup_with("wild", RBAC_DOM, "g, a1, a3, *", Some("*"));
-        Spi::run("insert into pgcasbin.rule_wild__g values (default, 'a3', 'a4', 'd2')").unwrap();
-        assert!(bools(
-            "select pgcasbin.has_link('a1', 'a4', 'd2', model => 'wild')"
-        ));
-        assert_closure_matches_rebuild("wild", "a link below a wildcard one");
+        for (model, conf) in [
+            ("wild", RBAC_DOM.to_owned()),
+            ("wild_leafy", leafy_conf(RBAC_DOM)),
+        ] {
+            setup_with(model, &conf, "g, a1, a3, *", Some("*"));
+            Spi::run(&format!(
+                "insert into pgcasbin.rule_{model}__g values (default, 'a3', 'a4', 'd2')"
+            ))
+            .unwrap();
+            assert!(pg_enforce_has_link(model, "a1", "a4", "d2"));
+            assert!(pg_enforce_has_link(model, "a1", "a3", "d1"));
+            assert!(!pg_enforce_has_link(model, "a4", "a1", "d2"));
+            assert_closure_matches_rebuild(model, "a link below a wildcard one");
+        }
     }
 
     /// Rows of the closure tables of model `model` inserted, updated and deleted by this
@@ -150,9 +158,19 @@ mod tests {
     /// limit.
     #[pg_test]
     fn closure_is_maintained_incrementally() {
-        for (model, level, wildcard) in [("ivm", 3, "'*'"), ("ivm_plain", 10, "null")] {
+        for (model, level, wildcard, leafy) in [
+            ("ivm", 3, "'*'", false),
+            ("ivm_plain", 10, "null", false),
+            ("ivm_leafy", 3, "'*'", true),
+            ("ivm_leafy_plain", 10, "null", true),
+        ] {
+            let conf = if leafy {
+                leafy_conf(RBAC_DOM)
+            } else {
+                RBAC_DOM.to_owned()
+            };
             Spi::run(&format!(
-                "select pgcasbin.create_model($c${RBAC_DOM}$c$, '{model}', {level}, {wildcard})"
+                "select pgcasbin.create_model($c${conf}$c$, '{model}', {level}, {wildcard})"
             ))
             .unwrap();
             let mut seed: u64 = 7;
@@ -264,33 +282,37 @@ mod tests {
     /// no cycle, whether a statement writes one link or many.
     #[pg_test]
     fn tree_links_are_checked() {
-        let conf = RBAC_DOM.replace(
-            "g = _, _, _\n",
-            "g = _, _, _\n#[pg_casbin.constraints] tree\n",
-        );
-        setup_with("tlinks", &conf, "g, a, b, d1\ng, b, c, d1", Some("*"));
-        let insert = |values: &str| {
-            try_sql(&format!(
-                "insert into pgcasbin.rule_tlinks__g (member, role, dom) values {values}"
-            ))
-        };
-        assert!(insert("('a', 'c', 'd1')").contains("rule_tlinks__g_unique_parent"));
-        assert_eq!(insert("('a', 'c', 'd2')"), "ok");
-        assert!(insert("('x', 'y', '*')").contains("\"no_wildcard\""));
-        let cycle = "\"acyclic\"";
-        let closing = insert("('c', 'a', 'd1')");
-        assert!(closing.contains(cycle), "{closing}");
-        assert!(insert("('z', 'z', 'd1')").contains(cycle));
-        assert!(insert("('p', 'q', 'd1'), ('q', 'p', 'd1')").contains(cycle));
-        assert!(
-            try_sql(
-                "update pgcasbin.rule_tlinks__g set role = 'a' where member = 'b' and dom = 'd1'"
-            )
-            .contains(cycle)
-        );
-        assert_eq!(insert("('c', 'r', 'd1'), ('r', 's', 'd1')"), "ok");
-        assert!(pg_enforce_has_link("tlinks", "a", "s", "d1"));
-        assert_closure_matches_rebuild("tlinks", "checked links");
+        for (model, hints) in [("tlinks", ""), ("tlinks_deep", "#[pg_casbin.hints] deep\n")] {
+            let conf = RBAC_DOM.replace(
+                "g = _, _, _\n",
+                &format!("g = _, _, _\n#[pg_casbin.constraints] tree\n{hints}"),
+            );
+            setup_with(model, &conf, "g, a, b, d1\ng, b, c, d1", Some("*"));
+            let insert = |values: &str| {
+                try_sql(&format!(
+                    "insert into pgcasbin.rule_{model}__g (member, role, dom) values {values}"
+                ))
+            };
+            assert!(insert("('a', 'c', 'd1')").contains(&format!("rule_{model}__g_unique_parent")));
+            assert_eq!(insert("('a', 'c', 'd2')"), "ok");
+            assert!(insert("('x', 'y', '*')").contains("\"no_wildcard\""));
+            let cycle = "\"acyclic\"";
+            let closing = insert("('c', 'a', 'd1')");
+            assert!(closing.contains(cycle), "{model}: {closing}");
+            assert!(insert("('z', 'z', 'd1')").contains(cycle));
+            assert!(insert("('p', 'q', 'd1'), ('q', 'p', 'd1')").contains(cycle));
+            assert!(
+                try_sql(&format!(
+                    "update pgcasbin.rule_{model}__g set role = 'a' where member = 'b' and dom = 'd1'"
+                ))
+                .contains(cycle)
+            );
+            assert_eq!(insert("('c', 'r', 'd1'), ('r', 's', 'd1')"), "ok");
+            assert!(pg_enforce_has_link(model, "a", "s", "d1"));
+            assert!(!pg_enforce_has_link(model, "s", "a", "d1"));
+            assert!(!pg_enforce_has_link(model, "a", "s", "d2"));
+            assert_closure_matches_rebuild(model, "checked links");
+        }
     }
 
     fn pg_enforce_has_link(model: &str, member: &str, role: &str, dom: &str) -> bool {
@@ -303,14 +325,32 @@ mod tests {
     /// statements of several links; moves into a member's own subtree are rejected.
     #[pg_test]
     fn closure_of_a_declared_tree_is_maintained_incrementally() {
-        for (model, gtype, dom, level) in [("dtree", "g2", "", 64), ("dtree_dom", "g", ", 'd1'", 4)]
-        {
+        let mut reached = std::collections::HashMap::new();
+        for (model, gtype, dom, level, leafy, deep) in [
+            ("dtree", "g2", "", 64, false, false),
+            ("dtree_dom", "g", ", 'd1'", 4, false, false),
+            ("dtree_leafy", "g2", "", 64, true, false),
+            ("dtree_dom_leafy", "g", ", 'd1'", 4, true, false),
+            ("dtree_deep", "g2", "", 64, false, true),
+            ("dtree_dom_deep", "g", ", 'd1'", 4, false, true),
+            ("dtree_deep_leafy", "g2", "", 64, true, true),
+            ("dtree_dom_deep_leafy", "g", ", 'd1'", 4, true, true),
+        ] {
+            let deep = if deep {
+                "#[pg_casbin.hints] deep\n"
+            } else {
+                ""
+            };
             let conf = RBAC_DOM
-                .replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.constraints] tree\n")
+                .replace(
+                    "g2 = _, _\n",
+                    &format!("g2 = _, _\n#[pg_casbin.constraints] tree\n{deep}"),
+                )
                 .replace(
                     "g = _, _, _\n",
-                    "g = _, _, _\n#[pg_casbin.constraints] tree\n",
+                    &format!("g = _, _, _\n#[pg_casbin.constraints] tree\n{deep}"),
                 );
+            let conf = if leafy { leafy_conf(&conf) } else { conf };
             let columns = if dom.is_empty() {
                 "member, role"
             } else {
@@ -350,6 +390,21 @@ mod tests {
                     "{model} step {step}: {sql}: {outcome}"
                 );
                 assert_closure_matches_rebuild(model, &format!("step {step}: {sql}"));
+            }
+            // Every variant replays the same changes: each must link the same nodes as the plain
+            // tree of its role definition.
+            let links = texts(&format!(
+                "select coalesce(string_agg(a.n || '>' || b.n, ' ' order by a.n, b.n), '')
+                 from (select 'n' || k n from generate_series(0, 99) k) a,
+                      (select 'n' || k n from generate_series(0, 99) k) b
+                 where a.n <> b.n
+                 and pgcasbin.has_link(a.n, b.n, 'd1', gtype => '{gtype}', model => '{model}')"
+            ));
+            match reached.get(gtype) {
+                Some(plain) => assert_eq!(&links, plain, "{model} links other nodes"),
+                None => {
+                    reached.insert(gtype, links);
+                }
             }
         }
     }
