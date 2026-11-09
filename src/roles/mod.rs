@@ -12,15 +12,51 @@ mod levels;
 mod lock;
 mod paths;
 
+use crate::EXTSCHEMA;
 use crate::Error;
-use crate::model::{Effect, Key, Model, PType, RoleDefinition};
-use itertools::Itertools;
+use crate::model::{Effect, Key, Model, PType};
+use itertools::{Either, Itertools};
 use lock::IvmMode;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 use std::cell::Cell;
 use std::rc::Rc;
+
+/// The tables derived from a model's role links, named `{prefix}_{model}__{gtype}`, or
+/// `{prefix}_{model}` for subject levels.
+#[derive(Clone, Copy)]
+pub enum DerivedTable {
+    Closure,
+    Node,
+    Path,
+    SubjectLevel,
+}
+
+impl DerivedTable {
+    /// The ones kept per role definition.
+    pub const PER_ROLE_DEFINITION: [Self; 3] = [Self::Closure, Self::Node, Self::Path];
+
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Closure => "_role_closure",
+            Self::Node => "_role_node",
+            Self::Path => "_role_path",
+            Self::SubjectLevel => "_subject_level",
+        }
+    }
+}
+
+impl Model {
+    /// `pgcasbin.{prefix}_{name}__{gtype}`, derived table `table` of role definition `gtype`.
+    fn derived_table(&self, table: DerivedTable, gtype: Key<'g'>) -> String {
+        format!(
+            "{EXTSCHEMA}.{prefix}_{name}__{gtype}",
+            prefix = table.prefix(),
+            name = self.name
+        )
+    }
+}
 
 /// `pgcasbin.cache_ivm_plans`: whether maintenance statements are prepared once per session.
 static CACHE_IVM_PLANS: GucSetting<bool> = GucSetting::<bool>::new(false);
@@ -89,7 +125,7 @@ fn rule_changed<'a>(
         )
     };
     let truncated = Changes {
-        ptypes: &[ptype],
+        ptype,
         tables: &[],
         new_rows: None,
         old_rows: None,
@@ -107,7 +143,7 @@ fn rule_changed<'a>(
             pg_sys::SPI_register_trigger_data(trigger_data as *mut pg_sys::TriggerData);
         }
         if let [new_rows, old_rows] = tables[..] {
-            let changed = c.transition_plan(client, "changed", &tables, || {
+            let changed = c.transition_plan(client, IvmStmt::Changed, &tables, || {
                 format!("SELECT EXISTS ({new_rows} UNION ALL {old_rows})")
             })?;
             let changed = client
@@ -120,7 +156,7 @@ fn rule_changed<'a>(
             }
         }
         let changes = Changes {
-            ptypes: &[ptype],
+            ptype,
             tables: &tables,
             new_rows: new_rows.as_deref(),
             old_rows: old_rows.as_deref(),
@@ -132,12 +168,12 @@ fn rule_changed<'a>(
     Ok(None)
 }
 
-/// What a statement on rule tables changed: the rule types, its transition tables (none for
+/// What a statement on rule tables changed: the rule type, its transition tables (none for
 /// TRUNCATE), of those the ones of new and of old rows, and the counts of those rows, of an
 /// UPDATE before its unchanged rows are dropped.
 #[derive(Clone, Copy)]
 pub(crate) struct Changes<'a> {
-    ptypes: &'a [PType],
+    ptype: PType,
     tables: &'a [&'a str],
     new_rows: Option<&'a str>,
     old_rows: Option<&'a str>,
@@ -156,30 +192,26 @@ pub(crate) fn refresh(
     let Some(c) = Model::new_from_cached(model)? else {
         return Ok(());
     };
-    let mut g_changed = false;
-    for gtype in c
+    let gtypes = c
         .role_types()
         .map(|(gtype, _)| gtype)
-        .filter(|gtype| {
+        .filter(|&gtype| {
             changed.is_none_or(|ch| {
                 // A truncated policy table leaves self rows of its values to drop.
                 let truncated_values = ch.tables.is_empty()
-                    && c.reflexive_columns(*gtype)
+                    && c.reflexive_columns(gtype)
                         .iter()
-                        .any(|&(p, _)| ch.ptypes.contains(&p.into()));
-                ch.ptypes.contains(&(*gtype).into()) || truncated_values
+                        .any(|&(p, _)| PType::from(p) == ch.ptype);
+                PType::from(gtype) == ch.ptype || truncated_values
             })
         })
-        .inspect(|gtype| {
-            g_changed |= *gtype == Key::default();
-        })
-    {
+        .collect_vec();
+    for &gtype in &gtypes {
         let tables = changed.map(|c| c.tables).filter(|t| !t.is_empty());
         match lock::lock_update(client, &c, gtype, tables)? {
             IvmMode::Rebuild => {
-                for sql in c.rebuild_stmt_iter(gtype) {
-                    client.update(sql.as_str(), None, &[])?;
-                }
+                c.rebuild_stmt_iter(gtype)
+                    .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
             }
             IvmMode::Update => {
                 let changes = changed.expect("transition tables come with changes");
@@ -196,54 +228,92 @@ pub(crate) fn refresh(
     // its lock, so a concurrent rule with the same value keeps its row or adds it again.
     if let Some(changes) = changed {
         for (gtype, _) in c.role_types() {
-            let columns = c.reflexive_columns(gtype);
-            let changed_columns: Vec<_> = columns
+            let changed_columns = c
+                .reflexive_columns(gtype)
                 .iter()
-                .filter(|&&(p, _)| changes.ptypes.contains(&p.into()))
-                .collect();
+                .filter(|&&(p, _)| PType::from(p) == changes.ptype)
+                .collect_vec();
             if changed_columns.is_empty() {
                 continue;
             }
             let values_query = |table: &str| {
                 changed_columns
                     .iter()
-                    .map(|(p, j)| format!("SELECT {} FROM {table}", c.field_columns(*p)[*j]))
+                    .map(|&&(p, j)| {
+                        format!(
+                            "SELECT {column} FROM {table}",
+                            column = c.field_columns(p)[j]
+                        )
+                    })
                     .join(" UNION ")
             };
-            let kind = |what: &str| format!("{what} {}", changes.ptypes.iter().join(","));
+            let ptype = changes.ptype;
             if let Some(new_rows) = changes.new_rows {
-                let insert =
-                    c.ivm_plan(client, &kind("reflexive"), gtype, &[new_rows], &[], || {
-                        c.reflexive_insert_stmt(gtype, &values_query(new_rows))
-                    })?;
+                let insert = c.ivm_plan(
+                    client,
+                    IvmStmt::ReflexiveInsert(ptype),
+                    gtype,
+                    &[new_rows],
+                    &[],
+                    || c.reflexive_insert_stmt(gtype, &values_query(new_rows)),
+                )?;
                 client.update(&*insert, None, &[])?;
             }
             // Under REPEATABLE READ and SERIALIZABLE the snapshot cannot see a rule committed while
             // waiting for the lock, so rows are left, which still hold.
-            let fixed_snapshot =
-                unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
+            let fixed_snapshot = crate::pg::fixed_snapshot();
             if let Some(old_rows) = changes.old_rows.filter(|_| !fixed_snapshot) {
                 let [lock, delete] = c.reflexive_delete_stmts(gtype, &values_query(old_rows));
-                for (what, sql) in [("reflexive lock", lock), ("reflexive delete", delete)] {
-                    let plan = c.ivm_plan(client, &kind(what), gtype, &[old_rows], &[], || sql)?;
+                [
+                    (IvmStmt::ReflexiveLock(ptype), lock),
+                    (IvmStmt::ReflexiveDelete(ptype), delete),
+                ]
+                .into_iter()
+                .try_for_each(|(stmt, sql)| {
+                    let plan = c.ivm_plan(client, stmt, gtype, &[old_rows], &[], || sql)?;
                     client.update(&*plan, None, &[])?;
-                }
+                    Ok::<_, Error>(())
+                })?;
             }
         }
     }
-    if g_changed && c.effects.contains(&Effect::SubjectPriority) {
-        for sql in c.subject_levels_stmt_iter() {
-            client.update(sql.as_str(), None, &[])?;
-        }
+    if gtypes.contains(&Key::default()) && c.effects.contains(&Effect::SubjectPriority) {
+        client.update(&c.subject_levels_stmt(), None, &[])?;
     }
     unsafe {
         pgrx::direct_function_call_as_datum(
             pg_sys::pg_notify,
-            &["casbin_policy".into_datum(), model.into_datum()],
+            &[NOTIFY_CHANNEL.into_datum(), model.into_datum()],
         );
     }
     Ok(())
 }
+
+/// The channel notified after a model's rules change, with the model's name as payload.
+const NOTIFY_CHANNEL: &str = "casbin_policy";
+
+/// The closure maintenance statements, keys of their prepared plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum IvmStmt {
+    Changed,
+    Wildcard,
+    Lock,
+    LockSkipLocked,
+    Update,
+    TreeDelete,
+    TreeInsert,
+    NewRoles,
+    OldRoles,
+    OldRolesLock,
+    OldRolesSelf,
+    Paths,
+    ReflexiveInsert(PType),
+    ReflexiveLock(PType),
+    ReflexiveDelete(PType),
+}
+
+/// What an `IvmPlan` is kept by: the statement, its role definition, and its transition tables.
+pub(crate) type IvmPlanKey = (IvmStmt, Option<Key<'g'>>, String);
 
 /// A prepared closure maintenance statement and the pages of the tables it reads when prepared.
 pub(crate) struct IvmPlan {
@@ -255,8 +325,7 @@ pub(crate) struct IvmPlan {
 impl IvmPlan {
     /// Whether a table it reads has more than doubled, checked on its 1st, 2nd, 4th, 8th... use,
     /// as each check reads the sizes from the file system: tables growing fast are caught early,
-    /// and a plan used long rarely checks. The planner takes a table never analyzed for at least
-    /// 10 pages.
+    /// and a plan used long rarely checks.
     fn outgrown(&self) -> bool {
         let uses = self.uses.get() + 1;
         self.uses.set(uses);
@@ -264,9 +333,12 @@ impl IvmPlan {
             && self
                 .pages
                 .iter()
-                .any(|&(oid, pages)| relation_pages(oid) > 2 * pages.max(10))
+                .any(|&(oid, pages)| relation_pages(oid) > 2 * pages.max(UNANALYZED_PAGES))
     }
 }
+
+/// The pages the planner takes a table never analyzed for at least.
+const UNANALYZED_PAGES: pg_sys::BlockNumber = 10;
 
 /// The pages of relation `oid` now.
 fn relation_pages(oid: pg_sys::Oid) -> pg_sys::BlockNumber {
@@ -279,35 +351,33 @@ fn relation_pages(oid: pg_sys::Oid) -> pg_sys::BlockNumber {
 }
 
 impl Model {
-    /// The statement `kind` of closure maintenance for role definition `gtype` and the transition
+    /// Statement `stmt` of closure maintenance for role definition `gtype` and the transition
     /// `tables` a trigger registered, prepared from `sql`. With `pgcasbin.cache_ivm_plans` it is
-    /// kept with the cached model, as planning these statements costs more than running them for
-    /// small changes. Postgres plans them again after DDL or ANALYZE on the tables they read; they are prepared
-    /// again here once one of those has grown well past its size when they were, as a plan for a
-    /// near-empty table scans it where an index would find the few rows wanted.
+    /// kept with the cached model, as planning costs more than running it for small changes, and
+    /// prepared again once a table it reads outgrows the plan.
     fn ivm_plan(
         &self,
         client: &SpiClient,
-        kind: &str,
+        stmt: IvmStmt,
         gtype: Key<'g'>,
         tables: &[&str],
         args: &[PgOid],
         sql: impl FnOnce() -> String,
     ) -> Result<Rc<OwnedPreparedStatement>, Error> {
-        let key = format!("{kind} {gtype} {}", tables.join(" "));
+        let key = (stmt, Some(gtype), tables.join(" "));
         self.cached_plan(client, key, || self.ivm_tables(gtype), args, sql)
     }
 
-    /// The statement `kind` reading only the transition `tables` a trigger registered, prepared
-    /// from `sql` on first use, like `ivm_plan`.
+    /// Statement `stmt` reading only the transition `tables` a trigger registered, prepared from
+    /// `sql`, like `ivm_plan`.
     fn transition_plan(
         &self,
         client: &SpiClient,
-        kind: &str,
+        stmt: IvmStmt,
         tables: &[&str],
         sql: impl FnOnce() -> String,
     ) -> Result<Rc<OwnedPreparedStatement>, Error> {
-        let key = format!("{kind} {}", tables.join(" "));
+        let key = (stmt, None, tables.join(" "));
         self.cached_plan(client, key, Vec::new, &[], sql)
     }
 
@@ -316,7 +386,7 @@ impl Model {
     fn cached_plan(
         &self,
         client: &SpiClient,
-        key: String,
+        key: IvmPlanKey,
         read: impl FnOnce() -> Vec<String>,
         args: &[PgOid],
         sql: impl FnOnce() -> String,
@@ -360,8 +430,8 @@ impl Model {
         .chain(self.is_deep(gtype).then(|| self.path_table(gtype)))
         .chain(
             self.reflexive_columns(gtype)
-                .into_iter()
-                .map(|(p, _)| self.rule_table(p))
+                .iter()
+                .map(|&(p, _)| self.rule_table(p))
                 .unique(),
         )
         .collect()
@@ -393,26 +463,26 @@ impl Model {
 
     /// Statements that recompute what role definition `gtype`'s links derive: its closure, or with
     /// `deep`, its paths, which a deep tree keeps in place of closure rows.
-    pub fn rebuild_stmt_iter(&self, gtype: Key<'g'>) -> Box<dyn Iterator<Item = String> + '_> {
+    pub fn rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
         if self.is_deep(gtype) {
-            Box::new(self.path_rebuild_stmt_iter(gtype))
+            Either::Left(self.path_rebuild_stmt_iter(gtype))
         } else {
-            Box::new(self.closure_rebuild_stmt_iter(gtype))
+            Either::Right(self.closure_rebuild_stmt_iter(gtype))
         }
     }
 
     /// The values role definition `gtype` keeps depth-0 closure rows for: those of
     /// `reflexive_values_query`, and if it is leafy, every role, which its members reach the
-    /// closure rows of through their anchors (see `Model::anchor_source`).
+    /// closure rows of through their anchors (see `Model::anchor_subquery`).
     pub fn self_values_query(&self, gtype: Key<'g'>) -> Option<String> {
         let reflexive = self.reflexive_values_query(gtype);
         if !self.is_leafy(gtype) {
             return reflexive;
         }
-        let roles = format!("SELECT role FROM {}", self.rule_table(gtype));
         Some(format!(
-            "{} UNION {roles}",
-            reflexive.unwrap_or_else(|| "SELECT ''".to_owned())
+            "{reflexive} UNION SELECT role FROM {links}",
+            reflexive = reflexive.as_deref().unwrap_or("SELECT ''"),
+            links = self.rule_table(gtype)
         ))
     }
 
@@ -450,18 +520,15 @@ impl Model {
         if self.is_deep(gtype) {
             self.path_reflexive_delete_stmts(gtype, values_query)
         } else {
-            let columns = self.reflexive_columns(gtype);
-            self.closure_reflexive_delete_stmts(gtype, values_query, &columns)
+            self.closure_reflexive_delete_stmts(gtype, values_query)
         }
     }
 
     /// The anchors of leafy role definition `gtype`'s members, as a FROM item with columns member,
-    /// anchor and, with a domain, dom: each link from a member to its role, and the closure's
-    /// depth-0 rows, which every role and every value of a reflexive column has. A member reaches
-    /// what its anchors reach in the closure, which holds rows of roles only. The planner joins the
-    /// union as its two tables, by index on either side.
-    pub fn anchor_source(&self, gtype: Key<'g'>) -> String {
-        let (link_dom, self_dom) = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+    /// anchor and, with a domain, dom: a member reaches what its anchors, its roles and itself if
+    /// it has depth-0 rows, reach in the closure, which holds rows of roles only.
+    pub fn anchor_subquery(&self, gtype: Key<'g'>) -> String {
+        let (link_dom, self_dom) = if self.has_domain(gtype) {
             (", l.dom", ", s.dom")
         } else {
             ("", "")
@@ -492,6 +559,17 @@ impl Model {
         }
     }
 
+    /// The `changed_links(member, role, dom)` CTE: the links a statement changed, from its
+    /// transition tables, read once however many CTEs look at them.
+    pub fn changed_links_cte(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
+        let link_dom = self.dom_column(gtype, "t");
+        let changed_links = transition_tables
+            .iter()
+            .map(|table| format!("SELECT t.member, t.role, {link_dom} FROM {table} t"))
+            .join(" UNION ALL ");
+        format!("changed_links(member, role, dom) AS ({changed_links})")
+    }
+
     /// The rows of role definition `gtype` joining members to their roles, as `alias`, for a role
     /// call with the given member, role and domain arguments (as SQL), each condition left out
     /// where its argument is None.
@@ -509,6 +587,51 @@ impl Model {
             self.closure_table_rows(gtype, alias, member, role, dom)
         }
     }
+}
+
+/// HasLink: member reaches role directly or through other roles (in domain dom).
+///   select p.* from pgcasbin.rule_docs__p p where pgcasbin.has_link('alice', p.sub, model => 'docs');
+#[pg_extern(stable)]
+fn has_link(
+    member: &str,
+    role: &str,
+    dom: default!(&str, "''"),
+    gtype: default!(&str, "'g'"),
+    model: default!(&str, "'default'"),
+) -> Result<bool, Error> {
+    if member == role {
+        return Ok(true);
+    }
+    let m = Model::new_from_cached(model)?.ok_or_else(|| Error::ModelNotFound(model.to_owned()))?;
+    let g = gtype
+        .parse()
+        .ok()
+        .filter(|&g| m.role(g).is_some())
+        .ok_or_else(|| Error::UnknownRoleDefinition {
+            model: model.to_owned(),
+            gtype: gtype.to_owned(),
+        })?;
+    let wildcard = m.wildcard(g).unwrap_or(dom);
+    let allowed = Spi::connect(|client| {
+        let prepared = m.prepared_has_links.borrow().get(&g).cloned();
+        let statement = if let Some(s) = prepared {
+            s
+        } else {
+            let types = [PgOid::BuiltIn(PgBuiltInOids::TEXTOID); 4];
+            let s = Rc::new(client.prepare(&*m.has_link_query(g), &types)?.keep());
+            m.prepared_has_links.borrow_mut().insert(g, s.clone());
+            s
+        };
+        client
+            .select(
+                &*statement,
+                Some(1),
+                &[member.into(), role.into(), dom.into(), wildcard.into()],
+            )?
+            .first()
+            .get_one::<bool>()
+    })?;
+    Ok(allowed.unwrap_or(false))
 }
 
 /// The rows of a role call, as `Model::closure_rows` gives them.

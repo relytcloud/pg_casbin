@@ -10,6 +10,7 @@ use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::{FromDatum, Internal, JsonB, PgList};
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
+use std::borrow::Cow;
 
 /// ```sql
 /// pgcasbin.enforce(
@@ -89,7 +90,7 @@ fn candidates(
     estimate: i64,
 ) -> Result<SetOfIterator<'static, String>, crate::Error> {
     let _ = estimate;
-    let known = crate::candidates::request_from_json(&request);
+    let known = crate::candidates::request_from_json(request);
     let values = crate::pg::privileged(|| {
         let c = Model::new_from_cached(model)?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
@@ -99,16 +100,16 @@ fn candidates(
         };
         let ctx = c.context(context, [r, p, e, m])?;
         let field = usize::try_from(field).expect("a field index");
-        let sql = crate::candidates::listed_sql(&c, ctx, field, &known)
-            .expect("enforce lists only fields it can list")
-            .list;
-        let sql = if valid_for == "text" {
-            sql
+        let queries = crate::candidates::candidate_queries(&c, ctx, field, &known)
+            .expect("enforce lists only fields it can list");
+        let candidates_query = queries.list_query.as_str();
+        let candidates_query = if valid_for == "text" {
+            Cow::Borrowed(candidates_query)
         } else {
-            format!(
-                "SELECT v FROM ({sql}) candidates(v) WHERE pg_catalog.pg_input_is_valid(v, {type_name})",
+            Cow::Owned(format!(
+                "SELECT v FROM ({candidates_query}) candidates(v) WHERE pg_catalog.pg_input_is_valid(v, {type_name})",
                 type_name = valid_for.quoted()
-            )
+            ))
         };
         Spi::connect(|client| {
             let args: Vec<DatumWithOid> = known
@@ -119,7 +120,7 @@ fn candidates(
                 })
                 .collect();
             client
-                .select(&sql, None, &args)?
+                .select(&*candidates_query, None, &args)?
                 .map(|row| row.get::<String>(1))
                 .collect::<Result<Vec<_>, _>>()
         })
@@ -143,6 +144,12 @@ fn candidates_support(request: Internal) -> Internal {
     )))
 }
 
+/// The arguments of pgcasbin._candidates(), by position.
+#[derive(Clone, Copy)]
+enum CandidatesArg {
+    Estimate = 5,
+}
+
 /// Sets the rows of a SupportRequestRows for a pgcasbin._candidates call to its constant
 /// `estimate` argument; returns the request if it did.
 unsafe fn set_candidate_rows(node: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
@@ -156,7 +163,7 @@ unsafe fn set_candidate_rows(node: *mut pg_sys::Node) -> Option<*mut pg_sys::Nod
     }
     let args = PgList::<pg_sys::Node>::from_pg((*call.cast::<pg_sys::FuncExpr>()).args);
     let estimate = args
-        .get_ptr(5)
+        .get_ptr(CandidatesArg::Estimate as usize)
         .filter(|a| (**a).type_ == pg_sys::NodeTag::T_Const)?
         .cast::<pg_sys::Const>();
     (*req).rows = i64::from_datum((*estimate).constvalue, (*estimate).constisnull)? as f64;
@@ -188,14 +195,27 @@ pub fn parse(matcher: &str) -> Result<Expr, Error> {
     }
 }
 
-pub fn walk<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
-    f(e);
-    match e {
-        Expr::And(xs, _) | Expr::Or(xs, _) => xs.iter().for_each(|x| walk(x, f)),
-        Expr::Array(xs, _) => xs.iter().for_each(|x| walk(x, f)),
-        Expr::FnCall(c, _) => c.args.iter().for_each(|x| walk(x, f)),
-        _ => {}
-    }
+/// `root` and every expression in it, parents before children.
+pub fn walk(root: &Expr) -> impl Iterator<Item = &Expr> {
+    let mut stack = vec![root];
+    std::iter::from_fn(move || {
+        let e = stack.pop()?;
+        match e {
+            Expr::And(xs, _) | Expr::Or(xs, _) => stack.extend(xs.iter().rev()),
+            Expr::Array(xs, _) => stack.extend(xs.iter().rev()),
+            Expr::FnCall(c, _) => stack.extend(c.args.iter().rev()),
+            _ => {}
+        }
+        Some(e)
+    })
+}
+
+/// The escaped names of the variables in `root`, in order.
+pub fn variables(root: &Expr) -> impl Iterator<Item = &str> {
+    walk(root).filter_map(|e| match e {
+        Expr::Variable(v, _, _) => Some(v.1.as_str()),
+        _ => None,
+    })
 }
 
 /// The terms of `e`'s top-level `&&`s; `e` itself if it is not one.
@@ -291,16 +311,42 @@ trait Deparse {
     fn deparse(&self, m: &Bound) -> Result<Sql, Error>;
 }
 
+/// Request fields by position, of the first 64; others are never in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldSet(u64);
+
+impl FieldSet {
+    pub const ALL: Self = Self(u64::MAX);
+
+    pub fn contains(self, i: usize) -> bool {
+        u32::try_from(i)
+            .ok()
+            .and_then(|i| self.0.checked_shr(i))
+            .is_some_and(|bits| bits & 1 == 1)
+    }
+}
+
+impl FromIterator<usize> for FieldSet {
+    fn from_iter<I: IntoIterator<Item = usize>>(fields: I) -> Self {
+        Self(
+            fields
+                .into_iter()
+                .filter_map(|i| 1u64.checked_shl(u32::try_from(i).ok()?))
+                .fold(0, |bits, bit| bits | bit),
+        )
+    }
+}
+
 /// The most alternatives a matcher's candidates are listed from (see `Bound::arms`).
 const MAX_ARMS: usize = 16;
 
 /// What `Model::compile_candidates_query` lists.
 #[derive(Clone)]
 pub struct CandidateQueries {
-    /// `select v from ...`: the candidates, a superset of the values allowed unless `open`.
-    pub list: String,
-    /// A condition that holds when values not in `list` may be allowed.
-    pub open: Option<String>,
+    /// `select v from ...`: the candidates, a superset of the values allowed unless `open_cond`.
+    pub list_query: String,
+    /// A condition that holds when values not in `list_query` may be allowed.
+    pub open_cond: Option<String>,
 }
 
 /// An alternative under which a matcher may hold, as conditions on a rule row `p`.
@@ -311,13 +357,13 @@ struct Arm {
     terms: Vec<String>,
 }
 
-/// A value of the listed field: `sql` over `p` and the closure rows `join` adds, which `term`
-/// selects.
+/// A value of the listed field: `sql` over `p` and the closure rows `from_clause` adds, which
+/// `where_clause` selects.
 #[derive(Clone)]
 struct Value {
     sql: String,
-    join: String,
-    term: Option<String>,
+    from_clause: String,
+    where_clause: Option<String>,
 }
 
 impl Arm {
@@ -359,24 +405,19 @@ impl Bound<'_> {
         &self,
         alternatives: &'e [Expr],
     ) -> Option<(Operand<'e>, Vec<Operand<'e>>)> {
-        let (col, values) = alternatives.iter().try_fold(
-            (None, Vec::with_capacity(alternatives.len())),
-            |(col, mut values), alt| {
+        let pairs = alternatives
+            .iter()
+            .map(|alt| {
                 let (l, r) = equality(alt)?;
-                let ((p @ Operand::P(_), v @ (Operand::R(_) | Operand::Lit(_)))
-                | (v @ (Operand::R(_) | Operand::Lit(_)), p @ Operand::P(_))) =
-                    (self.resolve(l)?, self.resolve(r)?)
-                else {
-                    return None;
-                };
-                if col.as_ref().is_some_and(|c| *c != p) {
-                    return None;
+                match (self.resolve(l)?, self.resolve(r)?) {
+                    (p @ Operand::P(_), v @ (Operand::R(_) | Operand::Lit(_)))
+                    | (v @ (Operand::R(_) | Operand::Lit(_)), p @ Operand::P(_)) => Some((p, v)),
+                    _ => None,
                 }
-                values.push(v);
-                Some((Some(p), values))
-            },
-        )?;
-        Some((col?, values))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let col = pairs.iter().map(|&(p, _)| p).all_equal_value().ok()?;
+        Some((col, pairs.into_iter().map(|(_, v)| v).collect()))
     }
 
     /// A role call `g(a, b)` or `g(a, b, dom)` comparing request field `R(i)` with rule field
@@ -430,42 +471,40 @@ impl Bound<'_> {
                 terms: vec![e.deparse(self)?.into_bool()?],
             }]));
         }
+        // Each step gives up (None) once there are too many, skipping the remaining terms.
+        let step =
+            |acc: Option<Vec<Arm>>, x: &Expr, combine: fn(Vec<Arm>, Vec<Arm>) -> Vec<Arm>| {
+                let Some(acc) = acc else {
+                    return Ok(None);
+                };
+                let arms = self.arms(x, field)?.map(|next| combine(acc, next));
+                Ok::<_, Error>(arms.filter(|arms| arms.len() <= MAX_ARMS))
+            };
         let arms = match e {
-            Expr::And(xs, _) => {
-                let mut acc = vec![Arm::default()];
-                for x in xs.iter() {
-                    let Some(next) = self.arms(x, field)? else {
-                        return Ok(None);
-                    };
-                    acc = acc
-                        .iter()
-                        .flat_map(|a| next.iter().map(move |b| a.and(b)))
-                        .collect();
-                    if acc.len() > MAX_ARMS {
-                        return Ok(None);
-                    }
-                }
-                acc
-            }
-            Expr::Or(xs, _) => {
-                let mut acc = vec![];
-                for x in xs.iter() {
-                    let Some(next) = self.arms(x, field)? else {
-                        return Ok(None);
-                    };
-                    acc.extend(next);
-                }
-                acc
-            }
-            _ => self.leaf_arms(e, field)?,
+            Expr::And(xs, _) => xs.iter().try_fold(Some(vec![Arm::default()]), |acc, x| {
+                step(acc, x, |acc, next| {
+                    acc.iter()
+                        .cartesian_product(&next)
+                        .map(|(a, b)| a.and(b))
+                        .collect()
+                })
+            })?,
+            Expr::Or(xs, _) => xs.iter().try_fold(Some(vec![]), |acc, x| {
+                step(acc, x, |acc, next| acc.into_iter().chain(next).collect())
+            })?,
+            _ => Some(self.leaf_arms(e, field)?),
         };
-        Ok((arms.len() <= MAX_ARMS).then_some(arms))
+        Ok(arms.filter(|arms| arms.len() <= MAX_ARMS))
     }
 
     /// `arms` of a term reading request field `field` that is no `&&` or `||`.
     fn leaf_arms(&self, e: &Expr, field: usize) -> Result<Vec<Arm>, Error> {
-        let listed = |sql: String, join: String, term: Option<String>| Arm {
-            value: Some(Value { sql, join, term }),
+        let listed = |sql: String, from_clause: String, where_clause: Option<String>| Arm {
+            value: Some(Value {
+                sql,
+                from_clause,
+                where_clause,
+            }),
             terms: vec![],
         };
         if let Some((f, g, i, j)) = self.role_join(e)
@@ -481,7 +520,8 @@ impl Bound<'_> {
             {
                 let rows = self.closure_rows(f, g, "c", Some(arg))?;
                 let value = if arg == 0 { rows.member } else { rows.role };
-                let mut arms = vec![listed(value, format!(", {}", rows.from), Some(rows.conds))];
+                let from_clause = format!(", {from}", from = rows.from);
+                let mut arms = vec![listed(value, from_clause, Some(rows.conds))];
                 // The closure holds reflexive rows for the rule fields of top-level calls only.
                 if !self
                     .p
@@ -523,16 +563,14 @@ impl Bound<'_> {
 
     /// Whether `e` reads request field `R(i)`.
     fn reads(&self, e: &Expr, i: usize) -> bool {
-        let mut found = false;
-        walk(e, &mut |x| found |= self.resolve(x) == Some(Operand::R(i)));
-        found
+        walk(e).any(|x| self.resolve(x) == Some(Operand::R(i)))
     }
 }
 
 impl Deparse for Operand<'_> {
     fn deparse(&self, _: &Bound) -> Result<Sql, Error> {
         let sql = match self {
-            Operand::R(i) => format!("${}", i + 1),
+            Operand::R(i) => format!("${param}", param = i + 1),
             Operand::P(i) => format!("p.v{i}"),
             Operand::Lit(s) => s.quoted(),
         };
@@ -550,7 +588,10 @@ impl Deparse for Expr {
                     .collect::<Result<Vec<_>, _>>()?;
                 let col = col.deparse(m)?.into_text()?;
                 Ok(Sql::new(
-                    format!("({col} = any(array[{}]::text[]))", values.join(", ")),
+                    format!(
+                        "({col} = any(array[{values}]::text[]))",
+                        values = values.join(", ")
+                    ),
                     Ty::Bool,
                 ))
             }
@@ -564,7 +605,10 @@ impl Deparse for Expr {
                     .iter()
                     .map(|x| x.deparse(m).and_then(Sql::into_bool))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Sql::new(format!("({})", parts.join(op)), Ty::Bool))
+                Ok(Sql::new(
+                    format!("({parts})", parts = parts.join(op)),
+                    Ty::Bool,
+                ))
             }
             Expr::BoolConstant(b, _) => Ok(Sql::new(b.to_string(), Ty::Bool)),
             Expr::IntegerConstant(i, _) => Ok(Sql::new(i.to_string(), Ty::Int)),
@@ -589,26 +633,21 @@ impl Deparse for FnCallExpr {
         if self.op_token.is_some() {
             return match (name, args.len()) {
                 ("!", 1) => Ok(Sql::new(
-                    format!("(not {})", args[0].deparse(m)?.into_bool()?),
+                    format!("(not {arg})", arg = args[0].deparse(m)?.into_bool()?),
                     Ty::Bool,
                 )),
-                ("==" | "!=" | "<" | "<=" | ">" | ">=", 2) => {
+                (op, 2) if let Some(&(sql_op, ordered)) = COMPARISONS.get(op) => {
                     let (l, r) = (args[0].deparse(m)?, args[1].deparse(m)?);
                     if l.ty != r.ty {
                         return Err(Error::IncomparableTypes(l.ty, r.ty));
                     }
-                    let op = match name {
-                        "==" => "=",
-                        "!=" => "<>",
-                        o => o,
-                    };
-                    let collate = if l.ty == Ty::Text && op != "=" && op != "<>" {
+                    let collate = if l.ty == Ty::Text && ordered {
                         " collate \"C\""
                     } else {
                         ""
                     };
                     Ok(Sql::new(
-                        format!("({}{collate} {op} {})", l.sql, r.sql),
+                        format!("({l}{collate} {sql_op} {r})", l = l.sql, r = r.sql),
                         Ty::Bool,
                     ))
                 }
@@ -636,22 +675,27 @@ impl Deparse for FnCallExpr {
                 (false, true) => {
                     let c = m.closure_rows(self, g, "c", Some(1))?;
                     format!(
-                        "({role} = any (array(select {member} union all select {} from {} where {})))",
-                        c.role, c.from, c.conds
+                        "({role} = any (array(select {member} union all select {roles} from {from} where {conds})))",
+                        roles = c.role,
+                        from = c.from,
+                        conds = c.conds
                     )
                 }
                 (true, false) => {
                     let c = m.closure_rows(self, g, "c", Some(0))?;
                     format!(
-                        "({member} = any (array(select {role} union all select {} from {} where {})))",
-                        c.member, c.from, c.conds
+                        "({member} = any (array(select {role} union all select {members} from {from} where {conds})))",
+                        members = c.member,
+                        from = c.from,
+                        conds = c.conds
                     )
                 }
                 _ => {
                     let c = m.closure_rows(self, g, "c", None)?;
                     format!(
-                        "({member} = {role} or exists (select 1 from {} where {}))",
-                        c.from, c.conds
+                        "({member} = {role} or exists (select 1 from {from} where {conds}))",
+                        from = c.from,
+                        conds = c.conds
                     )
                 }
             };
@@ -669,7 +713,10 @@ impl Deparse for FnCallExpr {
                         .map(|i| i.deparse(m).and_then(Sql::into_text))
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(Sql::new(
-                        format!("({x} = any(array[{}]::text[]))", items.join(", ")),
+                        format!(
+                            "({x} = any(array[{items}]::text[]))",
+                            items = items.join(", ")
+                        ),
                         Ty::Bool,
                     ))
                 }
@@ -685,12 +732,11 @@ impl Deparse for FnCallExpr {
                     Ty::Bool,
                 ))
             }
-            (f, 2) if BUILTINS.contains_key(f) => Ok(Sql::new(
+            (f, 2) if let Some(function) = BUILTINS.get(f) => Ok(Sql::new(
                 format!(
-                    "{EXTSCHEMA}.{}({}, {})",
-                    BUILTINS[f],
-                    text_arg(0)?,
-                    text_arg(1)?
+                    "{EXTSCHEMA}.{function}({key}, {pattern})",
+                    key = text_arg(0)?,
+                    pattern = text_arg(1)?
                 ),
                 Ty::Bool,
             )),
@@ -698,6 +744,17 @@ impl Deparse for FnCallExpr {
         }
     }
 }
+
+/// Comparison operators: their SQL, and whether they order, which compares text by byte as Go
+/// does.
+static COMPARISONS: phf::Map<&str, (&str, bool)> = phf::phf_map! {
+    "==" => ("=", false),
+    "!=" => ("<>", false),
+    "<" => ("<", true),
+    "<=" => ("<=", true),
+    ">" => (">", true),
+    ">=" => (">=", true),
+};
 
 /// Built-ins without a native SQL form, which call casbin-rs through their SQL function (see
 /// `builtins!`).
@@ -772,7 +829,7 @@ impl Model {
             } else {
                 let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
                 // Request fields are parameters, the same for the whole statement.
-                let sql = self.check(ctx, 0);
+                let sql = self.check(ctx, FieldSet::default());
                 let s = std::rc::Rc::new(client.prepare(&*sql, &types)?.keep());
                 self.prepared_checks.borrow_mut().insert(ctx, s.clone());
                 s
@@ -814,12 +871,8 @@ impl Model {
     }
 
     /// The values of request field `field` that matcher `m` with `effect` may allow over the rules
-    /// of policy definition `rules`, given the other request fields as $1..$n: `list` selects a
-    /// superset of the values `compile_check_query` allows, possibly with duplicates, unless
-    /// `open` holds. `open`, given when some alternative of the matcher allows a value no rule
-    /// names, holds when a rule matches such an alternative. None if the values cannot be listed:
-    /// when no alternative names them, one always may allow any value, or the effect allows
-    /// requests that no rule matches.
+    /// of policy definition `rules`, given the other request fields as $1..$n: a superset of those
+    /// `compile_check_query` allows unless `open_cond` holds. None if the rules cannot name them.
     pub(crate) fn compile_candidates_query(
         &self,
         m: &Matcher,
@@ -838,66 +891,61 @@ impl Model {
         let Some(arms) = bound.arms(&parse(&m.expr)?, field)? else {
             return Ok(None);
         };
-        let (mut listed, mut open): (Vec<Arm>, Vec<Arm>) =
+        let (listed, open): (Vec<Arm>, Vec<Arm>) =
             arms.into_iter().partition(|a| a.value.is_some());
         if listed.is_empty() || open.iter().any(|a| a.terms.is_empty()) {
             return Ok(None);
         }
-        if let Some(eft) = self.policies[p]
+        let allow_cond = self.policies[p]
             .iter()
             .position(|f| matches!(f, Field::Eft))
-        {
-            for arm in listed.iter_mut().chain(&mut open) {
-                arm.terms.push(format!("p.v{eft} = 'allow'"));
+            .map_or_else(String::new, |eft| format!("p.v{eft} = 'allow' and "));
+        let from = self.rules_from_item(rules);
+        fn where_clause<'a>(mut terms: impl Iterator<Item = &'a String>) -> String {
+            let conds = terms.join(" and ");
+            if conds.is_empty() {
+                "true".into()
+            } else {
+                conds
             }
         }
-        let from = self.rules_from_item(rules);
-        let conds = |terms: &[String]| {
-            if terms.is_empty() {
-                "true".to_owned()
-            } else {
-                terms.join(" and ")
-            }
-        };
-        let list = listed
+        let list_query = listed
             .iter()
             .map(|a| {
                 let v = a.value.as_ref().expect("a listed arm");
-                let terms: Vec<String> = v
-                    .term
-                    .iter()
-                    .cloned()
-                    .chain(a.terms.iter().cloned())
-                    .collect();
                 format!(
-                    "select {} from {from}{} where {}",
-                    v.sql,
-                    v.join,
-                    conds(&terms)
+                    "select {value} from {from}{joined} where {allow_cond}{conds}",
+                    value = v.sql,
+                    joined = v.from_clause,
+                    conds = where_clause(v.where_clause.iter().chain(&a.terms))
                 )
             })
             .join(" union all ");
-        let open = (!open.is_empty()).then(|| {
+        let open_cond = (!open.is_empty()).then(|| {
             format!(
-                "exists (select 1 from {from} where {})",
-                open.iter()
-                    .map(|a| format!("({})", conds(&a.terms)))
+                "exists (select 1 from {from} where {allow_cond}({arms}))",
+                arms = open
+                    .iter()
+                    .map(|a| format!("({conds})", conds = where_clause(a.terms.iter())))
                     .join(" or ")
             )
         });
-        Ok(Some(CandidateQueries { list, open }))
+        Ok(Some(CandidateQueries {
+            list_query,
+            open_cond,
+        }))
     }
 
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
-    /// the planner hook inlines in its place. Bit i of `varying_rindex_bitmap` marks request field
-    /// i as varying per row of the enclosing query; fields from 8 on are compiled as fixed.
+    /// the planner hook inlines in its place, for the request fields in `varying` varying per row
+    /// of the enclosing query.
     pub(crate) fn compile_check_query(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        varying_rindex_bitmap: u8,
+        varying: FieldSet,
     ) -> Result<String, Error> {
         let bound = Bound {
             model: self,
@@ -907,25 +955,22 @@ impl Model {
         // A top-level role call on a varying request field joins its closure, reflexive rows
         // included, so that the planner can unnest the check into a join with the rules.
         let root = parse(&m.expr)?;
-        let mut joins = vec![];
-        let terms = conjuncts(&root)
+        let mut aliases = (1..).map(|n| format!("c{n}"));
+        let (joins, terms): (Vec<_>, Vec<_>) = conjuncts(&root)
             .into_iter()
             .map(|term| match bound.role_join(term) {
-                Some((f, g, i, _))
-                    if varying_rindex_bitmap.checked_shr(i as u32).unwrap_or(0) & 1 == 1 =>
-                {
-                    let alias = format!("c{}", joins.len() + 1);
+                Some((f, g, i, _)) if varying.contains(i) => {
+                    let alias = aliases.next().expect("endless aliases");
                     let rows = bound.closure_rows(f, g, &alias, None)?;
-                    joins.push(format!(", {}", rows.from));
-                    Ok(rows.conds)
+                    Ok::<_, Error>((Some(format!(", {from}", from = rows.from)), rows.conds))
                 }
-                _ => term.deparse(&bound)?.into_bool(),
+                _ => Ok((None, term.deparse(&bound)?.into_bool()?)),
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let matched = format!("({})", terms.join(" and "));
-        let no_fields = vec![];
-        let policy = rules.map_or(&no_fields, |p| &self.policies[p]);
-        let rows = format!("{}{}", self.rules_from_item(rules), joins.concat());
+            .process_results(|terms| terms.unzip())?;
+        let joins = joins.into_iter().flatten().join("");
+        let matcher_where_clause = format!("({terms})", terms = terms.join(" and "));
+        let policy = rules.map_or(&[][..], |p| &self.policies[p][..]);
+        let from_clause = format!("{rules}{joins}", rules = self.rules_from_item(rules));
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
         let column = |field: Field| {
@@ -936,13 +981,15 @@ impl Model {
         };
         let exists_matching = |eft_value: &str| match column(Field::Eft) {
             Some(e) => format!(
-                "exists (select 1 from {rows} where {e} = {eft_value} and {matched})",
+                "exists (select 1 from {from_clause} where {e} = {eft_value} and {matcher_where_clause})",
                 eft_value = eft_value.quoted()
             ),
-            None => format!("exists (select 1 from {rows} where {matched})"),
+            None => format!("exists (select 1 from {from_clause} where {matcher_where_clause})"),
         };
         let decision = match (effect, column(Field::Eft)) {
-            (Effect::DenyOverride, Some(_)) => format!("not {}", exists_matching("deny")),
+            (Effect::DenyOverride, Some(_)) => {
+                format!("not {denied}", denied = exists_matching("deny"))
+            }
             (Effect::DenyOverride, None) => "true".into(),
             (Effect::AllowAndNotDeny, Some(_)) => {
                 format!(
@@ -952,24 +999,28 @@ impl Model {
                 )
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
-                let mut keys = vec![];
-                if let Some(pr) = column(Field::Priority) {
-                    keys.push(format!("nullif({pr}, '')::int nulls last"));
-                }
-                if effect == Effect::SubjectPriority {
-                    let policy_dom = column(Field::Dom).unwrap_or_else(|| "''".into());
-                    keys.push(format!(
-                        "coalesce((select l.level from {subject_levels} l \
-                         where {level_dom} = {policy_dom} and l.name = p.v0), 0) desc",
+                let subject_priority = effect == Effect::SubjectPriority;
+                let from_clause = if subject_priority {
+                    format!(
+                        "{rules} left join {subject_levels} l on {level_dom} = {policy_dom} \
+                         and l.name = p.v0{joins}",
+                        rules = self.rules_from_item(rules),
                         subject_levels = self.subject_level_table(),
-                        level_dom = self.dom_column(Key::default(), "l")
-                    ));
-                }
-                keys.push("p.id".into());
+                        level_dom = self.dom_column(Key::default(), "l"),
+                        policy_dom = column(Field::Dom).unwrap_or_else(|| "''".into()),
+                    )
+                } else {
+                    from_clause
+                };
+                let order = column(Field::Priority)
+                    .map(|pr| format!("nullif({pr}, '')::int nulls last"))
+                    .into_iter()
+                    .chain(subject_priority.then(|| "coalesce(l.level, 0) desc".into()))
+                    .chain(["p.id".into()])
+                    .join(", ");
                 format!(
-                    "coalesce((select {eft} = 'allow' from {rows} where {eft} in ('allow', 'deny') \
-                     and {matched} order by {order} limit 1), false)",
-                    order = keys.join(", ")
+                    "coalesce((select {eft} = 'allow' from {from_clause} where {eft} in ('allow', 'deny') \
+                     and {matcher_where_clause} order by {order} limit 1), false)"
                 )
             }
             _ => exists_matching("allow"),

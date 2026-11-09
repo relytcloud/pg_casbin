@@ -134,8 +134,7 @@ unsafe fn rewrite_query(
     copyable: bool,
 ) -> bool {
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable);
-    let mut top_level = vec![];
-    top_level_calls((*(*q).jointree).quals, &mut top_level);
+    let top_level = top_level_calls((*(*q).jointree).quals);
     let from_subqueries = rtable
         .iter_ptr()
         .filter(|&rte| (*rte).rtekind == pg_sys::RTEKind::RTE_SUBQUERY)
@@ -192,24 +191,32 @@ unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> 
     new.unwrap_or_else(|| pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx))
 }
 
-/// Adds the enforce calls among the top-level conditions of `quals` to `calls`.
-unsafe fn top_level_calls(quals: *mut pg_sys::Node, calls: &mut Vec<*mut pg_sys::Node>) {
+/// The enforce calls among the top-level conditions of `quals`.
+unsafe fn top_level_calls(quals: *mut pg_sys::Node) -> Vec<*mut pg_sys::Node> {
     let Some(n) = quals.as_ref() else {
-        return;
+        return vec![];
     };
     match n.type_ {
-        NodeTag::T_FuncExpr if is_enforce(quals.cast()) => calls.push(quals),
+        NodeTag::T_FuncExpr if is_enforce(quals.cast()) => vec![quals],
         NodeTag::T_BoolExpr
             if (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR =>
         {
-            for arg in
-                PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args).iter_ptr()
-            {
-                top_level_calls(arg, calls);
-            }
+            PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args)
+                .iter_ptr()
+                .flat_map(|arg| top_level_calls(arg))
+                .collect()
         }
-        _ => {}
+        _ => vec![],
     }
+}
+
+/// The arguments of pgcasbin.enforce(), by position.
+#[derive(Clone, Copy)]
+enum EnforceArg {
+    Request = 0,
+    Model = 1,
+    Context = 2,
+    M = 6,
 }
 
 unsafe fn is_enforce(call: *mut pg_sys::FuncExpr) -> bool {
@@ -271,22 +278,28 @@ struct Inlinable {
 unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined> {
     let args = positional_args(call);
     let name = args
-        .get_ptr(1)
+        .get_ptr(EnforceArg::Model as usize)
         .and_then(|node| text_const(node))
         .ok_or(NotInlined::ModelNotConstant)?;
     let model = Model::new_from_cached(&name)
         .unwrap_or_pg_error()
         .ok_or_else(|| NotInlined::ModelNotFound(name.clone()))?;
-    let context: Vec<String> = (2..7)
+    let context: Vec<String> = (EnforceArg::Context as usize..=EnforceArg::M as usize)
         .map(|i| args.get_ptr(i).and_then(|node| text_const(node)))
         .collect::<Option<_>>()
         .ok_or(NotInlined::ContextNotConstant)?;
-    let [context, r, p, e, m] = [0, 1, 2, 3, 4].map(|i| context[i].as_str());
+    let (context, r, p, e, m) = context
+        .iter()
+        .map(String::as_str)
+        .collect_tuple()
+        .expect("context, r, p, e and m");
     let ctx = model
         .context(context, [r, p, e, m])
         .map_err(NotInlined::Context)?;
     let arity = model.requests[ctx.r].len();
-    let request = args.get_ptr(0).expect("enforce takes a request");
+    let request = args
+        .get_ptr(EnforceArg::Request as usize)
+        .expect("enforce takes a request");
     let (fields, guard): (Vec<*mut pg_sys::Node>, _) = if is_node(request, NodeTag::T_ArrayExpr)
         && !(*request.cast::<pg_sys::ArrayExpr>()).multidims
     {
@@ -386,19 +399,11 @@ unsafe fn rewrite_enforce(
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
     // Fields reading columns of this query level vary per row.
-    let varying: Vec<usize> = (0..fields.len())
-        .filter(|&i| pg_sys::contain_var_clause(fields[i]))
-        .collect();
-    let varying_rindex_bitmap = varying
+    let varying = fields
         .iter()
-        .filter(|&&i| i < 8)
-        .fold(0u8, |bitmap, &i| bitmap | 1 << i);
-    let sql = model.check(ctx, varying_rindex_bitmap);
-    let expr = parse_select(&sql, &types)[0];
-    let (_, mut owner) = crate::model::model_relid_and_owner();
-    check_as_owner(expr, (&raw mut owner).cast());
-    let mut substitution = Substitution::new(&fields);
-    let expr = substitute(expr, (&raw mut substitution).cast());
+        .positions(|&e| pg_sys::contain_var_clause(e))
+        .collect();
+    let expr = inline_expr(&model.check(ctx, varying), &types, &fields);
     let candidates = match crate::candidates::filter(&model, ctx, &fields, queries, top_level) {
         Some(crate::candidates::Listing::Filter(filter)) => Some(filter),
         Some(crate::candidates::Listing::Gate { few, member }) => {
@@ -427,6 +432,20 @@ unsafe fn rewrite_enforce(
             .chain([expr])
             .collect(),
     ))
+}
+
+/// The expression `select_query`, a SELECT of one expression with parameters of `types`, reading
+/// rule tables as their owner and with its parameters replaced by `elems`.
+pub(crate) unsafe fn inline_expr(
+    select_query: &str,
+    types: &[Oid],
+    elems: &[*mut pg_sys::Node],
+) -> *mut pg_sys::Node {
+    let expr = parse_select(select_query, types)[0];
+    let (_, mut owner) = crate::model::model_relid_and_owner();
+    check_as_owner(expr, (&raw mut owner).cast());
+    let mut substitution = Substitution::new(elems);
+    substitute(expr, (&raw mut substitution).cast())
 }
 
 /// Rule tables read by the inserted subqueries are checked as the extension owner, as
@@ -540,9 +559,8 @@ pub(crate) unsafe fn make_and(mut conds: Vec<*mut pg_sys::Node>) -> *mut pg_sys:
     if conds.len() == 1 {
         return conds.pop().expect("one condition");
     }
-    let mut list = PgList::<pg_sys::Node>::new();
-    for cond in conds {
-        list.push(cond);
-    }
-    pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, list.into_pg(), -1).cast()
+    let list = conds
+        .into_iter()
+        .fold(null_mut(), |list, cond| pg_sys::lappend(list, cond.cast()));
+    pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, list, -1).cast()
 }

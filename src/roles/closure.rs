@@ -1,14 +1,12 @@
 //! Transitive closures (`pgcasbin._role_closure_<model>__<gtype>`): a row per member and each role
 //! it reaches, with the number of links between them. With `leafy`, only roles have rows; their
-//! members reach them through their anchors (see `Model::anchor_source`).
+//! members reach them through their anchors (see `Model::anchor_subquery`).
 
-use super::{Changes, ClosureRows};
-use crate::EXTSCHEMA;
+use super::{Changes, ClosureRows, DerivedTable, IvmStmt};
 use crate::Error;
-use crate::model::{Key, Model, RoleDefinition};
+use crate::model::{Key, Model};
 use crate::pg::Quote;
 use itertools::Itertools;
-use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 
 /// Updates the closure of role definition `gtype` for the links a statement changed.
@@ -24,7 +22,7 @@ pub fn update(
     }
     if !(c.is_tree(gtype) && update_tree_link(client, c, gtype, changes)?) {
         let inserted_only = changes.old_rows.is_none();
-        let update = c.ivm_plan(client, "update", gtype, tables, &[], || {
+        let update = c.ivm_plan(client, IvmStmt::Update, gtype, tables, &[], || {
             c.closure_update_stmt(gtype, tables, inserted_only)
         })?;
         client.update(&*update, None, &[])?;
@@ -52,18 +50,16 @@ fn update_tree_link(
         (changes.old_rows, TreeLinkMode::Delete),
         (changes.new_rows, TreeLinkMode::Insert),
     ];
-    for (rows, mode) in links {
-        if let Some(rows) = rows {
-            let kind = match mode {
-                TreeLinkMode::Delete => "tree delete",
-                TreeLinkMode::Insert => "tree insert",
-            };
-            let plan = c.ivm_plan(client, kind, gtype, &[rows], &[], || {
+    links
+        .into_iter()
+        .filter_map(|(rows, mode)| Some((rows?, mode)))
+        .try_for_each(|(rows, mode)| {
+            let plan = c.ivm_plan(client, mode.stmt(), gtype, &[rows], &[], || {
                 c.update_tree_link_stmt(gtype, rows, mode)
             })?;
             client.update(&*plan, None, &[])?;
-        }
-    }
+            Ok::<_, Error>(())
+        })?;
     Ok(true)
 }
 
@@ -72,6 +68,15 @@ fn update_tree_link(
 enum TreeLinkMode {
     Delete,
     Insert,
+}
+
+impl TreeLinkMode {
+    const fn stmt(self) -> IvmStmt {
+        match self {
+            Self::Delete => IvmStmt::TreeDelete,
+            Self::Insert => IvmStmt::TreeInsert,
+        }
+    }
 }
 
 /// Adds the rows of the roles that just got their first member in leafy `gtype`, before the closure
@@ -87,14 +92,10 @@ fn add_new_roles(
     let Some(new_rows) = changes.new_rows else {
         return Ok(());
     };
-    let rows = c.ivm_plan(client, "new roles", gtype, &[new_rows], &[], || {
+    let rows = c.ivm_plan(client, IvmStmt::NewRoles, gtype, &[new_rows], &[], || {
         c.new_role_rows_stmt(gtype, new_rows)
     })?;
     client.update(&*rows, None, &[])?;
-    let own = c.ivm_plan(client, "new roles self", gtype, &[new_rows], &[], || {
-        c.closure_reflexive_insert_stmt(gtype, &format!("SELECT t.role FROM {new_rows} t"))
-    })?;
-    client.update(&*own, None, &[])?;
     Ok(())
 }
 
@@ -109,32 +110,37 @@ fn drop_old_roles(
     let Some(old_rows) = changes.old_rows else {
         return Ok(());
     };
-    let rows = c.ivm_plan(client, "old roles", gtype, &[old_rows], &[], || {
-        let links = c.rule_table(gtype);
-        format!(
-            "DELETE FROM {closure_table} c USING (
-                SELECT DISTINCT t.role FROM {old_rows} t
-                WHERE NOT EXISTS (SELECT 1 FROM {links} l WHERE l.role = t.role)
-            ) r
-            WHERE c.member = r.role AND c.depth > 0",
-            closure_table = c.closure_table(gtype)
-        )
-    })?;
-    client.update(&*rows, None, &[])?;
-    // As for reflexive rows (see `refresh`).
-    let fixed_snapshot = unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
-    if !fixed_snapshot {
-        let columns = c.reflexive_columns(gtype);
-        let [lock, delete] = c.closure_reflexive_delete_stmts(
-            gtype,
-            &format!("SELECT t.role FROM {old_rows} t"),
-            &columns,
-        );
-        for (what, sql) in [("old roles lock", lock), ("old roles self", delete)] {
-            let plan = c.ivm_plan(client, what, gtype, &[old_rows], &[], || sql)?;
-            client.update(&*plan, None, &[])?;
-        }
+    let links = c.rule_table(gtype);
+    let delete_role_rows_stmt = format!(
+        "DELETE FROM {closure_table} c USING (
+            SELECT DISTINCT t.role FROM {old_rows} t
+            WHERE NOT EXISTS (SELECT 1 FROM {links} l WHERE l.role = t.role)
+        ) r
+        WHERE c.member = r.role AND c.depth > 0",
+        closure_table = c.closure_table(gtype)
+    );
+    // As for reflexive rows (see `refresh`); the lock of the depth-0 rows deletes the deeper ones.
+    let fixed_snapshot = crate::pg::fixed_snapshot();
+    if fixed_snapshot {
+        let plan = c.ivm_plan(client, IvmStmt::OldRoles, gtype, &[old_rows], &[], || {
+            delete_role_rows_stmt
+        })?;
+        client.update(&*plan, None, &[])?;
+        return Ok(());
     }
+    let [lock, delete] =
+        c.closure_reflexive_delete_stmts(gtype, &format!("SELECT t.role FROM {old_rows} t"));
+    let lock = format!("WITH role_rows AS ({delete_role_rows_stmt}) {lock}");
+    [
+        (IvmStmt::OldRolesLock, lock),
+        (IvmStmt::OldRolesSelf, delete),
+    ]
+    .into_iter()
+    .try_for_each(|(stmt, sql)| {
+        let plan = c.ivm_plan(client, stmt, gtype, &[old_rows], &[], || sql)?;
+        client.update(&*plan, None, &[])?;
+        Ok::<_, Error>(())
+    })?;
     Ok(())
 }
 
@@ -142,13 +148,13 @@ impl Model {
     /// `pgcasbin._role_closure_{name}__{gtype}`, the transitive closure of one role definition.
     #[inline]
     pub fn closure_table(&self, gtype: Key<'g'>) -> String {
-        format!("{EXTSCHEMA}._role_closure_{}__{gtype}", self.name)
+        self.derived_table(DerivedTable::Closure, gtype)
     }
 
     /// The key of role definition `gtype`'s closure table: `member, dom, role`, without dom if it
     /// has no domain.
     pub fn closure_key_columns(&self, gtype: Key<'g'>) -> &'static str {
-        if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+        if self.has_domain(gtype) {
             "member, dom, role"
         } else {
             "member, role"
@@ -157,7 +163,7 @@ impl Model {
 
     /// Creates the closure table of role definition `gtype`.
     pub fn create_closure_table_stmt(&self, gtype: Key<'g'>) -> String {
-        let dom_def = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+        let dom_def = if self.has_domain(gtype) {
             "dom text NOT NULL,"
         } else {
             ""
@@ -190,7 +196,7 @@ impl Model {
         values: &str,
         dom: &str,
     ) -> (&'static str, String) {
-        if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+        if self.has_domain(gtype) {
             ("member, role, depth, dom", format!("{values}, {dom}"))
         } else {
             ("member, role, depth", values.to_owned())
@@ -236,17 +242,16 @@ impl Model {
     }
 
     /// Statements that drop the reflexive rows of role definition `gtype` for the values
-    /// `values_query` selects that no rule holds in a reflexive column (`columns`) any more: one
+    /// `values_query` selects that no rule holds in a reflexive column any more: one
     /// locking the rows in value order, and one deleting them, which in READ COMMITTED sees the
     /// rules a concurrent insert committed while it waited for the lock. '' stays.
     pub fn closure_reflexive_delete_stmts(
         &self,
         gtype: Key<'g'>,
         values_query: &str,
-        columns: &[(Key<'p'>, usize)],
     ) -> [String; 2] {
         let closure_table = self.closure_table(gtype);
-        let rows = format!(
+        let rows_where_clause = format!(
             "{closure_dom} = '' AND c.depth = 0 AND c.member <> '' AND c.member IN ({values_query})",
             closure_dom = self.dom_column(gtype, "c")
         );
@@ -256,7 +261,8 @@ impl Model {
                 links = self.rule_table(gtype)
             )
         });
-        let held = columns
+        let held_where_clause = self
+            .reflexive_columns(gtype)
             .iter()
             .map(|&(p, j)| {
                 format!(
@@ -268,13 +274,16 @@ impl Model {
             .chain(roles_held)
             .join("");
         [
-            format!("SELECT 1 FROM {closure_table} c WHERE {rows} ORDER BY c.member FOR UPDATE"),
-            format!("DELETE FROM {closure_table} c WHERE {rows}{held}"),
+            format!(
+                "SELECT 1 FROM {closure_table} c WHERE {rows_where_clause} ORDER BY c.member FOR UPDATE"
+            ),
+            format!("DELETE FROM {closure_table} c WHERE {rows_where_clause}{held_where_clause}"),
         ]
     }
 
-    /// Inserts the rows of the roles of `new_rows` of leafy `gtype` that have none: each just got
-    /// its first member, or is a root. A role reaches the roles it links to, and what those reach.
+    /// Inserts the rows of the roles of `new_rows` of leafy `gtype` that have none, each just got
+    /// its first member or is a root, and their depth-0 rows. A role reaches the roles it links
+    /// to, and what those reach.
     fn new_role_rows_stmt(&self, gtype: Key<'g'>, new_rows: &str) -> String {
         let links = self.rule_table(gtype);
         let closure_table = self.closure_table(gtype);
@@ -293,24 +302,30 @@ impl Model {
         };
         let (insert_columns, insert_values) =
             self.closure_insert_row(gtype, "member, role, min(depth)", "dom");
+        // The two inserts write disjoint rows, depth 0 and deeper ones, so their order does not
+        // matter.
         format!(
             "WITH roles AS (
                 SELECT DISTINCT t.role FROM {new_rows} t
                 WHERE NOT EXISTS (SELECT 1 FROM {closure_table} c WHERE c.member = t.role AND c.depth > 0)
+            ), role_rows AS (
+                INSERT INTO {closure_table} ({insert_columns})
+                SELECT {insert_values} FROM (
+                    SELECT r.role AS member, l.role, {link_dom} AS dom, 1 AS depth
+                    FROM roles r, {links} l WHERE l.member = r.role AND l.member <> l.role
+                    UNION ALL
+                    SELECT r.role, c.role, {dom}, 1 + c.depth
+                    FROM roles r, {links} l, {closure_table} c
+                    WHERE l.member = r.role AND l.member <> l.role AND c.member = l.role
+                    AND c.depth > 0 AND {step} AND 1 + c.depth <= {max}
+                ) derived{not_self}
+                GROUP BY dom, member, role
+                ON CONFLICT DO NOTHING
             )
-            INSERT INTO {closure_table} ({insert_columns})
-            SELECT {insert_values} FROM (
-                SELECT r.role AS member, l.role, {link_dom} AS dom, 1 AS depth
-                FROM roles r, {links} l WHERE l.member = r.role AND l.member <> l.role
-                UNION ALL
-                SELECT r.role, c.role, {dom}, 1 + c.depth
-                FROM roles r, {links} l, {closure_table} c
-                WHERE l.member = r.role AND l.member <> l.role AND c.member = l.role
-                AND c.depth > 0 AND {step} AND 1 + c.depth <= {max}
-            ) derived{not_self}
-            GROUP BY dom, member, role
-            ON CONFLICT DO NOTHING",
-            max = self.max_hierarchy_level
+            {reflexive_insert_stmt}",
+            max = self.max_hierarchy_level,
+            reflexive_insert_stmt = self
+                .closure_reflexive_insert_stmt(gtype, &format!("SELECT t.role FROM {new_rows} t"))
         )
     }
 
@@ -329,12 +344,13 @@ impl Model {
             (
                 format!(" WHERE EXISTS (SELECT 1 FROM {links} r WHERE r.role = t.member)"),
                 format!(
-                    "SELECT l.role, 1 FROM {links} l
-                    WHERE l.member = t.role AND {parent_dom} = {link_dom} AND l.member <> l.role
-                    UNION ALL
-                    SELECT c.role, 1 + c.depth FROM {links} l, {closure_table} c
-                    WHERE l.member = t.role AND {parent_dom} = {link_dom} AND l.member <> l.role
-                    AND c.member = l.role AND {closure_dom} = {link_dom} AND c.depth > 0"
+                    "SELECT r.role, r.depth FROM {links} l, LATERAL (
+                        SELECT l.role, 1
+                        UNION ALL
+                        SELECT c.role, 1 + c.depth FROM {closure_table} c
+                        WHERE c.member = l.role AND {closure_dom} = {link_dom} AND c.depth > 0
+                    ) r(role, depth)
+                    WHERE l.member = t.role AND {parent_dom} = {link_dom} AND l.member <> l.role"
                 ),
             )
         } else {
@@ -386,13 +402,9 @@ impl Model {
     }
 
     /// Updates the closure of role definition `gtype` after a statement changed links of concrete
-    /// domains (not a wildcard one), given its transition tables. Only the closure rows of the
-    /// changed links' domains, and in each of the changed members and every member reaching one of
-    /// them, can change. Their paths are walked along their own links of that domain (or the
-    /// wildcard one) until they leave that set, and continue with the unchanged closure rows of the
-    /// member they leave it at, so the cost follows the rows recomputed, not the size of the model.
-    /// A path takes the domain of its first concrete link, so paths of wildcard links only stay
-    /// wildcard rows, which do not change; `target` is the domain whose rows a path is for.
+    /// domains: only the members reaching a changed one are walked, and their paths reuse the
+    /// unchanged closure rows once they leave that set, so the cost follows the rows recomputed.
+    /// `target` is the domain whose rows a path is for.
     fn closure_update_stmt(
         &self,
         gtype: Key<'g'>,
@@ -502,24 +514,20 @@ impl Model {
         )
     }
 
-    /// The `changed` and `affected` CTEs of a closure update, as (member, dom): the members of the
-    /// links a statement changed in their links' domains ('' without one), and in each domain those
-    /// members with every member that reaches one of them there or through wildcard links.
+    /// The `changed_links`, `changed` and `affected` CTEs of a closure update, the latter two as
+    /// (member, dom): the members of the links a statement changed in their links' domains (''
+    /// without one), and in each domain those members with every member that reaches one of them
+    /// there or through wildcard links.
     pub fn affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
         let closure_table = self.closure_table(gtype);
         let reaching_dom_filter = match self.wildcard(gtype) {
-            Some(w) => format!("IN (changed.dom, {})", w.quoted()),
+            Some(w) => format!("IN (changed.dom, {wildcard})", wildcard = w.quoted()),
             None => "= changed.dom".to_owned(),
         };
-        let link_dom = self.dom_column(gtype, "t");
         let closure_dom = self.dom_column(gtype, "c");
-        let changed_links = transition_tables
-            .iter()
-            .map(|table| format!("SELECT t.member, {link_dom} FROM {table} t"))
-            .join(" UNION ");
         format!(
-            "changed(member, dom) AS (
-                {changed_links}
+            "{changed_links}, changed(member, dom) AS (
+                SELECT DISTINCT member, dom FROM changed_links
             ), affected(member, dom) AS (
                 SELECT member, dom FROM changed
                 UNION
@@ -527,7 +535,8 @@ impl Model {
                     SELECT member FROM {closure_table} c
                     WHERE c.role = changed.member AND {closure_dom} {reaching_dom_filter} OFFSET 0
                 ) c
-            )"
+            )",
+            changed_links = self.changed_links_cte(gtype, transition_tables)
         )
     }
 
@@ -600,7 +609,7 @@ impl Model {
                     ELSE {anchor_dom} IN ($3, $4) AND (c.depth = 0 OR {closure_dom} IN ($3, $4))
                         AND c.depth < {max} END
             )",
-            anchors = self.anchor_source(gtype),
+            anchors = self.anchor_subquery(gtype),
             max = self.max_hierarchy_level
         )
     }
@@ -617,55 +626,51 @@ impl Model {
         dom: Option<&str>,
     ) -> ClosureRows {
         let closure_table = self.closure_table(gtype);
-        let doms = |d: &str| match self.wildcard(gtype) {
-            Some(w) => format!("in ({d}, {})", w.quoted()),
+        // Role definitions without a domain have closures without one.
+        let doms = dom.map(|d| match self.wildcard(gtype) {
+            Some(w) => format!("in ({d}, {wildcard})", wildcard = w.quoted()),
             None => format!("= {d}"),
-        };
+        });
+        let rows_dom = doms
+            .as_ref()
+            .map(|doms| format!("({alias}.depth = 0 or {alias}.dom {doms})"));
         if !self.is_leafy(gtype) {
-            let mut conds = vec![];
-            for (column, arg) in [("member", member), ("role", role)] {
-                if let Some(arg) = arg {
-                    conds.push(format!("{alias}.{column} = {arg}"));
-                }
-            }
-            // Role definitions without a domain have closures without one.
-            if let Some(d) = dom {
-                conds.push(format!("({alias}.depth = 0 or {alias}.dom {})", doms(d)));
-            }
+            let conds = [
+                member.map(|m| format!("{alias}.member = {m}")),
+                role.map(|r| format!("{alias}.role = {r}")),
+                rows_dom,
+            ]
+            .into_iter()
+            .flatten()
+            .join(" and ");
             return ClosureRows {
                 from: format!("{closure_table} {alias}"),
-                conds: format!("({})", conds.join(" and ")),
+                conds: format!("({conds})"),
                 member: format!("{alias}.member"),
                 role: format!("{alias}.role"),
             };
         }
         let anchor = format!("{alias}_a");
-        let mut conds = vec![
-            format!("{alias}.member = {anchor}.anchor"),
-            format!(
-                "({anchor}.member = {anchor}.anchor or {alias}.depth < {max})",
-                max = self.max_hierarchy_level
-            ),
-        ];
-        if let Some(member) = member {
-            conds.push(format!("{anchor}.member = {member}"));
-        }
-        if let Some(role) = role {
-            conds.push(format!("{alias}.role = {role}"));
-        }
-        if let Some(d) = dom {
-            let doms = doms(d);
-            conds.push(format!(
-                "({anchor}.member = {anchor}.anchor or {anchor}.dom {doms})"
-            ));
-            conds.push(format!("({alias}.depth = 0 or {alias}.dom {doms})"));
-        }
+        let max = self.max_hierarchy_level;
+        let conds = [
+            Some(format!("{alias}.member = {anchor}.anchor")),
+            Some(format!(
+                "({anchor}.member = {anchor}.anchor or {alias}.depth < {max})"
+            )),
+            member.map(|m| format!("{anchor}.member = {m}")),
+            role.map(|r| format!("{alias}.role = {r}")),
+            doms.map(|doms| format!("({anchor}.member = {anchor}.anchor or {anchor}.dom {doms})")),
+            rows_dom,
+        ]
+        .into_iter()
+        .flatten()
+        .join(" and ");
         ClosureRows {
             from: format!(
                 "{anchors} {anchor}, {closure_table} {alias}",
-                anchors = self.anchor_source(gtype)
+                anchors = self.anchor_subquery(gtype)
             ),
-            conds: format!("({})", conds.join(" and ")),
+            conds: format!("({conds})"),
             member: format!("{anchor}.member"),
             role: format!("{alias}.role"),
         }

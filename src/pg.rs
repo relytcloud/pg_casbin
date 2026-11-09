@@ -1,5 +1,6 @@
 //! Postgres helpers.
 
+use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
@@ -19,6 +20,12 @@ pub fn raise_serialization_failure(e: impl Display) -> ! {
         PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
         e.to_string()
     );
+}
+
+/// Whether the transaction reads one snapshot throughout (REPEATABLE READ or SERIALIZABLE), which
+/// cannot see what committed while it waited for a lock.
+pub fn fixed_snapshot() -> bool {
+    unsafe { pg_sys::XactIsoLevel >= pg_sys::XACT_REPEATABLE_READ as i32 }
 }
 
 /// Raises a Postgres ERROR for an `Err`.
@@ -61,7 +68,7 @@ pub fn is_column_list(columns: &str) -> bool {
             sql.as_ptr(),
             pg_sys::RawParseMode::RAW_PARSE_DEFAULT,
         ));
-        let [stmt] = stmts.iter_ptr().collect::<Vec<_>>()[..] else {
+        let Ok(stmt) = stmts.iter_ptr().exactly_one() else {
             return false;
         };
         let create = (*stmt).stmt;

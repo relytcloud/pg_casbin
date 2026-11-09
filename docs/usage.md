@@ -161,7 +161,15 @@ The functions a matcher may call are also callable from SQL: `key_match`, `key_m
 
 ## Differences from Casbin
 
-Answers match casbin-go, except: roles are followed at most `max_hierarchy_level` links deep (default 10); an empty `priority` sorts last and other non-integer priorities are an error; matching functions follow casbin-rs on edge cases; `<`, `<=`, `>`, `>=` compare bytes.
+Answers are checked against casbin-go (`tests/casbin-go`) and casbin-rs. Where they differ, or casbin-go leaves the result unspecified:
+
+- **Role depth:** at most `max_hierarchy_level` (default 10) links are followed, as in casbin-go; casbin-rs stops one link earlier on simple chains. The limit is applied when closures are built, so changing it means re-creating the model.
+- **`priority(p.eft) || deny`:** the matching rule with the lowest integer `priority` decides; ties keep insertion order, as casbin-go keeps load order. An empty `priority` sorts last and other non-integer ones are an error, where casbin-go's result depends on load order. casbin-rs ignores the priority field.
+- **`subjectPriority(p.eft) || deny`:** subjects are ordered by their level in `g`, as in casbin-go, the domain taken from a policy field named `dom`. A subject reachable along several paths takes the deepest level, where casbin-go depends on map order. Levels are capped at 64, and members of cycles no root reaches get level 1. Only contexts whose effect is `subjectPriority` order by subject level; casbin-go does so in every context when `e` is `subjectPriority`, and in none otherwise. casbin-rs lacks this effect.
+- **Matching functions** follow casbin-rs on edge cases.
+- **`<`, `<=`, `>`, `>=`** compare bytes (`collate "C"`), like Go string comparison.
+- **Enforce contexts** follow casbin-go; casbin-rs reads only a field named `eft` of `p`, and evaluates a matcher not mentioning the policy definition once per rule. A context naming a missing or unread definition is an error, where casbin-go reports a recovered panic.
+- **Consistency:** a check sees exactly the rules visible to its transaction, its own changes included; there is no in-memory policy to reload or keep in sync with a watcher.
 
 ## Common mistakes
 

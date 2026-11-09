@@ -5,8 +5,9 @@
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Bound, Operand, equality};
-use crate::model::{Key, MAX_RULE_COLUMNS, Matcher, Model, PType, RoleDefinition};
+use crate::model::{Key, MAX_RULE_COLUMNS, Matcher, Model, PType};
 use crate::pg::Quote;
+use crate::roles::DerivedTable;
 use itertools::Itertools;
 use rhai::Expr;
 use std::collections::HashMap;
@@ -19,19 +20,23 @@ impl Model {
     /// `pgcasbin.rule_{name}`, the view of the model's rules in Casbin's SQL adapter layout.
     #[inline]
     fn rule_view(&self) -> String {
-        format!("{EXTSCHEMA}.rule_{}", self.name)
+        format!("{EXTSCHEMA}.rule_{name}", name = self.name)
     }
 
     /// `pgcasbin.rule_{name}__{ptype}`, the rules of one rule type.
     #[inline]
     pub fn rule_table(&self, ptype: impl Into<PType>) -> String {
-        format!("{EXTSCHEMA}.rule_{}__{}", self.name, ptype.into())
+        format!(
+            "{EXTSCHEMA}.rule_{name}__{ptype}",
+            name = self.name,
+            ptype = ptype.into()
+        )
     }
 
     /// The domain column of role definition `gtype`'s tables, qualified by `alias`: `alias.dom`,
     /// or '' if it has no domain, as these tables then have no domain column.
     pub fn dom_column(&self, gtype: Key<'g'>, alias: &str) -> String {
-        if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+        if self.has_domain(gtype) {
             format!("{alias}.dom")
         } else {
             "''::text".to_owned()
@@ -99,11 +104,9 @@ impl Model {
 
     /// The table constraints of role definition `gtype`'s links as a tree, each followed by a
     /// comma: one role per member in each domain, no self link, and no link in the wildcard
-    /// domain. A longer cycle makes a member its own role in the closure, whose check `acyclic`
-    /// rejects it. Constraint names are per table, but the unique one names an index, which is
-    /// per schema.
+    /// domain; longer cycles are rejected by the closure.
     fn tree_constraint_defs(&self, gtype: Key<'g'>) -> String {
-        let one_role = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
+        let one_role = if self.has_domain(gtype) {
             "dom, member"
         } else {
             "member"
@@ -114,7 +117,10 @@ impl Model {
             name = self.name
         );
         if let Some(w) = self.wildcard(gtype) {
-            defs += &format!(" CONSTRAINT no_wildcard CHECK (dom <> {}),", w.quoted());
+            defs += &format!(
+                " CONSTRAINT no_wildcard CHECK (dom <> {wildcard}),",
+                wildcard = w.quoted()
+            );
         }
         defs
     }
@@ -135,7 +141,7 @@ impl Model {
         ]
         .into_iter()
         .map(move |(event, transition_tables)| {
-            let trigger = format!("rule_{}", event.to_lowercase());
+            let trigger = format!("rule_{event}", event = event.to_lowercase());
             format!(
                 "CREATE TRIGGER {trigger}
                 AFTER {event} ON {rule_table} {transition_tables}
@@ -255,25 +261,29 @@ impl Model {
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
             // The primary key, on the fields in order, serves one whose columns lead it.
-            for i in 0..bound_columns.len() {
-                let rest = bound_columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, c)| c);
-                let index_columns: Vec<&String> =
-                    std::iter::once(&bound_columns[i]).chain(rest).collect();
-                let covered = primary_key
-                    .iter()
-                    .take(index_columns.len())
-                    .eq(index_columns.iter().copied());
-                if !covered {
-                    yield (
-                        policy_table.clone(),
-                        Suggested::Index,
-                        index_columns.iter().join(", "),
-                    );
-                }
+            let indexes = bound_columns
+                .iter()
+                .enumerate()
+                .map(|(i, lead)| {
+                    std::iter::once(lead)
+                        .chain(
+                            bound_columns
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(j, c)| (j != i).then_some(c)),
+                        )
+                        .collect_vec()
+                })
+                .filter(|index_columns| {
+                    !primary_key
+                        .iter()
+                        .take(index_columns.len())
+                        .eq(index_columns.iter().copied())
+                })
+                .map(|index_columns| index_columns.iter().join(", "))
+                .collect_vec();
+            for index_columns in indexes {
+                yield (policy_table.clone(), Suggested::Index, index_columns);
             }
             if bound_columns.len() > 1 {
                 yield (
@@ -285,28 +295,29 @@ impl Model {
         }
     }
 
-    /// A query listing the statements that drop the indexes and extended statistics
-    /// `create_suggested_index_stmt_iter` made on the model's tables.
-    pub fn drop_suggested_index_stmts_query(&self) -> String {
+    /// A query selecting the statement that drops the indexes and extended statistics
+    /// `create_suggested_index_stmt_iter` made on the model's tables, NULL if there are none.
+    pub fn drop_suggested_indexes_query(&self) -> String {
         let tables = Self::tables_query(&self.name, "oid");
         let suggested = format!("'{SUGGESTED_SUFFIX}[0-9]+$'");
         format!(
-            "SELECT pg_catalog.format('DROP INDEX %s', i.indexrelid::pg_catalog.regclass)
-            FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
-            WHERE i.indrelid IN ({tables}) AND c.relname ~ {suggested}
-            UNION ALL
-            SELECT pg_catalog.format('DROP STATISTICS %s.%I', s.stxnamespace::pg_catalog.regnamespace, s.stxname)
-            FROM pg_catalog.pg_statistic_ext s
-            WHERE s.stxrelid IN ({tables}) AND s.stxname ~ {suggested}"
+            "SELECT pg_catalog.string_agg(stmt, '; ') FROM (
+                SELECT pg_catalog.format('DROP INDEX %s', i.indexrelid::pg_catalog.regclass)
+                FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+                WHERE i.indrelid IN ({tables}) AND c.relname ~ {suggested}
+                UNION ALL
+                SELECT pg_catalog.format('DROP STATISTICS %s.%I', s.stxnamespace::pg_catalog.regnamespace, s.stxname)
+                FROM pg_catalog.pg_statistic_ext s
+                WHERE s.stxrelid IN ({tables}) AND s.stxname ~ {suggested}
+            ) drops(stmt)"
         )
     }
 
-    /// A query selecting `column` of pg_class for the tables of model `name`: its rule tables and
-    /// the tables derived from them, found by name. Takes only the name: a model compiled by an
-    /// older pg_casbin cannot be loaded, yet must stay droppable. `rule_{name}__` starts no other
-    /// model's names, as model names have no `__`.
+    /// A query selecting `column` of pg_class for the tables of model `name`, found by name only,
+    /// so that a model an older pg_casbin compiled stays droppable.
     pub fn tables_query(model: &str, column: &str) -> String {
-        let name_filters = ["rule", "_role_closure", "_role_node", "_role_path"]
+        let name_filters = std::iter::once("rule")
+            .chain(DerivedTable::PER_ROLE_DEFINITION.map(DerivedTable::prefix))
             .map(|t| {
                 let prefix = format!("{t}_{model}__").quoted();
                 format!("pg_catalog.starts_with(relname, {prefix})")
@@ -317,29 +328,30 @@ impl Model {
             WHERE relnamespace = {schema}::pg_catalog.regnamespace AND relkind = 'r'
             AND ({name_filters} OR relname = {subject_level_table})",
             schema = EXTSCHEMA.quoted(),
-            subject_level_table = format!("_subject_level_{model}").quoted()
+            subject_level_table = format!(
+                "{prefix}_{model}",
+                prefix = DerivedTable::SubjectLevel.prefix()
+            )
+            .quoted()
         )
     }
 
-    /// Creates or replaces view pgcasbin.rule, every model's rules in Casbin's SQL adapter layout,
-    /// over the views of `models`.
-    pub fn create_rule_view_stmt(models: &[String]) -> String {
-        let rule_selects = models
-            .iter()
-            .map(|m| {
-                format!(
-                    "SELECT id, {model}::text AS model, ptype, v0, v1, v2, v3, v4, v5 FROM {EXTSCHEMA}.rule_{m}",
-                    model = m.quoted()
-                )
-            })
-            .chain(std::iter::once(
-                "SELECT NULL::bigint AS id, NULL::text AS model, NULL::text AS ptype, \
-                 NULL::text AS v0, NULL::text AS v1, NULL::text AS v2, \
-                 NULL::text AS v3, NULL::text AS v4, NULL::text AS v5 WHERE false"
-                    .to_owned(),
-            ))
-            .join(" UNION ALL ");
-        format!("CREATE OR REPLACE VIEW {EXTSCHEMA}.rule AS {rule_selects}")
+    /// A query selecting the statement that creates or replaces view pgcasbin.rule, every model's
+    /// rules in Casbin's SQL adapter layout, over the views of the models in pgcasbin.model.
+    pub fn create_rule_view_query() -> String {
+        let empty_select = "SELECT NULL::bigint AS id, NULL::text AS model, NULL::text AS ptype, \
+            NULL::text AS v0, NULL::text AS v1, NULL::text AS v2, \
+            NULL::text AS v3, NULL::text AS v4, NULL::text AS v5 WHERE false";
+        format!(
+            "SELECT 'CREATE OR REPLACE VIEW {EXTSCHEMA}.rule AS ' || pg_catalog.concat_ws(' UNION ALL ',
+                pg_catalog.string_agg(pg_catalog.format(
+                    'SELECT id, %L::text AS model, ptype, v0, v1, v2, v3, v4, v5 FROM {EXTSCHEMA}.%I',
+                    m.name, 'rule_' || m.name
+                ), ' UNION ALL ' ORDER BY m.name),
+                {empty_select})
+            FROM {EXTSCHEMA}.model m",
+            empty_select = empty_select.quoted()
+        )
     }
 }
 
@@ -347,55 +359,49 @@ impl Bound<'_> {
     /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
     /// the rule side of a role call whose other side is a request field or literal.
     fn bound_columns(&self, root: &Expr) -> Vec<String> {
-        let mut cols: Vec<usize> = vec![];
-        let mut add_column = |o: Option<Operand>| {
-            if let Some(Operand::P(i)) = o
-                && !cols.contains(&i)
-            {
-                cols.push(i);
-            }
-        };
-        let is_request = |o: &Option<Operand>| matches!(o, Some(Operand::R(_)));
-        matcher::walk(root, &mut |e| {
-            if let Some((l, r)) = equality(e) {
-                let (l, r) = (self.resolve(l), self.resolve(r));
-                if is_request(&r) {
-                    add_column(l);
-                }
-                if is_request(&l) {
-                    add_column(r);
-                }
-            }
-            if let Expr::Or(xs, _) = e
-                && let Some((col, values)) = self.any_of(xs)
-                && values.iter().any(|v| matches!(v, Operand::R(_)))
-            {
-                add_column(Some(col));
-            }
-            let role_args = match e {
-                Expr::FnCall(f, _)
-                    if f.op_token.is_none()
-                        && f.name.parse().is_ok_and(|g| self.model.role(g).is_some()) =>
-                {
-                    Some(&f.args)
-                }
-                _ => None,
-            };
-            if let Some(args) = role_args {
-                let ops: Vec<Option<Operand>> =
-                    args.iter().take(2).map(|a| self.resolve(a)).collect();
-                let fixed =
-                    |o: &Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
-                if fixed(&ops[0]) {
-                    add_column(ops[1]);
-                }
-                if fixed(&ops[1]) {
-                    add_column(ops[0]);
-                }
-            }
-        });
+        let is_request = |o: Option<Operand>| matches!(o, Some(Operand::R(_)));
+        let fixed = |o: Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
         let fields = &self.model.policies[self.p.expect("reads p fields")];
-        cols.into_iter()
+        matcher::walk(root)
+            .flat_map(|e| {
+                let compared = equality(e).map(|(l, r)| (self.resolve(l), self.resolve(r)));
+                let any_of = match e {
+                    Expr::Or(xs, _) => self
+                        .any_of(xs)
+                        .filter(|(_, values)| values.iter().any(|v| matches!(v, Operand::R(_))))
+                        .map(|(column, _)| column),
+                    _ => None,
+                };
+                let role_args = match e {
+                    Expr::FnCall(f, _)
+                        if f.op_token.is_none()
+                            && f.name.parse().is_ok_and(|g| self.model.role(g).is_some()) =>
+                    {
+                        f.args
+                            .iter()
+                            .take(2)
+                            .map(|a| self.resolve(a))
+                            .collect_tuple()
+                    }
+                    _ => None,
+                };
+                [
+                    compared
+                        .filter(|&(_, r)| is_request(r))
+                        .and_then(|(l, _)| l),
+                    compared
+                        .filter(|&(l, _)| is_request(l))
+                        .and_then(|(_, r)| r),
+                    any_of,
+                    role_args.filter(|&(m, _)| fixed(m)).and_then(|(_, r)| r),
+                    role_args.filter(|&(_, r)| fixed(r)).and_then(|(m, _)| m),
+                ]
+            })
+            .filter_map(|o| match o {
+                Some(Operand::P(i)) => Some(i),
+                _ => None,
+            })
+            .unique()
             .map(|i| fields[i].as_ref().ident())
             .collect()
     }

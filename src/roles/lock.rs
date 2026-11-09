@@ -1,8 +1,9 @@
 //! Locks of concurrent role updates: on the nodes they touch, rows of
 //! `pgcasbin._role_node_<model>__<gtype>`, so only overlapping ones wait for each other.
 
+use super::IvmStmt;
 use crate::Error;
-use crate::model::{Effect, Key, Model, RoleDefinition};
+use crate::model::{Effect, Key, Model};
 use crate::pg::Quote;
 use itertools::Itertools;
 use pgrx::prelude::*;
@@ -19,26 +20,17 @@ pub enum IvmMode {
 /// Closure updates touching more nodes than this lock the whole role definition instead.
 const NODE_LOCK_LIMIT: i64 = 10_000;
 
-/// Locks, until commit, what updating role definition `gtype` for transition `tables` reads and
-/// writes, so concurrent updates of the same nodes in the same domain run in turn. Returns whether
-/// to update or rebuild.
-///
-/// The closure table's lock stands for the whole definition, also for a deep tree:
-/// - SHARE ROW EXCLUSIVE for rebuilds, updates of over `NODE_LOCK_LIMIT` nodes, and g of a
-///   subjectPriority model, whose subject levels read all of g.
-/// - ROW EXCLUSIVE otherwise, which keeps those out, plus the rows of the touched nodes (see
-///   `lock_nodes_stmt`), listed and locked again until their set stops changing, as waiting may
-///   let others change it.
-///
-/// Under REPEATABLE READ and SERIALIZABLE the snapshot cannot see what was waited for, so a busy
-/// lock raises a serialization failure instead.
+/// Locks, until commit, what updating role definition `gtype` for transition `tables` touches, so
+/// only concurrent updates of the same nodes in the same domain run in turn; returns whether to
+/// update or rebuild. Large or whole-definition changes lock the closure table instead, and with a
+/// fixed snapshot a busy lock raises a serialization failure, as waiting would not help.
 pub fn lock_update(
     client: &mut SpiClient,
     c: &Model,
     gtype: Key<'g'>,
     tables: Option<&[&str]>,
 ) -> Result<IvmMode, Error> {
-    let fixed_snapshot = unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
+    let fixed_snapshot = crate::pg::fixed_snapshot();
     let raise_conflict = || -> ! {
         crate::pg::raise_serialization_failure(Error::ConcurrentRoleChange(c.name.clone()))
     };
@@ -62,10 +54,11 @@ pub fn lock_update(
 
     // Wildcard links changed: rows of any domain may follow, so rebuild under the table lock.
     if let Some(wildcard) = c.wildcard(gtype) {
-        let check = c.ivm_plan(client, "wildcard", gtype, tables, &[], || {
+        let check = c.ivm_plan(client, IvmStmt::Wildcard, gtype, tables, &[], || {
+            let wildcard = wildcard.quoted();
             let wildcard_links = tables
                 .iter()
-                .map(|t| format!("SELECT 1 FROM {t} WHERE dom = {}", wildcard.quoted()))
+                .map(|table| format!("SELECT 1 FROM {table} WHERE dom = {wildcard}"))
                 .join(" UNION ALL ");
             format!("SELECT EXISTS ({wildcard_links})")
         })?;
@@ -87,14 +80,14 @@ pub fn lock_update(
     }
     // A round lists the nodes and, if there are at most `limit`, locks them; it returns their
     // count and a digest of their set.
-    let kind = if fixed_snapshot {
-        "lock skip locked"
+    let stmt = if fixed_snapshot {
+        IvmStmt::LockSkipLocked
     } else {
-        "lock"
+        IvmStmt::Lock
     };
     let round = c.ivm_plan(
         client,
-        kind,
+        stmt,
         gtype,
         tables,
         &[PgOid::from(pg_sys::INT8OID)],
@@ -131,15 +124,25 @@ impl Model {
     /// `pgcasbin._role_node_{name}__{gtype}`, the lockable nodes of one role definition.
     #[inline]
     pub fn node_table(&self, gtype: Key<'g'>) -> String {
-        format!("{}._role_node_{}__{gtype}", crate::EXTSCHEMA, self.name)
+        self.derived_table(super::DerivedTable::Node, gtype)
+    }
+
+    /// The key of role definition `gtype`'s node table: `dom, member`, without dom if it has no
+    /// domain.
+    fn node_key_columns(&self, gtype: Key<'g'>) -> &'static str {
+        if self.has_domain(gtype) {
+            "dom, member"
+        } else {
+            "member"
+        }
     }
 
     /// Creates the node table of role definition `gtype`.
     pub fn create_node_table_stmt(&self, gtype: Key<'g'>) -> String {
-        let (dom_def, node_key) = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-            ("dom text NOT NULL,", "dom, member")
+        let dom_def = if self.has_domain(gtype) {
+            "dom text NOT NULL,"
         } else {
-            ("", "member")
+            ""
         };
         format!(
             "CREATE TABLE {node_table} (
@@ -147,18 +150,15 @@ impl Model {
                 member text NOT NULL,
                 PRIMARY KEY ({node_key})
             )",
-            node_table = self.node_table(gtype)
+            node_table = self.node_table(gtype),
+            node_key = self.node_key_columns(gtype)
         )
     }
 
-    /// One round of node locking for a closure update. The nodes it touches, per changed domain,
-    /// are its affected members, whose closure rows it rewrites, and the members their links lead to
-    /// outside them, whose closure rows it reuses; two updates can interfere only if one rewrites a
-    /// node the other touches in the same domain. With at most $1 nodes, adds their missing
-    /// `role_node` rows, which other updates wait for until commit like for a lock, and locks the
-    /// others in (dom, member) order: FOR UPDATE if rewritten, else FOR KEY SHARE; with
-    /// `skip_locked`, a row another transaction holds is skipped rather than waited for. Returns the
-    /// node count, a digest of the node set and the rows locked or added.
+    /// One round of node locking for a closure update: two updates interfere only if one rewrites
+    /// a node the other touches in the same domain, so with at most $1 nodes it locks the rewritten
+    /// ones exclusively and the reused ones shared. Returns the node count, a digest of the node
+    /// set and the rows locked or added.
     fn lock_nodes_stmt(
         &self,
         gtype: Key<'g'>,
@@ -173,15 +173,11 @@ impl Model {
         };
         let node_table = self.node_table(gtype);
         let node_dom = self.dom_column(gtype, "n");
-        let node_columns = if self.role(gtype).is_some_and(RoleDefinition::has_domain) {
-            "dom, member"
-        } else {
-            "member"
-        };
+        let node_columns = self.node_key_columns(gtype);
         let wait = if skip_locked { " SKIP LOCKED" } else { "" };
         let link_dom = self.dom_column(gtype, "l");
         let dom_filter = match self.wildcard(gtype) {
-            Some(w) => format!("IN (affected.dom, {})", w.quoted()),
+            Some(w) => format!("IN (affected.dom, {wildcard})", wildcard = w.quoted()),
             None => "= affected.dom".to_owned(),
         };
         // Each node row is locked by a LATERAL lookup the planner cannot turn into a join on its
@@ -190,21 +186,14 @@ impl Model {
         // member, from the rows of the roles it links to. Updates changing the links of a node, or
         // the links to it, lock it in domain '' too, and the roles it links to as reused.
         let changed_roles = if self.is_leafy(gtype) {
-            let role_table = self.rule_table(gtype);
-            let link_dom = self.dom_column(gtype, "l");
-            transition_tables
-                .iter()
-                .map(|table| {
-                    format!(
-                        " UNION SELECT '', t.member, true FROM {table} t
-                        UNION SELECT '', t.role, true FROM {table} t
-                        UNION SELECT l.dom, l.role, false FROM {table} t, LATERAL (
-                            SELECT {link_dom} AS dom, l.role FROM {role_table} l
-                            WHERE l.member = t.role AND l.member <> l.role OFFSET 0
-                        ) l"
-                    )
-                })
-                .join("")
+            format!(
+                " UNION SELECT '', t.member, true FROM changed_links t
+                UNION SELECT '', t.role, true FROM changed_links t
+                UNION SELECT l.dom, l.role, false FROM changed_links t, LATERAL (
+                    SELECT {link_dom} AS dom, l.role FROM {role_table} l
+                    WHERE l.member = t.role AND l.member <> l.role OFFSET 0
+                ) l"
+            )
         } else {
             String::new()
         };

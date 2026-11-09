@@ -30,21 +30,23 @@ fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
                 &[],
             )?;
             // The old key, check, triggers and statistics.
-            let drops = client
+            let drop_stmt = client
                 .select(
-                    "SELECT pg_catalog.format('ALTER TABLE %s DROP CONSTRAINT %I', conrelid::pg_catalog.regclass, conname)
-                    FROM pg_catalog.pg_constraint WHERE conrelid = $1::pg_catalog.regclass
-                    UNION ALL
-                    SELECT pg_catalog.format('DROP TRIGGER %I ON %s', tgname, tgrelid::pg_catalog.regclass)
-                    FROM pg_catalog.pg_trigger WHERE tgrelid = $1::pg_catalog.regclass
-                    UNION ALL
-                    SELECT pg_catalog.format('DROP STATISTICS %s.%I', stxnamespace::pg_catalog.regnamespace, stxname)
-                    FROM pg_catalog.pg_statistic_ext WHERE stxrelid = $1::pg_catalog.regclass",
-                    None,
+                    "SELECT pg_catalog.string_agg(stmt, '; ') FROM (
+                        SELECT pg_catalog.format('ALTER TABLE %s DROP CONSTRAINT %I', conrelid::pg_catalog.regclass, conname)
+                        FROM pg_catalog.pg_constraint WHERE conrelid = $1::pg_catalog.regclass
+                        UNION ALL
+                        SELECT pg_catalog.format('DROP TRIGGER %I ON %s', tgname, tgrelid::pg_catalog.regclass)
+                        FROM pg_catalog.pg_trigger WHERE tgrelid = $1::pg_catalog.regclass
+                        UNION ALL
+                        SELECT pg_catalog.format('DROP STATISTICS %s.%I', stxnamespace::pg_catalog.regnamespace, stxname)
+                        FROM pg_catalog.pg_statistic_ext WHERE stxrelid = $1::pg_catalog.regclass
+                    ) drops(stmt)",
+                    Some(1),
                     &[rule_table.as_str().into()],
                 )?
-                .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                .collect::<Result<Vec<_>, _>>()?;
+                .first()
+                .get_one::<&str>()?;
             let unused_columns = (field_columns.len()..MAX_RULE_COLUMNS)
                 .map(|i| format!(", DROP COLUMN v{i}"))
                 .join("");
@@ -59,25 +61,24 @@ fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
                 "ALTER TABLE {rule_table} ADD PRIMARY KEY ({primary_key})",
                 primary_key = field_columns.join(", ")
             )));
-            for stmt in drops
+            drop_stmt
                 .into_iter()
-                .chain(rebuilt)
+                .try_for_each(|stmt| client.update(stmt, None, &[]).map(drop))?;
+            rebuilt
                 .chain(c.create_trigger_stmt_iter(ptype))
-            {
-                client.update(&stmt, None, &[])?;
-            }
+                .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
             // Indexes left after the constraints, all suggested by 0.3.0.
-            let index_drops = client
+            let drop_index_stmt = client
                 .select(
-                    "SELECT pg_catalog.format('DROP INDEX %s', indexrelid::pg_catalog.regclass)
+                    "SELECT 'DROP INDEX ' || pg_catalog.string_agg(indexrelid::pg_catalog.regclass::text, ', ')
                     FROM pg_catalog.pg_index WHERE indrelid = $1::pg_catalog.regclass AND NOT indisprimary",
-                    None,
+                    Some(1),
                     &[rule_table.as_str().into()],
                 )?
-                .map(|row| row.get::<String>(1).map(Option::unwrap_or_default))
-                .collect::<Result<Vec<_>, _>>()?;
-            for stmt in index_drops {
-                client.update(&stmt, None, &[])?;
+                .first()
+                .get_one::<&str>()?;
+            if let Some(stmt) = drop_index_stmt {
+                client.update(stmt, None, &[])?;
             }
         }
         client.update(&format!("DROP TABLE {EXTSCHEMA}.rule_{model}"), None, &[])?;

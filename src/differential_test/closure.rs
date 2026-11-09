@@ -5,6 +5,7 @@ use pgrx::prelude::*;
 #[pg_schema]
 mod tests {
     use super::super::*;
+    use crate::model::RoleFlags;
 
     #[pg_test]
     fn rule_writes_update_the_closure() {
@@ -71,9 +72,9 @@ mod tests {
                 "insert into pgcasbin.rule_{model}__g values (default, 'a3', 'a4', 'd2')"
             ))
             .unwrap();
-            assert!(pg_enforce_has_link(model, "a1", "a4", "d2"));
-            assert!(pg_enforce_has_link(model, "a1", "a3", "d1"));
-            assert!(!pg_enforce_has_link(model, "a4", "a1", "d2"));
+            assert!(has_link(model, "a1", "a4", "d2"));
+            assert!(has_link(model, "a1", "a3", "d1"));
+            assert!(!has_link(model, "a4", "a1", "d2"));
             assert_closure_matches_rebuild(model, "a link below a wildcard one");
         }
     }
@@ -145,11 +146,11 @@ mod tests {
             let m = crate::model::Model::new_from_cached(model)
                 .unwrap()
                 .unwrap();
-            for (g, _) in m.role_types() {
-                for sql in m.rebuild_stmt_iter(g) {
-                    client.update(sql.as_str(), None, &[]).unwrap();
-                }
-            }
+            m.role_types()
+                .flat_map(|(g, _)| m.rebuild_stmt_iter(g))
+                .for_each(|stmt| {
+                    client.update(stmt.as_str(), None, &[]).unwrap();
+                });
         });
         assert_eq!(maintained, closure_rows(model), "{model} after {step}");
     }
@@ -158,33 +159,22 @@ mod tests {
     /// limit.
     #[pg_test]
     fn closure_is_maintained_incrementally() {
-        for (model, level, wildcard, leafy) in [
-            ("ivm", 3, "'*'", false),
-            ("ivm_plain", 10, "null", false),
-            ("ivm_leafy", 3, "'*'", true),
-            ("ivm_leafy_plain", 10, "null", true),
+        for (model, level, wildcard, conf) in [
+            ("ivm", 3, "'*'", RBAC_DOM.to_owned()),
+            ("ivm_plain", 10, "null", RBAC_DOM.to_owned()),
+            ("ivm_leafy", 3, "'*'", leafy_conf(RBAC_DOM)),
+            ("ivm_leafy_plain", 10, "null", leafy_conf(RBAC_DOM)),
         ] {
-            let conf = if leafy {
-                leafy_conf(RBAC_DOM)
-            } else {
-                RBAC_DOM.to_owned()
-            };
             Spi::run(&format!(
                 "select pgcasbin.create_model($c${conf}$c$, '{model}', {level}, {wildcard})"
             ))
             .unwrap();
-            let mut seed: u64 = 7;
-            let mut next = |n: usize| {
-                seed = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (seed >> 33) as usize % n
-            };
+            let mut rng = Rng(7);
             for step in 0..80 {
-                let (gtype, dom) = if next(3) == 0 {
+                let (gtype, dom) = if rng.below(3) == 0 {
                     ("g2", None)
                 } else {
-                    ("g", Some(["d1", "d2", "*"][next(3)]))
+                    ("g", Some(*rng.pick(&["d1", "d2", "*"])))
                 };
                 let (columns, dom_value, same_dom) = match dom {
                     Some(d) => (
@@ -194,33 +184,39 @@ mod tests {
                     ),
                     None => ("member, role", String::new(), ""),
                 };
-                let node = |i: usize| format!("a{i}");
+                let node = |rng: &mut Rng| format!("a{i}", i = rng.below(7));
                 let leaf = format!("pgcasbin.rule_{model}__{gtype}");
-                let sql = match next(9) {
+                let stmt = match rng.below(9) {
                     0..=2 => {
-                        let count = 1 + next(4);
-                        let rows: Vec<String> = std::iter::repeat_with(|| {
-                            format!("('{}', '{}'{dom_value})", node(next(7)), node(next(7)))
+                        let count = 1 + rng.below(4) as usize;
+                        let values = std::iter::repeat_with(|| {
+                            format!(
+                                "('{member}', '{role}'{dom_value})",
+                                member = node(&mut rng),
+                                role = node(&mut rng)
+                            )
                         })
                         .take(count)
-                        .collect();
+                        .join(", ");
                         format!(
-                            "insert into {leaf} ({columns}) values {} on conflict do nothing",
-                            rows.join(", ")
+                            "insert into {leaf} ({columns}) values {values} on conflict do nothing"
                         )
                     }
-                    3..=5 => format!("delete from {leaf} where member = '{}'", node(next(7))),
+                    3..=5 => format!(
+                        "delete from {leaf} where member = '{member}'",
+                        member = node(&mut rng)
+                    ),
                     6 | 7 => format!(
                         "update {leaf} r set role = '{to}' \
                          where ctid = (select ctid from {leaf} where member = '{from}' limit 1) \
                          and not exists (select 1 from {leaf} o where o.member = r.member and o.role = '{to}'{same_dom})",
-                        from = node(next(7)),
-                        to = node(next(7)),
+                        from = node(&mut rng),
+                        to = node(&mut rng),
                     ),
                     _ => format!("truncate {leaf}"),
                 };
-                Spi::run(&sql).unwrap();
-                assert_closure_matches_rebuild(model, &format!("step {step}: {sql}"));
+                Spi::run(&stmt).unwrap();
+                assert_closure_matches_rebuild(model, &format!("step {step}: {stmt}"));
             }
             assert!(
                 !closure_rows(model).is_empty(),
@@ -240,16 +236,10 @@ mod tests {
         ))
         .unwrap();
         assert_closure_matches_rebuild("tree", "load");
-        let mut seed: u64 = 11;
-        let mut next = |n: u64| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (seed >> 33) % n
-        };
+        let mut rng = Rng(11);
         for step in 0..60 {
-            let (node, to) = (1 + next(299), next(300));
-            let sql = match next(4) {
+            let (node, to) = (1 + rng.below(299), rng.below(300));
+            let stmt = match rng.below(4) {
                 0 => format!(
                     "update pgcasbin.rule_tree__g2 set role = 'n{to}' where member = 'n{node}'
                      and not exists (select 1 from pgcasbin.rule_tree__g2 where (member, role) = ('n{node}', 'n{to}'))"
@@ -263,29 +253,35 @@ mod tests {
                     "insert into pgcasbin.rule_tree__g2 (member, role) values ('f{step}', 'n{to}')"
                 ),
             };
-            Spi::run(&sql).unwrap();
-            assert_closure_matches_rebuild("tree", &format!("step {step}: {sql}"));
+            Spi::run(&stmt).unwrap();
+            assert_closure_matches_rebuild("tree", &format!("step {step}: {stmt}"));
         }
     }
 
-    /// Runs `sql`, returning `ok` or the message of the error it raised, which rolls it back.
-    fn try_sql(sql: &str) -> String {
+    /// Runs `stmt`, returning `ok` or the message of the error it raised, which rolls it back.
+    fn try_sql(stmt: &str) -> String {
         Spi::run(
             "create or replace function pg_temp.try_sql(q text) returns text language plpgsql as $$
              begin execute q; return 'ok'; exception when others then return sqlerrm; end $$",
         )
         .unwrap();
-        texts(&format!("select pg_temp.try_sql($q${sql}$q$)"))[0].clone()
+        texts(&format!("select pg_temp.try_sql($q${stmt}$q$)"))[0].clone()
     }
 
     /// Links of a tree have one role per member in each domain, none in the wildcard domain, and
     /// no cycle, whether a statement writes one link or many.
     #[pg_test]
     fn tree_links_are_checked() {
-        for (model, hints) in [("tlinks", ""), ("tlinks_deep", "#[pg_casbin.hints] deep\n")] {
+        for (model, flags) in [
+            ("tlinks", RoleFlags::TREE),
+            ("tlinks_deep", RoleFlags::TREE | RoleFlags::DEEP),
+        ] {
             let conf = RBAC_DOM.replace(
                 "g = _, _, _\n",
-                &format!("g = _, _, _\n#[pg_casbin.constraints] tree\n{hints}"),
+                &format!(
+                    "g = _, _, _\n{directives}",
+                    directives = flags.directive_lines()
+                ),
             );
             setup_with(model, &conf, "g, a, b, d1\ng, b, c, d1", Some("*"));
             let insert = |values: &str| {
@@ -308,14 +304,14 @@ mod tests {
                 .contains(cycle)
             );
             assert_eq!(insert("('c', 'r', 'd1'), ('r', 's', 'd1')"), "ok");
-            assert!(pg_enforce_has_link(model, "a", "s", "d1"));
-            assert!(!pg_enforce_has_link(model, "s", "a", "d1"));
-            assert!(!pg_enforce_has_link(model, "a", "s", "d2"));
+            assert!(has_link(model, "a", "s", "d1"));
+            assert!(!has_link(model, "s", "a", "d1"));
+            assert!(!has_link(model, "a", "s", "d2"));
             assert_closure_matches_rebuild(model, "checked links");
         }
     }
 
-    fn pg_enforce_has_link(model: &str, member: &str, role: &str, dom: &str) -> bool {
+    fn has_link(model: &str, member: &str, role: &str, dom: &str) -> bool {
         bools(&format!(
             "select pgcasbin.has_link('{member}', '{role}', '{dom}', model => '{model}')"
         ))
@@ -326,31 +322,21 @@ mod tests {
     #[pg_test]
     fn closure_of_a_declared_tree_is_maintained_incrementally() {
         let mut reached = std::collections::HashMap::new();
-        for (model, gtype, dom, level, leafy, deep) in [
-            ("dtree", "g2", "", 64, false, false),
-            ("dtree_dom", "g", ", 'd1'", 4, false, false),
-            ("dtree_leafy", "g2", "", 64, true, false),
-            ("dtree_dom_leafy", "g", ", 'd1'", 4, true, false),
-            ("dtree_deep", "g2", "", 64, false, true),
-            ("dtree_dom_deep", "g", ", 'd1'", 4, false, true),
-            ("dtree_deep_leafy", "g2", "", 64, true, true),
-            ("dtree_dom_deep_leafy", "g", ", 'd1'", 4, true, true),
+        let (leafy, deep) = (RoleFlags::LEAFY, RoleFlags::DEEP);
+        for (model, gtype, dom, level, hints) in [
+            ("dtree", "g2", "", 64, RoleFlags::empty()),
+            ("dtree_dom", "g", ", 'd1'", 4, RoleFlags::empty()),
+            ("dtree_leafy", "g2", "", 64, leafy),
+            ("dtree_dom_leafy", "g", ", 'd1'", 4, leafy),
+            ("dtree_deep", "g2", "", 64, deep),
+            ("dtree_dom_deep", "g", ", 'd1'", 4, deep),
+            ("dtree_deep_leafy", "g2", "", 64, leafy | deep),
+            ("dtree_dom_deep_leafy", "g", ", 'd1'", 4, leafy | deep),
         ] {
-            let deep = if deep {
-                "#[pg_casbin.hints] deep\n"
-            } else {
-                ""
-            };
+            let directives = (RoleFlags::TREE | hints).directive_lines();
             let conf = RBAC_DOM
-                .replace(
-                    "g2 = _, _\n",
-                    &format!("g2 = _, _\n#[pg_casbin.constraints] tree\n{deep}"),
-                )
-                .replace(
-                    "g = _, _, _\n",
-                    &format!("g = _, _, _\n#[pg_casbin.constraints] tree\n{deep}"),
-                );
-            let conf = if leafy { leafy_conf(&conf) } else { conf };
+                .replace("g2 = _, _\n", &format!("g2 = _, _\n{directives}"))
+                .replace("g = _, _, _\n", &format!("g = _, _, _\n{directives}"));
             let columns = if dom.is_empty() {
                 "member, role"
             } else {
@@ -364,16 +350,10 @@ mod tests {
             ))
             .unwrap();
             assert_closure_matches_rebuild(model, "load");
-            let mut seed: u64 = 13;
-            let mut next = |n: u64| {
-                seed = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (seed >> 33) % n
-            };
+            let mut rng = Rng(13);
             for step in 0..80 {
-                let (node, to) = (1 + next(99), next(100));
-                let sql = match next(5) {
+                let (node, to) = (1 + rng.below(99), rng.below(100));
+                let stmt = match rng.below(5) {
                     0 | 1 => format!("update {links} set role = 'n{to}' where member = 'n{node}'"),
                     2 => format!("delete from {links} where member = 'n{node}'"),
                     3 => format!(
@@ -384,12 +364,12 @@ mod tests {
                         "insert into {links} ({columns}) values ('f{step}', 'n{to}'{dom}), ('g{step}', 'f{step}'{dom})"
                     ),
                 };
-                let outcome = try_sql(&sql);
+                let outcome = try_sql(&stmt);
                 assert!(
                     outcome == "ok" || outcome.contains("\"acyclic\""),
-                    "{model} step {step}: {sql}: {outcome}"
+                    "{model} step {step}: {stmt}: {outcome}"
                 );
-                assert_closure_matches_rebuild(model, &format!("step {step}: {sql}"));
+                assert_closure_matches_rebuild(model, &format!("step {step}: {stmt}"));
             }
             // Every variant replays the same changes: each must link the same nodes as the plain
             // tree of its role definition.

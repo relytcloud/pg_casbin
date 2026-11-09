@@ -6,17 +6,6 @@ use pgrx::prelude::*;
 mod tests {
     use super::super::*;
 
-    struct Rng(u64);
-
-    impl Rng {
-        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            &xs[(self.0 % xs.len() as u64) as usize]
-        }
-    }
-
     /// Replays real casbin_rule dumps (`<name>-casbin_model.conf` + `<name>-casbin_rule.csv`
     /// in the crate root, not committed) against casbin-rs; skipped when none are present.
     #[pg_test]
@@ -47,33 +36,39 @@ mod tests {
             "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')"
         ))
         .unwrap();
-        let col = |i: usize| -> Vec<String> { rows.iter().map(|r| r[i].clone()).collect() };
-        let ids: Vec<i64> = rows.iter().map(|r| r[0].parse().unwrap()).collect();
+        let col = |i: usize| rows.iter().map(|r| r[i].as_str()).collect_vec();
+        let ids = rows
+            .iter()
+            .map(|r| r[0].parse::<i64>().unwrap())
+            .collect_vec();
+        Spi::run_with_args(
+            &format!(
+                "create temp table {name}_dump as select * from unnest($1, $2, $3, $4, $5, $6, $7, $8) \
+                 u(id, ptype, v0, v1, v2, v3, v4, v5)"
+            ),
+            &[
+                ids.into(),
+                col(1).into(),
+                col(2).into(),
+                col(3).into(),
+                col(4).into(),
+                col(5).into(),
+                col(6).into(),
+                col(7).into(),
+            ],
+        )
+        .unwrap();
         let model = crate::model::Model::new_from_cached(name).unwrap().unwrap();
-        for ptype in model.ptypes() {
+        model.ptypes().for_each(|ptype| {
             let columns = model.field_columns(ptype);
             let values = (0..columns.len()).map(|i| format!("v{i}")).join(", ");
-            Spi::run_with_args(
-                &format!(
-                    "insert into pgcasbin.rule_{name}__{ptype} (id, {}) select id, {values} \
-                     from unnest($1, $2, $3, $4, $5, $6, $7, $8) u(id, ptype, v0, v1, v2, v3, v4, v5) \
-                     where ptype = $9",
-                    columns.join(", ")
-                ),
-                &[
-                    ids.clone().into(),
-                    col(1).into(),
-                    col(2).into(),
-                    col(3).into(),
-                    col(4).into(),
-                    col(5).into(),
-                    col(6).into(),
-                    col(7).into(),
-                    ptype.to_string().into(),
-                ],
-            )
+            Spi::run(&format!(
+                "insert into pgcasbin.rule_{name}__{ptype} (id, {columns}) select id, {values} \
+                 from {name}_dump where ptype = '{ptype}'",
+                columns = columns.join(", ")
+            ))
             .unwrap();
-        }
+        });
 
         // casbin-rs evaluates the priority effect in load order, so load p rules sorted by priority.
         let mut ordered: Vec<&Vec<String>> = rows.iter().collect();
@@ -87,18 +82,16 @@ mod tests {
         let policy: Vec<String> = ordered
             .iter()
             .map(|r| {
-                let mut f: Vec<&str> = r[1..].iter().map(String::as_str).collect();
-                while f.last() == Some(&"") {
-                    f.pop();
-                }
-                f.join(", ")
+                let fields = &r[1..];
+                let len = fields
+                    .iter()
+                    .rposition(|v| !v.is_empty())
+                    .map_or(0, |i| i + 1);
+                fields[..len].join(", ")
             })
             .collect();
         let e = casbin(conf, &policy.join("\n"), true);
-        let allowed = |req: &[&str]| {
-            e.enforce(req.iter().map(ToString::to_string).collect::<Vec<_>>())
-                .unwrap()
-        };
+        let allowed = |req: &[&str]| e.enforce(req.to_vec()).unwrap();
 
         let of = |pt: &'static str| rows.iter().filter(move |r| r[1] == pt);
         let user_tenants: Vec<(&str, &str)> = of("g")

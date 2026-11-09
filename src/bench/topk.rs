@@ -55,12 +55,12 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
         );
     }
 
-    /// The 10 best-scored items for which `condition` holds.
-    fn topk_where(b: &mut Bencher, condition: &str, form: &str) {
+    /// The 10 best-scored items for which `where_clause` holds.
+    fn topk_where(b: &mut Bencher, where_clause: &str, form: &str) {
         items();
         Spi::run(&format!("set pgcasbin.candidate_form = '{form}'")).unwrap();
         let stmt = prepare(
-            &format!("select id from item where {condition} order by score limit 10"),
+            &format!("select id from item where {where_clause} order by score limit 10"),
             &[],
         );
         b.iter(move || {
@@ -69,45 +69,40 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
         });
     }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_50pct_10k_items(b: &mut Bencher) {
-        topk(b, "u50", "array");
-    }
+    bench! {
+        fn topk_50pct_10k_items(b) {
+            topk(b, "u50", "array");
+        }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_10pct_10k_items(b: &mut Bencher) {
-        topk(b, "u10", "array");
-    }
+        fn topk_10pct_10k_items(b) {
+            topk(b, "u10", "array");
+        }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_1pct_10k_items(b: &mut Bencher) {
-        topk(b, "u1", "array");
-    }
+        fn topk_1pct_10k_items(b) {
+            topk(b, "u1", "array");
+        }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_01pct_10k_items(b: &mut Bencher) {
-        topk(b, "u01", "array");
-    }
+        fn topk_01pct_10k_items(b) {
+            topk(b, "u01", "array");
+        }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_1pct_10k_items_srf(b: &mut Bencher) {
-        topk(b, "u1", "srf");
-    }
+        fn topk_1pct_10k_items_srf(b) {
+            topk(b, "u1", "srf");
+        }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_01pct_10k_items_srf(b: &mut Bencher) {
-        topk(b, "u01", "srf");
-    }
+        fn topk_01pct_10k_items_srf(b) {
+            topk(b, "u01", "srf");
+        }
 
-    /// u01 and u1 together, given as a set of subjects.
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_known_set_10k_items(b: &mut Bencher) {
-        topk_where(
-            b,
-            "exists (select 1 from unnest(array['u01', 'u1']) s \
-             where pgcasbin.enforce(array[s, item.id, 'read'], 'topk'))",
-            "array",
-        );
+        /// u01 and u1 together, given as a set of subjects.
+        fn topk_known_set_10k_items(b) {
+            topk_where(
+                b,
+                "exists (select 1 from unnest(array['u01', 'u1']) s \
+                 where pgcasbin.enforce(array[s, item.id, 'read'], 'topk'))",
+                "array",
+            );
+        }
     }
 
     /// The 10 best-scored items `user` may read, from a generic plan of a statement taking the
@@ -120,24 +115,20 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
              order by score limit 10",
             &[PgOid::from(pg_sys::TEXTOID)],
         );
-        let user = user.to_owned();
+        let args = [user.into()];
         b.iter(move || {
-            let n = Spi::connect(|client| {
-                client
-                    .select(&stmt, None, &[user.as_str().into()])
-                    .map(|t| t.len())
-            });
+            let n = Spi::connect(|client| client.select(&stmt, None, &args).map(|t| t.len()));
             assert_eq!(n.unwrap(), 10);
         });
     }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_generic_50pct_10k_items(b: &mut Bencher) {
-        topk_generic(b, "u50");
-    }
+    bench! {
+        fn topk_generic_50pct_10k_items(b) {
+            topk_generic(b, "u50");
+        }
 
-    #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-    fn topk_generic_01pct_10k_items(b: &mut Bencher) {
-        topk_generic(b, "u01");
+        fn topk_generic_01pct_10k_items(b) {
+            topk_generic(b, "u01");
+        }
     }
 }

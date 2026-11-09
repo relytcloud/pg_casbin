@@ -49,9 +49,9 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
     }
 
     fn policy(rules: u64, roles: u64) -> String {
-        let p = (0..rules).map(|i| format!("p, r{}, o{i}, read", i % roles));
-        let hierarchy = (1..roles).map(|r| format!("g, r{r}, r{}", (r - 1) / 4));
-        let members = (0..USERS).map(|u| format!("g, u{u}, r{}", u % roles));
+        let p = (0..rules).map(|i| format!("p, r{role}, o{i}, read", role = i % roles));
+        let hierarchy = (1..roles).map(|r| format!("g, r{r}, r{parent}", parent = (r - 1) / 4));
+        let members = (0..USERS).map(|u| format!("g, u{u}, r{role}", role = u % roles));
         p.chain(hierarchy).chain(members).join("\n")
     }
 
@@ -68,7 +68,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
 
     impl Write {
         fn rule(self, i: u64, roles: u64) -> Vec<String> {
-            let (old, new) = (format!("r{}", i % roles), format!("n{i}"));
+            let (old, new) = (format!("r{role}", role = i % roles), format!("n{i}"));
             match self {
                 Write::Policy => vec![old, new, "read".to_owned()],
                 Write::Member => vec![new, old],
@@ -107,7 +107,8 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         let mut i = 0;
         b.iter(move || {
             i += 1;
-            e.enforce(black_box(reqs[i % reqs.len()].clone())).unwrap()
+            let r = &reqs[i % reqs.len()];
+            e.enforce(black_box((&r[0], &r[1], &r[2]))).unwrap()
         });
     }
 
@@ -155,7 +156,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
 
     fn pg_write(b: &mut Bencher, rules: u64, roles: u64, write: Write) {
         pg_casbin(rules, roles);
-        let insert = match write {
+        let insert_stmt = match write {
             Write::Policy => {
                 "insert into pgcasbin.rule_bench__p (sub, obj, act) values ($1[1], $1[2], $1[3])"
             }
@@ -164,7 +165,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
             }
         };
         let stmt = prepare(
-            &format!("{insert} returning 1"),
+            &format!("{insert_stmt} returning 1"),
             &[PgOid::from(pg_sys::TEXTARRAYOID)],
         );
         let mut i = 0;
@@ -179,44 +180,38 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
 
     macro_rules! matrix {
         ($($rules:literal, $roles:literal => $cell:ident;)*) => { pastey::paste! {$(
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<rs_enforce $cell>](b: &mut Bencher) {
-                rs_enforce(b, $rules, $roles);
-            }
+            bench! {
+                fn [<rs_enforce $cell>](b) {
+                    rs_enforce(b, $rules, $roles);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<pg_enforce $cell>](b: &mut Bencher) {
-                pg_enforce(b, $rules, $roles);
-            }
+                fn [<pg_enforce $cell>](b) {
+                    pg_enforce(b, $rules, $roles);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<rs_add_policy $cell>](b: &mut Bencher) {
-                rs_write(b, $rules, $roles, Write::Policy);
-            }
+                fn [<rs_add_policy $cell>](b) {
+                    rs_write(b, $rules, $roles, Write::Policy);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<pg_add_policy $cell>](b: &mut Bencher) {
-                pg_write(b, $rules, $roles, Write::Policy);
-            }
+                fn [<pg_add_policy $cell>](b) {
+                    pg_write(b, $rules, $roles, Write::Policy);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<rs_add_member $cell>](b: &mut Bencher) {
-                rs_write(b, $rules, $roles, Write::Member);
-            }
+                fn [<rs_add_member $cell>](b) {
+                    rs_write(b, $rules, $roles, Write::Member);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<pg_add_member $cell>](b: &mut Bencher) {
-                pg_write(b, $rules, $roles, Write::Member);
-            }
+                fn [<pg_add_member $cell>](b) {
+                    pg_write(b, $rules, $roles, Write::Member);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<rs_add_inherit $cell>](b: &mut Bencher) {
-                rs_write(b, $rules, $roles, Write::Inherit);
-            }
+                fn [<rs_add_inherit $cell>](b) {
+                    rs_write(b, $rules, $roles, Write::Inherit);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<pg_add_inherit $cell>](b: &mut Bencher) {
-                pg_write(b, $rules, $roles, Write::Inherit);
+                fn [<pg_add_inherit $cell>](b) {
+                    pg_write(b, $rules, $roles, Write::Inherit);
+                }
             }
         )*}};
     }

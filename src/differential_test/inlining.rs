@@ -67,22 +67,22 @@ mod tests {
         .unwrap();
         Spi::run("insert into inl_docs values ('secret'), ('folder')").unwrap();
         Spi::run("analyze inl_docs").unwrap();
-        let q = "select id from inl_docs d where pgcasbin.enforce(array['alice', 'd1', d.id, 'read'], 'inl') order by id";
-        let plan = texts(&format!("explain (costs off) {q}")).join("\n");
+        let query = "select id from inl_docs d where pgcasbin.enforce(array['alice', 'd1', d.id, 'read'], 'inl') order by id";
+        let plan = texts(&format!("explain (costs off) {query}")).join("\n");
         assert!(
             !plan.contains("pgcasbin.enforce")
                 && plan.contains("Semi Join")
                 && plan.contains("Anti Join"),
             "{plan}"
         );
-        let called = q.replace("'inl')", "'inl' || '')");
+        let called = query.replace("'inl')", "'inl' || '')");
         assert!(
             texts(&format!("explain (costs off) {called}"))
                 .join("\n")
                 .contains("pgcasbin.enforce")
         );
-        assert_eq!(texts(q), ["doc1", "folder"]);
-        assert_eq!(texts(q), texts(&called));
+        assert_eq!(texts(query), ["doc1", "folder"]);
+        assert_eq!(texts(query), texts(&called));
     }
 
     /// With the subject known and few objects allowed, the inlined check lists them, so the plan
@@ -108,13 +108,15 @@ mod tests {
              set local pgcasbin.candidate_limit = 1000;",
         )
         .unwrap();
-        let q = |user: &str| {
+        let query = |user: &str| {
             format!(
                 "select id::text from few_docs d \
                  where pgcasbin.enforce(array['{user}', 'd1', d.id::text, 'read'], 'few') order by d.id"
             )
         };
-        let plan = |user: &str| texts(&format!("explain (costs off) {}", q(user))).join("\n");
+        let plan = |user: &str| {
+            texts(&format!("explain (costs off) {query}", query = query(user))).join("\n")
+        };
         let listed = "Index Cond: (id = ANY";
         assert!(plan("alice").contains(listed), "{}", plan("alice"));
         assert!(!plan("root").contains(listed), "{}", plan("root"));
@@ -122,20 +124,20 @@ mod tests {
             .filter(|i| i % 20 == 1 && *i != 41)
             .map(|i| i.to_string())
             .collect();
-        assert_eq!(texts(&q("alice")), alice);
-        assert_eq!(texts(&q("root")).len(), 2000);
+        assert_eq!(texts(&query("alice")), alice);
+        assert_eq!(texts(&query("root")).len(), 2000);
         // As a set-returning function, the planner knows how many: alice's folder and its 100
         // documents.
         Spi::run("set local pgcasbin.candidate_form = srf").unwrap();
-        let srf = texts(&format!("explain {}", q("alice"))).join("\n");
+        let srf = texts(&format!("explain {query}", query = query("alice"))).join("\n");
         assert!(
             srf.contains("Function Scan on _candidates") && srf.contains("rows=101 "),
             "{srf}"
         );
-        assert_eq!(texts(&q("alice")), alice);
+        assert_eq!(texts(&query("alice")), alice);
         Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
         assert!(!plan("alice").contains(listed), "{}", plan("alice"));
-        assert_eq!(texts(&q("alice")), alice);
+        assert_eq!(texts(&query("alice")), alice);
     }
 
     /// Subjects from `unnest` over literals or from VALUES are a known set: the objects any of
@@ -159,14 +161,19 @@ mod tests {
              analyze kset_docs;",
         )
         .unwrap();
-        let q = |subjects: &str| {
+        let query = |subjects: &str| {
             format!(
                 "select d.id::text from kset_docs d where exists (select 1 from {subjects} \
                  where pgcasbin.enforce(array[s, d.id::text, 'read'], 'kset')) order by d.id"
             )
         };
-        let plan =
-            |subjects: &str| texts(&format!("explain (costs off) {}", q(subjects))).join("\n");
+        let plan = |subjects: &str| {
+            texts(&format!(
+                "explain (costs off) {query}",
+                query = query(subjects)
+            ))
+            .join("\n")
+        };
         let listed = "Index Cond: (id = ANY";
         let want: Vec<String> = (1..=2000)
             .filter(|i| i % 20 == 1 || i % 20 == 2)
@@ -177,11 +184,11 @@ mod tests {
             "(values ('alice'), ('bob')) v(s)",
         ] {
             assert!(plan(subjects).contains(listed), "{}", plan(subjects));
-            assert_eq!(texts(&q(subjects)), want, "{subjects}");
+            assert_eq!(texts(&query(subjects)), want, "{subjects}");
         }
         let all = "unnest(array['alice', 'root']) s";
         assert!(!plan(all).contains(listed), "{}", plan(all));
-        assert_eq!(texts(&q(all)).len(), 2000);
+        assert_eq!(texts(&query(all)).len(), 2000);
     }
 
     /// With the subject known only when the query runs (a generic plan's parameter, a lateral

@@ -1,5 +1,6 @@
 //! Users in groups: a DAG of 100 groups in three levels, a third of them with two parents, and
-//! 10000 users in one to three groups each, which are its leaves. Groups read 2000 objects.
+//! 10000 users in one to three groups each, which are its leaves. Groups read 2000 objects. Each
+//! bench runs plain and with g hinted leafy.
 
 use pgrx::prelude::*;
 
@@ -21,48 +22,56 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
 ";
 
     const USERS: u64 = 10_000;
+    const OBJECTS: u64 = 2_000;
 
-    /// The groups model, with g hinted leafy if `leafy`.
-    fn conf(leafy: bool) -> String {
-        if leafy {
-            GROUPS.replace("g = _, _\n", "g = _, _\n#[pg_casbin.hints] leafy\n")
-        } else {
-            GROUPS.to_owned()
-        }
+    /// The groups model, with g declared `flags`.
+    fn conf(flags: RoleFlags) -> String {
+        GROUPS.replace(
+            "g = _, _\n",
+            &format!(
+                "g = _, _\n{directives}",
+                directives = flags.directive_lines()
+            ),
+        )
     }
 
     /// Links of groups g10..g99 to their parents among g0..g9, a second one for every third group,
     /// and of each user to its groups among g10..g99.
-    const LINKS: &str = "
-        select 'g' || k as member, 'g' || (k - 10) / 9 as role from generate_series(10, 99) k
-        union
-        select 'g' || k, 'g' || ((k - 10) / 9 + 1) % 10 from generate_series(10, 99) k where k % 3 = 0
-        union
-        select 'u' || i, 'g' || (10 + i % 90) from generate_series(0, 9999) i
-        union
-        select 'u' || i, 'g' || (10 + i * 7 % 90) from generate_series(0, 9999) i
-        union
-        select 'u' || i, 'g' || (10 + i * 13 % 90) from generate_series(0, 9999) i where i % 5 = 0";
+    fn links_query() -> String {
+        let last_user = USERS - 1;
+        format!(
+            "select 'g' || k as member, 'g' || (k - 10) / 9 as role from generate_series(10, 99) k
+             union
+             select 'g' || k, 'g' || ((k - 10) / 9 + 1) % 10 from generate_series(10, 99) k where k % 3 = 0
+             union
+             select 'u' || i, 'g' || (10 + i % 90) from generate_series(0, {last_user}) i
+             union
+             select 'u' || i, 'g' || (10 + i * 7 % 90) from generate_series(0, {last_user}) i
+             union
+             select 'u' || i, 'g' || (10 + i * 13 % 90) from generate_series(0, {last_user}) i where i % 5 = 0"
+        )
+    }
 
     /// The model `groups` with its links and rules, and table `obj` of the objects.
-    fn groups(leafy: bool) {
+    fn groups(flags: RoleFlags) {
         Spi::run(&format!(
             "select pgcasbin.create_model($m${conf}$m$, 'groups');
-             insert into pgcasbin.rule_groups__g (member, role) {LINKS};
+             insert into pgcasbin.rule_groups__g (member, role) {links_query};
              insert into pgcasbin.rule_groups__p (sub, obj, act)
-               select 'g' || k, 'o' || (k * 20 + j) % 2000, 'read'
+               select 'g' || k, 'o' || (k * 20 + j) % {OBJECTS}, 'read'
                from generate_series(0, 99) k, generate_series(0, 19) j;
              create temp table obj (id text primary key);
-             insert into obj select 'o' || j from generate_series(0, 1999) j;
+             insert into obj select 'o' || j from generate_series(0, {OBJECTS} - 1) j;
              analyze obj, pgcasbin.rule_groups__p, pgcasbin.rule_groups__g, pgcasbin._role_closure_groups__g;",
-            conf = conf(leafy)
+            conf = conf(flags),
+            links_query = links_query()
         ))
         .unwrap();
     }
 
     /// A new user n(i) joins group g(10 + i % 90).
-    fn add_member(b: &mut Bencher, leafy: bool) {
-        groups(leafy);
+    fn add_member(b: &mut Bencher, flags: RoleFlags) {
+        groups(flags);
         let stmt = prepare(
             "insert into pgcasbin.rule_groups__g (member, role) values ($1, $2) returning 1",
             &[PgOid::from(pg_sys::TEXTOID), PgOid::from(pg_sys::TEXTOID)],
@@ -70,7 +79,10 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         let mut i = 0;
         b.iter(move || {
             i += 1;
-            let args = [format!("n{i}").into(), format!("g{}", 10 + i % 90).into()];
+            let args = [
+                format!("n{i}").into(),
+                format!("g{group}", group = 10 + i % 90).into(),
+            ];
             let done =
                 Spi::connect_mut(|client| client.update(&stmt, None, &args).map(|t| t.len()));
             assert_eq!(done.unwrap(), 1);
@@ -78,8 +90,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     /// Whether user u(i * 7919 % 10000) may read object o(i % 2000).
-    fn check(b: &mut Bencher, leafy: bool) {
-        groups(leafy);
+    fn check(b: &mut Bencher, flags: RoleFlags) {
+        groups(flags);
         let stmt = prepare(
             "select pgcasbin.enforce(array[$1, $2, 'read'], 'groups')",
             &[PgOid::from(pg_sys::TEXTOID), PgOid::from(pg_sys::TEXTOID)],
@@ -88,8 +100,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         b.iter(move || {
             i += 1;
             let args = [
-                format!("u{}", i * 7919 % USERS).into(),
-                format!("o{}", i % 2000).into(),
+                format!("u{user}", user = i * 7919 % USERS).into(),
+                format!("o{object}", object = i % OBJECTS).into(),
             ];
             Spi::connect(|client| client.select(&stmt, None, &args)?.first().get_one::<bool>())
                 .unwrap()
@@ -97,8 +109,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     /// The objects user u(i * 7919 % 10000) may read, of the 2000.
-    fn list(b: &mut Bencher, leafy: bool) {
-        groups(leafy);
+    fn list(b: &mut Bencher, flags: RoleFlags) {
+        groups(flags);
         let stmt = prepare(
             "select count(*) from obj o where pgcasbin.enforce(array[$1, o.id, 'read'], 'groups')",
             &[PgOid::from(pg_sys::TEXTOID)],
@@ -106,7 +118,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         let mut i: u64 = 0;
         b.iter(move || {
             i += 1;
-            let args = [format!("u{}", i * 7919 % USERS).into()];
+            let args = [format!("u{user}", user = i * 7919 % USERS).into()];
             let n =
                 Spi::connect(|client| client.select(&stmt, None, &args)?.first().get_one::<i64>());
             assert!(n.unwrap().unwrap() > 0);
@@ -114,8 +126,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     /// Loads the groups and the 24000 memberships into a new model in one statement.
-    fn load(b: &mut Bencher, leafy: bool) {
-        let conf = conf(leafy);
+    fn load(b: &mut Bencher, flags: RoleFlags) {
+        let (conf, links_query) = (conf(flags), links_query());
         let mut i = 0;
         b.iter_batched(
             move || {
@@ -127,9 +139,9 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
                 .unwrap();
                 model
             },
-            |model| {
+            move |model| {
                 Spi::run(&format!(
-                    "insert into pgcasbin.rule_{model}__g (member, role) {LINKS}"
+                    "insert into pgcasbin.rule_{model}__g (member, role) {links_query}"
                 ))
                 .unwrap()
             },
@@ -138,31 +150,29 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     macro_rules! groups_benches {
-        ($($leafy:literal => $cell:ident;)*) => { pastey::paste! {$(
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<groups_add_member $cell>](b: &mut Bencher) {
-                add_member(b, $leafy);
-            }
+        ($($flags:expr => $cell:ident;)*) => { pastey::paste! {$(
+            bench! {
+                fn [<groups_add_member $cell>](b) {
+                    add_member(b, $flags);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<groups_check $cell>](b: &mut Bencher) {
-                check(b, $leafy);
-            }
+                fn [<groups_check $cell>](b) {
+                    check(b, $flags);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<groups_list $cell>](b: &mut Bencher) {
-                list(b, $leafy);
-            }
+                fn [<groups_list $cell>](b) {
+                    list(b, $flags);
+                }
 
-            #[pg_bench(sample_size = 10, warm_up_time_ms = 1_000, measurement_time_ms = 3_000)]
-            fn [<groups_load $cell>](b: &mut Bencher) {
-                load(b, $leafy);
+                fn [<groups_load $cell>](b) {
+                    load(b, $flags);
+                }
             }
         )*}};
     }
 
     groups_benches! {
-        false => _plain;
-        true => _leafy;
+        RoleFlags::empty() => _plain;
+        RoleFlags::LEAFY => _leafy;
     }
 }

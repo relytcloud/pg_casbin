@@ -56,12 +56,7 @@ m3 = r.sub == \"root\" || r.act == \"list\"
                     e_type: ef.into(),
                     m_type: m.into(),
                 };
-                let want = e
-                    .enforce_with_context(
-                        ctx,
-                        req.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                    )
-                    .unwrap();
+                let want = e.enforce_with_context(ctx, req.clone()).unwrap();
                 assert_eq!(pg_enforce_in("multi", args, &req), want, "{args}: {req:?}");
             }
         }

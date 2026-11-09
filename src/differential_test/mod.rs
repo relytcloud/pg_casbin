@@ -2,12 +2,10 @@
 //! on the same models and policies, plus rule tables and closure maintenance. Each file holds a
 //! `#[pg_schema] mod tests`, the schema pgrx calls tests in; shared helpers are here.
 
-mod casbin_go;
 mod casbin_rs;
 mod closure;
 mod contexts;
 mod inlining;
-mod models;
 mod rule_tables;
 mod samples;
 
@@ -102,14 +100,14 @@ fn lit(v: Option<&str>) -> String {
 }
 
 fn array(vals: &[Option<&str>]) -> String {
-    let items: Vec<String> = vals.iter().map(|v| lit(*v)).collect();
-    format!("array[{}]::text[]", items.join(", "))
+    format!(
+        "array[{items}]::text[]",
+        items = vals.iter().map(|v| lit(*v)).join(", ")
+    )
 }
 
-/// pgcasbin.enforce inlined by the planner hook (constant model), with constant request fields,
-/// with all fields read from a row, with each field alone read from a row (which may list the
-/// values that field can take, in either pgcasbin.candidate_form) and with a neighbor of that field
-/// taken from a known set, and run as the C function (non-constant model); all must agree.
+/// pgcasbin.enforce in every way it can run, inlined or called, its request fields constant, read
+/// from a row or taken from a known set; all must agree.
 fn pg_enforce(model: &str, req: &[&str]) -> bool {
     pg_enforce_in(model, "", req)
 }
@@ -128,8 +126,8 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
     );
     let enforce = |fields: Vec<String>| {
         format!(
-            "pgcasbin.enforce(array[{}]::text[], '{model}'{ctx})",
-            fields.join(", ")
+            "pgcasbin.enforce(array[{fields}]::text[], '{model}'{ctx})",
+            fields = fields.join(", ")
         )
     };
     // Field j as a column of a row (r.fj), as one of a known set (kj.v) or as a literal.
@@ -143,7 +141,7 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
     let n = req.len();
     // A subquery of constants, unlike VALUES, is no known set.
     let row = (0..n)
-        .map(|i| format!("{} as f{i}", lit(req[i])))
+        .map(|i| format!("{value} as f{i}", value = lit(req[i])))
         .join(", ");
     let calls: Vec<String> = std::iter::once(call(&|j| Some(format!("r.f{j}"))))
         .chain((0..n).map(|i| call(&|j| (j == i).then(|| format!("r.f{j}")))))
@@ -163,17 +161,17 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
                 Some(if j == i {
                     format!("r.f{j}")
                 } else {
-                    format!("(select {})", lit(req[j]))
+                    format!("(select {value})", value = lit(req[j]))
                 })
             });
             format!("((select count(*) from (select 1 from (select {row}) r where {check}) g) = 1)")
         }))
         .collect();
     let query = format!(
-        "select concat_ws(' ', {}) from (select {row}) r{}",
-        calls.join(", "),
-        (0..n)
-            .map(|i| format!(", unnest(array[{}]) k{i}(v)", lit(req[i])))
+        "select concat_ws(' ', {calls}) from (select {row}) r{known_sets}",
+        calls = calls.join(", "),
+        known_sets = (0..n)
+            .map(|i| format!(", unnest(array[{value}]) k{i}(v)", value = lit(req[i])))
             .join("")
     );
     let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len()).join(" ");
@@ -189,18 +187,11 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
     inlined.unwrap()
 }
 
-fn cartesian<'a>(domains: &[&[&'a str]]) -> Vec<Vec<&'a str>> {
-    domains.iter().fold(vec![vec![]], |acc, d| {
-        acc.iter()
-            .flat_map(|prefix| {
-                d.iter().map(move |v| {
-                    let mut p = prefix.clone();
-                    p.push(*v);
-                    p
-                })
-            })
-            .collect()
-    })
+fn cartesian<'a>(domains: &[&[&'a str]]) -> impl Iterator<Item = Vec<&'a str>> {
+    domains
+        .iter()
+        .map(|d| d.iter().copied())
+        .multi_cartesian_product()
 }
 
 fn setup(name: &str, conf: &str, policy: &str) {
@@ -209,8 +200,8 @@ fn setup(name: &str, conf: &str, policy: &str) {
 
 fn setup_with(name: &str, conf: &str, policy: &str, wildcard: Option<&str>) {
     Spi::run(&format!(
-        "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => {})",
-        lit(wildcard)
+        "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => {wildcard})",
+        wildcard = lit(wildcard)
     ))
     .unwrap();
     load(name, policy);
@@ -248,27 +239,24 @@ fn parse_csv_line(line: &str) -> Option<Vec<String>> {
 /// Inserts a Casbin policy file into the rule tables, one statement per rule type, keeping file
 /// order (it decides priority ties). Missing trailing fields take their default, ''.
 fn load(name: &str, policy: &str) {
-    let mut groups: Vec<(String, Vec<String>)> = vec![];
-    for fields in policy.lines().filter_map(parse_csv_line) {
-        let (ptype, rule) = fields.split_first().unwrap();
-        let row = format!(
-            "(default, {})",
-            rule.iter()
-                .map(|v| format!("'{}'", v.replace('\'', "''")))
-                .join(", ")
-        );
-        match groups.iter_mut().find(|g| g.0 == *ptype) {
-            Some(g) => g.1.push(row),
-            None => groups.push((ptype.clone(), vec![row])),
-        }
-    }
-    for (ptype, rows) in groups {
+    let rules = policy.lines().filter_map(parse_csv_line).collect_vec();
+    rules.iter().map(|r| &r[0]).unique().for_each(|ptype| {
+        let values = rules
+            .iter()
+            .filter(|r| r[0] == *ptype)
+            .map(|r| {
+                let fields = r[1..]
+                    .iter()
+                    .map(|v| format!("'{v}'", v = v.replace('\'', "''")))
+                    .join(", ");
+                format!("(default, {fields})")
+            })
+            .join(", ");
         Spi::run(&format!(
-            "insert into pgcasbin.rule_{name}__{ptype} values {}",
-            rows.join(", ")
+            "insert into pgcasbin.rule_{name}__{ptype} values {values}"
         ))
         .unwrap();
-    }
+    });
 }
 
 /// Checks `enforce` against casbin-rs on every request in the cartesian product of `domains`.
@@ -288,10 +276,8 @@ fn differential_with(
     setup_with(name, conf, policy, wildcard);
     setup_with(&leafy, &leafy_conf(conf), policy, wildcard);
     let e = casbin(conf, policy, wildcard.is_some());
-    let allowed = |req: Vec<String>| e.enforce(req).unwrap();
-    let owned = |req: &[&str]| -> Vec<String> { req.iter().map(ToString::to_string).collect() };
     for req in cartesian(domains) {
-        let want = allowed(owned(&req));
+        let want = e.enforce(req.clone()).unwrap();
         assert_eq!(pg_enforce(name, &req), want, "enforce {req:?}");
         assert_eq!(
             pg_enforce(&leafy, &req),
@@ -309,7 +295,10 @@ fn leafy_conf(conf: &str) -> String {
         if let Some(hints) = trimmed.strip_prefix("#[pg_casbin.hints]")
             && pending
         {
-            out.push(format!("#[pg_casbin.hints] {}, leafy", hints.trim()));
+            out.push(format!(
+                "#[pg_casbin.hints] {hints}, leafy",
+                hints = hints.trim()
+            ));
             pending = false;
             continue;
         }
@@ -329,38 +318,55 @@ fn leafy_conf(conf: &str) -> String {
     out.join("\n")
 }
 
+/// A seeded pseudo-random number generator, so that random tests replay.
+struct Rng(u64);
+
+impl Rng {
+    /// A number below `n`.
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len() as u64) as usize]
+    }
+}
+
 /// The closure rows of every role definition of `model`, as `gtype dom member role depth`.
 fn closure_rows(model: &str) -> Vec<String> {
     let m = crate::model::Model::new_from_cached(model)
         .unwrap()
         .unwrap();
-    let rows = m
+    let closure_query = m
         .role_types()
         .map(|(g, _)| {
+            let dom = m.dom_column(g, "c");
             if m.is_deep(g) {
                 return format!(
-                    "select concat_ws(' ', '{g}', {}, member, path::text) from {} c",
-                    m.dom_column(g, "c"),
-                    m.path_table(g)
+                    "select concat_ws(' ', '{g}', {dom}, member, path::text) from {table} c",
+                    table = m.path_table(g)
                 );
             }
             format!(
-                "select concat_ws(' ', '{g}', {}, member, role, depth) from {} c",
-                m.dom_column(g, "c"),
-                m.closure_table(g)
+                "select concat_ws(' ', '{g}', {dom}, member, role, depth) from {table} c",
+                table = m.closure_table(g)
             )
         })
         .join(" union all ");
-    texts(&format!("{rows} order by 1"))
+    texts(&format!("{closure_query} order by 1"))
 }
 
-fn bools(sql: &str) -> bool {
-    Spi::get_one::<bool>(sql).unwrap().unwrap()
+fn bools(query: &str) -> bool {
+    Spi::get_one::<bool>(query).unwrap().unwrap()
 }
 
-fn texts(sql: &str) -> Vec<String> {
+fn texts(query: &str) -> Vec<String> {
     Spi::connect(|c| {
-        c.select(sql, None, &[])
+        c.select(query, None, &[])
             .unwrap()
             .map(|r| r.get::<String>(1).unwrap().unwrap())
             .collect()

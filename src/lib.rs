@@ -9,6 +9,7 @@
 // Unsafe fns are thin FFI wrappers; their bodies stay unsafe as in edition 2021.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+use itertools::Itertools;
 use pgrx::prelude::*;
 
 #[cfg(feature = "pg_bench")]
@@ -22,7 +23,6 @@ mod model;
 mod pg;
 mod rewrite;
 mod roles;
-mod rules;
 mod upgrade;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -100,8 +100,6 @@ enum Error {
     Trigger(#[from] pgrx::PgTriggerError),
 }
 
-/// This module is required by `cargo pgrx test` invocations.
-/// It must be visible at the root of your extension crate.
 #[cfg(test)]
 pub mod pg_test {
     pub fn setup(_options: Vec<&str>) {}
@@ -144,7 +142,7 @@ fn guide(name: default!(&str, "'usage'")) -> Result<&'static str, Error> {
         .copied()
         .ok_or_else(|| Error::UnknownGuide {
             name: name.to_owned(),
-            names: GUIDES.keys().copied().collect::<Vec<_>>().join(", "),
+            names: GUIDES.keys().join(", "),
         })
 }
 

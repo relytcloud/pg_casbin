@@ -1,4 +1,5 @@
-//! pgcasbin.enforce against casbin-rs on the same models and policies.
+//! pgcasbin.enforce against casbin-rs on the same models and policies, and against casbin-go's
+//! answers in tests/casbin-go/cases.
 
 use pgrx::prelude::*;
 
@@ -317,6 +318,43 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
                 &["read", "write"],
             ],
             Some("*"),
+        );
+    }
+
+    /// Compares pgcasbin.enforce with casbin-go's answers in tests/casbin-go/cases/*/expected.csv
+    /// (regenerate them with `go run . cases/*` in tests/casbin-go).
+    #[pg_test]
+    fn casbin_go_reference() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/casbin-go/cases");
+        let failures = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .sorted()
+            .flat_map(|dir| {
+                let case = dir.file_name().unwrap().to_str().unwrap().to_owned();
+                let name = format!("go_{case}");
+                let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+                let wildcard = dir.join("wildcard").exists().then_some("*");
+                setup_with(&name, &read("model.conf"), &read("policy.csv"), wildcard);
+                let ctx = std::fs::read_to_string(dir.join("context")).map_or(String::new(), |c| {
+                    let (r, p, e, m) = c.trim().split(", ").collect_tuple().unwrap();
+                    format!(", r => '{r}', p => '{p}', e => '{e}', m => '{m}'")
+                });
+                read("expected.csv")
+                    .lines()
+                    .filter(|line| {
+                        let mut req: Vec<&str> = line.split(", ").collect();
+                        let want = req.pop() == Some("true");
+                        pg_enforce_in(&name, &ctx, &req) != want
+                    })
+                    .map(|line| format!("{case}: {line}"))
+                    .collect_vec()
+            })
+            .collect_vec();
+        assert!(
+            failures.is_empty(),
+            "casbin-go disagrees on:\n{failures}",
+            failures = failures.join("\n")
         );
     }
 }

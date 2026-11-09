@@ -28,7 +28,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
     }
 
     impl Load {
-        fn sql(self, n: u64) -> String {
+        fn insert_stmt(self, n: u64) -> String {
             let insert = match self {
                 Load::Policies => format!(
                     "insert into pgcasbin.rule_bulk__p (sub, obj, act)
@@ -48,7 +48,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
             "select pgcasbin.create_model($m${MODEL}$m$, 'bulk')"
         ))
         .unwrap();
-        let stmt = prepare(&load.sql(n), &[]);
+        let stmt = prepare(&load.insert_stmt(n), &[]);
         b.iter_batched(
             || Spi::run("truncate pgcasbin.rule_bulk__p, pgcasbin.rule_bulk__g").unwrap(),
             move |()| {
