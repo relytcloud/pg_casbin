@@ -100,6 +100,20 @@ pub unsafe fn text_const(node: *mut pg_sys::Node) -> Option<String> {
     String::from_datum((*c).constvalue, false)
 }
 
+/// The oid of relation `qualified`, an unquoted `schema.name` of an existing relation.
+pub fn relation_oid(qualified: &str) -> pg_sys::Oid {
+    let (schema, name) = qualified.split_once('.').expect("qualified name");
+    let (schema, name) = (CString::new(schema).unwrap(), CString::new(name).unwrap());
+    let oid = unsafe {
+        pg_sys::get_relname_relid(
+            name.as_ptr(),
+            pg_sys::get_namespace_oid(schema.as_ptr(), false),
+        )
+    };
+    assert_ne!(oid, pg_sys::InvalidOid, "relation {qualified} exists");
+    oid
+}
+
 /// Runs `f` as the extension owner with a fixed search_path, so callers need no
 /// privileges on pgcasbin tables and cannot redirect name resolution.
 pub fn privileged<R>(f: impl FnOnce() -> R) -> R {

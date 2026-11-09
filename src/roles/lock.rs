@@ -8,74 +8,82 @@ use itertools::Itertools;
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 
+/// How to bring a role definition's derived rows up to date after a statement.
+pub enum IvmMode {
+    /// Recompute the rows the changed links can affect.
+    Update,
+    /// Recompute all rows.
+    Rebuild,
+}
+
 /// Closure updates touching more nodes than this lock the whole role definition instead.
 const NODE_LOCK_LIMIT: i64 = 10_000;
 
-/// Locks, until commit, what the closure update of role definition `gtype` for a statement's
-/// transition `tables` reads and writes, so that concurrent updates touching the same nodes of the
-/// same domain run one after the other and the later one sees the earlier one's links. Returns
-/// whether the closure is to be rebuilt rather than updated: without tables, or when links of a
-/// wildcard domain changed, which every domain's closure rows may follow. Rebuilds, large updates
-/// and g of a subjectPriority model, whose subject levels read all of g, lock the closure table in
-/// SHARE ROW EXCLUSIVE mode. Other updates lock it in ROW EXCLUSIVE mode, which only those
-/// exclude, so wildcard links and closure rows they read cannot change, and the `role_node` rows
-/// of their nodes in the changed domains: FOR UPDATE where they rewrite closure rows, FOR KEY
-/// SHARE where they reuse them. Nodes are listed and locked again until their set stops changing,
-/// as waiting for a lock may have let another update change it. Under REPEATABLE READ and
-/// SERIALIZABLE the snapshot cannot see what was waited for, so a busy lock is a serialization
-/// failure instead.
-pub fn lock_closure(
+/// Locks, until commit, what updating role definition `gtype` for transition `tables` reads and
+/// writes, so concurrent updates of the same nodes in the same domain run in turn. Returns whether
+/// to update or rebuild.
+///
+/// The closure table's lock stands for the whole definition, also for a deep tree:
+/// - SHARE ROW EXCLUSIVE for rebuilds, updates of over `NODE_LOCK_LIMIT` nodes, and g of a
+///   subjectPriority model, whose subject levels read all of g.
+/// - ROW EXCLUSIVE otherwise, which keeps those out, plus the rows of the touched nodes (see
+///   `lock_nodes_stmt`), listed and locked again until their set stops changing, as waiting may
+///   let others change it.
+///
+/// Under REPEATABLE READ and SERIALIZABLE the snapshot cannot see what was waited for, so a busy
+/// lock raises a serialization failure instead.
+pub fn lock_update(
     client: &mut SpiClient,
     c: &Model,
     gtype: Key<'g'>,
     tables: Option<&[&str]>,
-) -> Result<bool, Error> {
+) -> Result<IvmMode, Error> {
     let fixed_snapshot = unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as i32;
     let raise_conflict = || -> ! {
         crate::pg::raise_serialization_failure(Error::ConcurrentRoleChange(c.name.clone()))
     };
-    let closure = client
-        .select(
-            "SELECT $1::pg_catalog.regclass::pg_catalog.oid",
-            Some(1),
-            &[c.closure_table(gtype).as_str().into()],
-        )?
-        .first()
-        .get_one::<pg_sys::Oid>()?
-        .expect("the closure table exists");
-    let lock_table = |mode: u32| unsafe {
+    let closure_table_oid = crate::pg::relation_oid(&c.closure_table(gtype));
+    let lock_closure_table = |mode: u32| unsafe {
         let mode = mode as pg_sys::LOCKMODE;
         if fixed_snapshot {
-            if !pg_sys::ConditionalLockRelationOid(closure, mode) {
+            if !pg_sys::ConditionalLockRelationOid(closure_table_oid, mode) {
                 raise_conflict();
             }
         } else {
-            pg_sys::LockRelationOid(closure, mode);
+            pg_sys::LockRelationOid(closure_table_oid, mode);
         }
     };
-    let lock_whole_table = || lock_table(pg_sys::ShareRowExclusiveLock);
+
+    // TRUNCATE or a full refresh: rebuild under the table lock.
     let Some(tables) = tables else {
-        lock_whole_table();
-        return Ok(true);
+        lock_closure_table(pg_sys::ShareRowExclusiveLock);
+        return Ok(IvmMode::Rebuild);
     };
+
+    // Wildcard links changed: rows of any domain may follow, so rebuild under the table lock.
     if let Some(wildcard) = c.wildcard(gtype) {
-        let wildcard_links = tables
-            .iter()
-            .map(|t| format!("SELECT 1 FROM {t} WHERE dom = {}", wildcard.quoted()))
-            .join(" UNION ALL ");
+        let check = c.ivm_plan(client, "wildcard", gtype, tables, &[], || {
+            let wildcard_links = tables
+                .iter()
+                .map(|t| format!("SELECT 1 FROM {t} WHERE dom = {}", wildcard.quoted()))
+                .join(" UNION ALL ");
+            format!("SELECT EXISTS ({wildcard_links})")
+        })?;
         let wildcard_changed = client
-            .select(&format!("SELECT EXISTS ({wildcard_links})"), Some(1), &[])?
+            .select(&*check, Some(1), &[])?
             .first()
             .get_one::<bool>()?
             .unwrap_or_default();
         if wildcard_changed {
-            lock_whole_table();
-            return Ok(true);
+            lock_closure_table(pg_sys::ShareRowExclusiveLock);
+            return Ok(IvmMode::Rebuild);
         }
     }
+
+    // Subject levels are recomputed from all of g, so update under the table lock.
     if gtype == Key::default() && c.effects.contains(&Effect::SubjectPriority) {
-        lock_whole_table();
-        return Ok(false);
+        lock_closure_table(pg_sys::ShareRowExclusiveLock);
+        return Ok(IvmMode::Update);
     }
     // A round lists the nodes and, if there are at most `limit`, locks them; it returns their
     // count and a digest of their set.
@@ -105,15 +113,15 @@ pub fn lock_closure(
     // without holding a weaker one it would have to upgrade.
     let (nodes, mut digest) = lock_round(NODE_LOCK_LIMIT)?;
     if nodes > NODE_LOCK_LIMIT {
-        lock_whole_table();
-        return Ok(false);
+        lock_closure_table(pg_sys::ShareRowExclusiveLock);
+        return Ok(IvmMode::Update);
     }
-    lock_table(pg_sys::RowExclusiveLock);
+    lock_closure_table(pg_sys::RowExclusiveLock);
     // Done once a round that locks nothing lists the nodes already locked.
     loop {
         let (_, now) = lock_round(-1)?;
         if now == digest {
-            return Ok(false);
+            return Ok(IvmMode::Update);
         }
         digest = lock_round(i64::MAX)?.1;
     }

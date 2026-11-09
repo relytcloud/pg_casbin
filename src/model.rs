@@ -11,7 +11,7 @@ use itertools::Itertools;
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::num::NonZeroU8;
@@ -152,10 +152,13 @@ pub struct Model {
     // Per-backend state, not stored in pgcasbin.model.
     /// The check of each [`Context`], prepared on its first enforce().
     pub prepared_checks: RefCell<HashMap<Context, Rc<spi::OwnedPreparedStatement>>>,
-    /// Closure maintenance statements (see [`crate::roles`]), prepared on first use.
+    /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
+    /// `pgcasbin.cache_ivm_plans`.
     ///
     /// Keyed by kind, role definition and transition tables, as in `update g new_rows`.
     pub ivm_plans: RefCell<HashMap<String, crate::roles::IvmPlan>>,
+    /// `reflexive_columns` of each role definition, found on first use.
+    reflexive_columns: OnceCell<HashMap<Key<'g'>, Vec<(Key<'p'>, usize)>>>,
 }
 
 /// A definition's key in section `SEC`, numbered from 1 as Casbin loads them.
@@ -710,6 +713,7 @@ impl Model {
             role_flags,
             prepared_checks: RefCell::default(),
             ivm_plans: RefCell::default(),
+            reflexive_columns: OnceCell::new(),
         };
         if let Some(ptype) = m
             .extra_columns
@@ -947,6 +951,18 @@ impl Model {
     /// reflexive closure rows for: those a matcher compares with a request field in a top-level
     /// role call, which joins the closure when that field varies per row.
     pub fn reflexive_columns(&self, g: Key<'g'>) -> Vec<(Key<'p'>, usize)> {
+        self.reflexive_columns
+            .get_or_init(|| {
+                self.role_types()
+                    .map(|(g, _)| (g, self.find_reflexive_columns(g)))
+                    .collect()
+            })
+            .get(&g)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn find_reflexive_columns(&self, g: Key<'g'>) -> Vec<(Key<'p'>, usize)> {
         self.matchers
             .iter()
             .filter_map(|m| Some((m, m.p?, matcher::parse(&m.expr).ok()?)))

@@ -45,29 +45,33 @@ fn update_tree_link(
     gtype: Key<'g'>,
     changes: Changes,
 ) -> Result<bool, Error> {
-    let count = |rows: Option<&str>| -> Result<i64, Error> {
-        let Some(rows) = rows else {
-            return Ok(0);
-        };
-        Ok(client
-            .select(&format!("SELECT count(*) FROM {rows} t"), Some(1), &[])?
-            .first()
-            .get_one::<i64>()?
-            .unwrap_or_default())
-    };
-    if count(changes.old_rows)? > 1 || count(changes.new_rows)? > 1 {
+    if changes.old_count > 1 || changes.new_count > 1 {
         return Ok(false);
     }
-    for (rows, insert) in [(changes.old_rows, false), (changes.new_rows, true)] {
+    let links = [
+        (changes.old_rows, TreeLinkMode::Delete),
+        (changes.new_rows, TreeLinkMode::Insert),
+    ];
+    for (rows, mode) in links {
         if let Some(rows) = rows {
-            let kind = if insert { "tree insert" } else { "tree delete" };
+            let kind = match mode {
+                TreeLinkMode::Delete => "tree delete",
+                TreeLinkMode::Insert => "tree insert",
+            };
             let plan = c.ivm_plan(client, kind, gtype, &[rows], &[], || {
-                c.tree_link_stmt(gtype, rows, insert)
+                c.update_tree_link_stmt(gtype, rows, mode)
             })?;
             client.update(&*plan, None, &[])?;
         }
     }
     Ok(true)
+}
+
+/// What `update_tree_link_stmt` does with the closure rows a link makes.
+#[derive(Clone, Copy)]
+enum TreeLinkMode {
+    Delete,
+    Insert,
 }
 
 /// Adds the rows of the roles that just got their first member in leafy `gtype`, before the closure
@@ -310,11 +314,11 @@ impl Model {
         )
     }
 
-    /// Deletes (or, with `insert`, inserts) the closure rows of tree `gtype` that the one link of
-    /// `rows` makes: from its member and every member below it, to its role and every role above
+    /// Deletes or inserts, by `mode`, the closure rows of tree `gtype` that the one link of `rows`
+    /// makes: from its member and every member below it, to its role and every role above
     /// it. The closure rows read are those of other links, unchanged by the statement. A link
     /// closing a cycle makes a member its own role, which the closure's check rejects.
-    fn tree_link_stmt(&self, gtype: Key<'g'>, rows: &str, insert: bool) -> String {
+    fn update_tree_link_stmt(&self, gtype: Key<'g'>, rows: &str, mode: TreeLinkMode) -> String {
         let closure_table = self.closure_table(gtype);
         let (link_dom, closure_dom) = (self.dom_column(gtype, "t"), self.dom_column(gtype, "c"));
         // A leafy tree's closure holds rows of roles only: a member that is no role has none, and
@@ -354,27 +358,30 @@ impl Model {
                 {role_rows}
             ) above(role, depth)"
         );
-        if insert {
-            let (insert_columns, insert_values) = self.closure_insert_row(
-                gtype,
-                "below.member, above.role, below.depth + 1 + above.depth",
-                &link_dom,
-            );
-            format!(
-                "INSERT INTO {closure_table} AS closure ({insert_columns})
+        match mode {
+            TreeLinkMode::Insert => {
+                let (insert_columns, insert_values) = self.closure_insert_row(
+                    gtype,
+                    "below.member, above.role, below.depth + 1 + above.depth",
+                    &link_dom,
+                );
+                format!(
+                    "INSERT INTO {closure_table} AS closure ({insert_columns})
                 SELECT {insert_values} FROM {pairs}
                 WHERE below.depth + 1 + above.depth <= {max_depth}
                 ON CONFLICT ({closure_key}) DO UPDATE SET depth = EXCLUDED.depth
                 WHERE closure.depth <> EXCLUDED.depth",
-                max_depth = self.max_hierarchy_level,
-                closure_key = self.closure_key_columns(gtype)
-            )
-        } else {
-            format!(
-                "DELETE FROM {closure_table} c USING {pairs}
+                    max_depth = self.max_hierarchy_level,
+                    closure_key = self.closure_key_columns(gtype)
+                )
+            }
+            TreeLinkMode::Delete => {
+                format!(
+                    "DELETE FROM {closure_table} c USING {pairs}
                 WHERE c.member = below.member AND c.role = above.role
                 AND {closure_dom} = {link_dom} AND c.depth > 0"
-            )
+                )
+            }
         }
     }
 

@@ -15,9 +15,26 @@ mod paths;
 use crate::Error;
 use crate::model::{Effect, Key, Model, PType, RoleDefinition};
 use itertools::Itertools;
+use lock::IvmMode;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient};
+use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
+use std::cell::Cell;
 use std::rc::Rc;
+
+/// `pgcasbin.cache_ivm_plans`: whether maintenance statements are prepared once per session.
+static CACHE_IVM_PLANS: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+pub fn register_gucs() {
+    GucRegistry::define_bool_guc(
+        c"pgcasbin.cache_ivm_plans",
+        c"Keeps the statements that maintain role closures prepared in each session.",
+        c"Saves planning them on every change of role links or rules, which is most of the cost of small changes; off plans them for the tables' current sizes every time.",
+        &CACHE_IVM_PLANS,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+}
 
 /// Keeps role closures and subject levels current after a statement on the rule table of the
 /// model and rule type the trigger's arguments name. Changes are read from the transition tables,
@@ -57,38 +74,58 @@ fn rule_changed<'a>(
         .flatten()
         .map(String::as_str)
         .collect();
+    let trigger_data = trigger.trigger_data() as *const pg_sys::TriggerData;
+    let count = |rows: *mut pg_sys::Tuplestorestate| {
+        if rows.is_null() {
+            0
+        } else {
+            unsafe { pg_sys::tuplestore_tuple_count(rows) }
+        }
+    };
+    let (new_count, old_count) = unsafe {
+        (
+            count((*trigger_data).tg_newtable),
+            count((*trigger_data).tg_oldtable),
+        )
+    };
     let truncated = Changes {
         ptypes: &[ptype],
         tables: &[],
         new_rows: None,
         old_rows: None,
+        new_count: 0,
+        old_count: 0,
     };
+    if !tables.is_empty() && new_count + old_count == 0 {
+        return Ok(None);
+    }
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
             return refresh(client, model, Some(truncated));
         }
         unsafe {
-            pg_sys::SPI_register_trigger_data(
-                trigger.trigger_data() as *const pg_sys::TriggerData as *mut pg_sys::TriggerData
-            );
+            pg_sys::SPI_register_trigger_data(trigger_data as *mut pg_sys::TriggerData);
         }
-        let changed_rows = tables
-            .iter()
-            .map(|t| format!("SELECT 1 FROM {t}"))
-            .join(" UNION ALL ");
-        let changed = client
-            .select(&format!("SELECT EXISTS ({changed_rows})"), Some(1), &[])?
-            .first()
-            .get_one::<bool>()?
-            .unwrap_or_default();
-        if !changed {
-            return Ok(());
+        if let [new_rows, old_rows] = tables[..] {
+            let changed = c.transition_plan(client, "changed", &tables, || {
+                format!("SELECT EXISTS ({new_rows} UNION ALL {old_rows})")
+            })?;
+            let changed = client
+                .select(&*changed, Some(1), &[])?
+                .first()
+                .get_one::<bool>()?
+                .unwrap_or_default();
+            if !changed {
+                return Ok(());
+            }
         }
         let changes = Changes {
             ptypes: &[ptype],
             tables: &tables,
             new_rows: new_rows.as_deref(),
             old_rows: old_rows.as_deref(),
+            new_count,
+            old_count,
         };
         refresh(client, model, Some(changes))
     })?;
@@ -96,13 +133,16 @@ fn rule_changed<'a>(
 }
 
 /// What a statement on rule tables changed: the rule types, its transition tables (none for
-/// TRUNCATE), and of those the ones of new and of old rows.
+/// TRUNCATE), of those the ones of new and of old rows, and the counts of those rows, of an
+/// UPDATE before its unchanged rows are dropped.
 #[derive(Clone, Copy)]
 pub(crate) struct Changes<'a> {
     ptypes: &'a [PType],
     tables: &'a [&'a str],
     new_rows: Option<&'a str>,
     old_rows: Option<&'a str>,
+    new_count: i64,
+    old_count: i64,
 }
 
 /// Brings `model`'s role closures and subject levels up to date and notifies listeners. Only the
@@ -135,16 +175,19 @@ pub(crate) fn refresh(
         })
     {
         let tables = changed.map(|c| c.tables).filter(|t| !t.is_empty());
-        if lock::lock_closure(client, &c, gtype, tables)? {
-            for sql in c.rebuild_stmt_iter(gtype) {
-                client.update(sql.as_str(), None, &[])?;
+        match lock::lock_update(client, &c, gtype, tables)? {
+            IvmMode::Rebuild => {
+                for sql in c.rebuild_stmt_iter(gtype) {
+                    client.update(sql.as_str(), None, &[])?;
+                }
             }
-        } else {
-            let changes = changed.expect("transition tables come with changes");
-            if c.is_deep(gtype) {
-                paths::update(client, &c, gtype, changes)?;
-            } else {
-                closure::update(client, &c, gtype, changes)?;
+            IvmMode::Update => {
+                let changes = changed.expect("transition tables come with changes");
+                if c.is_deep(gtype) {
+                    paths::update(client, &c, gtype, changes)?;
+                } else {
+                    closure::update(client, &c, gtype, changes)?;
+                }
             }
         }
     }
@@ -193,11 +236,12 @@ pub(crate) fn refresh(
             client.update(sql.as_str(), None, &[])?;
         }
     }
-    client.update(
-        "SELECT pg_notify('casbin_policy', $1)",
-        None,
-        &[model.into()],
-    )?;
+    unsafe {
+        pgrx::direct_function_call_as_datum(
+            pg_sys::pg_notify,
+            &["casbin_policy".into_datum(), model.into_datum()],
+        );
+    }
     Ok(())
 }
 
@@ -205,15 +249,22 @@ pub(crate) fn refresh(
 pub(crate) struct IvmPlan {
     statement: Rc<OwnedPreparedStatement>,
     pages: Vec<(pg_sys::Oid, pg_sys::BlockNumber)>,
+    uses: Cell<u32>,
 }
 
 impl IvmPlan {
-    /// Whether a table it reads has more than doubled. The planner takes a table never analyzed
-    /// for at least 10 pages.
+    /// Whether a table it reads has more than doubled, checked on its 1st, 2nd, 4th, 8th... use,
+    /// as each check reads the sizes from the file system: tables growing fast are caught early,
+    /// and a plan used long rarely checks. The planner takes a table never analyzed for at least
+    /// 10 pages.
     fn outgrown(&self) -> bool {
-        self.pages
-            .iter()
-            .any(|&(oid, pages)| relation_pages(oid) > 2 * pages.max(10))
+        let uses = self.uses.get() + 1;
+        self.uses.set(uses);
+        uses.is_power_of_two()
+            && self
+                .pages
+                .iter()
+                .any(|&(oid, pages)| relation_pages(oid) > 2 * pages.max(10))
     }
 }
 
@@ -229,9 +280,9 @@ fn relation_pages(oid: pg_sys::Oid) -> pg_sys::BlockNumber {
 
 impl Model {
     /// The statement `kind` of closure maintenance for role definition `gtype` and the transition
-    /// `tables` a trigger registered, prepared from `sql` on first use and kept with the cached
-    /// model, as planning these statements costs more than running them for small changes.
-    /// Postgres plans them again after DDL or ANALYZE on the tables they read; they are prepared
+    /// `tables` a trigger registered, prepared from `sql`. With `pgcasbin.cache_ivm_plans` it is
+    /// kept with the cached model, as planning these statements costs more than running them for
+    /// small changes. Postgres plans them again after DDL or ANALYZE on the tables they read; they are prepared
     /// again here once one of those has grown well past its size when they were, as a plan for a
     /// near-empty table scans it where an index would find the few rows wanted.
     fn ivm_plan(
@@ -244,30 +295,54 @@ impl Model {
         sql: impl FnOnce() -> String,
     ) -> Result<Rc<OwnedPreparedStatement>, Error> {
         let key = format!("{kind} {gtype} {}", tables.join(" "));
+        self.cached_plan(client, key, || self.ivm_tables(gtype), args, sql)
+    }
+
+    /// The statement `kind` reading only the transition `tables` a trigger registered, prepared
+    /// from `sql` on first use, like `ivm_plan`.
+    fn transition_plan(
+        &self,
+        client: &SpiClient,
+        kind: &str,
+        tables: &[&str],
+        sql: impl FnOnce() -> String,
+    ) -> Result<Rc<OwnedPreparedStatement>, Error> {
+        let key = format!("{kind} {}", tables.join(" "));
+        self.cached_plan(client, key, Vec::new, &[], sql)
+    }
+
+    /// The statement `key` in `ivm_plans`, prepared from `sql` unless kept and not outgrown, with
+    /// the sizes of the `read` tables; prepared every time unless `pgcasbin.cache_ivm_plans`.
+    fn cached_plan(
+        &self,
+        client: &SpiClient,
+        key: String,
+        read: impl FnOnce() -> Vec<String>,
+        args: &[PgOid],
+        sql: impl FnOnce() -> String,
+    ) -> Result<Rc<OwnedPreparedStatement>, Error> {
+        if !CACHE_IVM_PLANS.get() {
+            return Ok(Rc::new(client.prepare_mut(sql().as_str(), args)?.keep()));
+        }
         if let Some(plan) = self.ivm_plans.borrow().get(&key)
             && !plan.outgrown()
         {
             return Ok(plan.statement.clone());
         }
-        let mut pages = vec![];
-        for table in self.ivm_tables(gtype) {
-            let oid = client
-                .select(
-                    "SELECT $1::pg_catalog.regclass::pg_catalog.oid",
-                    Some(1),
-                    &[table.as_str().into()],
-                )?
-                .first()
-                .get_one::<pg_sys::Oid>()?
-                .expect("the table exists");
-            pages.push((oid, relation_pages(oid)));
-        }
+        let pages = read()
+            .iter()
+            .map(|table| {
+                let oid = crate::pg::relation_oid(table);
+                (oid, relation_pages(oid))
+            })
+            .collect();
         let statement = Rc::new(client.prepare_mut(sql().as_str(), args)?.keep());
         self.ivm_plans.borrow_mut().insert(
             key,
             IvmPlan {
                 statement: statement.clone(),
                 pages,
+                uses: Cell::new(0),
             },
         );
         Ok(statement)
