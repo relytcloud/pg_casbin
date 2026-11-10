@@ -187,8 +187,7 @@ impl Model {
         // the links to it, lock it in domain '' too, and the roles it links to as reused.
         let changed_roles = if self.is_leafy(gtype) {
             format!(
-                " UNION SELECT '', t.member, true FROM changed_links t
-                UNION SELECT '', t.role, true FROM changed_links t
+                " UNION SELECT '', v.member, true FROM changed_links t, LATERAL (VALUES (t.member), (t.role)) v(member)
                 UNION SELECT l.dom, l.role, false FROM changed_links t, LATERAL (
                     SELECT {link_dom} AS dom, l.role FROM {role_table} l
                     WHERE l.member = t.role AND l.member <> l.role OFFSET 0

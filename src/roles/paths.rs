@@ -125,11 +125,6 @@ impl Model {
         let links = self.rule_table(gtype);
         let link_dom = self.dom_column(gtype, "l");
         let root_dom = self.dom_column(gtype, "p");
-        let members = if self.is_leafy(gtype) {
-            String::new()
-        } else {
-            format!(" UNION SELECT l.member, {link_dom} FROM {links} l WHERE l.member <> l.role")
-        };
         let (columns, values) = self.path_row(gtype, "member", "dom", "path");
         [
             format!("DELETE FROM {table}"),
@@ -138,7 +133,7 @@ impl Model {
                 WITH RECURSIVE walk(member, dom, path) AS (
                     SELECT n.member, n.dom, ARRAY[n.member]
                     FROM (
-                        SELECT DISTINCT l.role AS member, {link_dom} AS dom FROM {links} l WHERE l.member <> l.role{members}
+                        SELECT DISTINCT l.role AS member, {link_dom} AS dom FROM {links} l WHERE l.member <> l.role
                     ) n
                     WHERE NOT EXISTS (
                         SELECT 1 FROM {links} p WHERE p.member = n.member AND {root_dom} = n.dom AND p.member <> p.role

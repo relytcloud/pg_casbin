@@ -57,15 +57,11 @@ impl Model {
                 SELECT DISTINCT l.member AS child, l.role AS parent, {link_dom} AS dom
                 FROM {role_table} l
             ), nodes AS (
-                SELECT dom, child AS name FROM links
-                UNION
-                SELECT dom, parent FROM links
+                SELECT links.dom, v.name, bool_or(v.is_child) AS is_child
+                FROM links, LATERAL (VALUES (links.child, true), (links.parent, false)) v(name, is_child)
+                GROUP BY links.dom, v.name
             ), walk(dom, name, level) AS (
-                SELECT nodes.dom, nodes.name, 0
-                FROM nodes
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM links WHERE links.dom = nodes.dom AND links.child = nodes.name
-                )
+                SELECT dom, name, 0 FROM nodes WHERE NOT is_child
                 UNION
                 SELECT walk.dom, links.child, walk.level + 1
                 FROM walk JOIN links ON links.dom = walk.dom AND links.parent = walk.name
