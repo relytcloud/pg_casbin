@@ -283,6 +283,38 @@ NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the model argume
  dave  |   10000 |  10000
 (4 rows)
 
+-- A top-k checks the best rows first when that is cheaper than sorting every allowed row (see
+-- pgcasbin.overfetch). With no index to read documents in order it is not, so the query runs as
+-- written.
+explain (costs off)
+select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card')
+order by md5(id) limit 10;
+                                                     QUERY PLAN                                                     
+--------------------------------------------------------------------------------------------------------------------
+ Limit
+   InitPlan 1
+     ->  Append
+           ->  Result
+           ->  Seq Scan on _role_closure_card__g c
+                 Filter: (member = 'bob'::text)
+   ->  Sort
+         Sort Key: (md5(d.id))
+         ->  Hash Join
+               Hash Cond: (d.id = rule_card__p.obj)
+               ->  Seq Scan on docs d
+               ->  Hash
+                     ->  HashAggregate
+                           Group Key: rule_card__p.obj
+                           ->  Append
+                                 ->  Bitmap Heap Scan on rule_card__p
+                                       Recheck Cond: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
+                                       ->  Bitmap Index Scan on rule_card__p_casbin2
+                                             Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)))
+                                 ->  Subquery Scan on "*SELECT* 2"
+                                       ->  Result
+                                             One-Time Filter: false
+(22 rows)
+
 drop table docs;
 select pgcasbin.drop_model('card');
  drop_model 

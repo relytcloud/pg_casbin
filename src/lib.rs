@@ -23,6 +23,7 @@ mod model;
 mod pg;
 mod rewrite;
 mod roles;
+mod topk;
 mod upgrade;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -34,6 +35,7 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 pub extern "C-unwind" fn _PG_init() {
     model::register_gucs();
     candidates::register_gucs();
+    topk::register_gucs();
     roles::register_gucs();
     model::register_relcache_callback();
     rewrite::register_syscache_callback();

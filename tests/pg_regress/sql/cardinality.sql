@@ -59,5 +59,12 @@ select u, (select count(*) from docs d where pgcasbin.enforce(array[u, d.id, a],
        (select count(*) from docs d where pgcasbin.enforce(array[u, d.id, a], 'card' || '')) as called
 from (values ('alice', 'read'), ('bob', 'read'), ('carol', 'write'), ('dave', 'write')) v(u, a);
 
+-- A top-k checks the best rows first when that is cheaper than sorting every allowed row (see
+-- pgcasbin.overfetch). With no index to read documents in order it is not, so the query runs as
+-- written.
+explain (costs off)
+select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card')
+order by md5(id) limit 10;
+
 drop table docs;
 select pgcasbin.drop_model('card');

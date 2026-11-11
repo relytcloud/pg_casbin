@@ -32,9 +32,18 @@ unsafe extern "C-unwind" fn planner_hook(
     cursor_options: c_int,
     bound_params: pg_sys::ParamListInfo,
 ) -> *mut pg_sys::PlannedStmt {
-    if should_rewrite(parse.cast(), null_mut()) {
-        let rewritten =
-            crate::candidates::with_bound_params(bound_params, || rewrite_query(parse, &[], true));
+    let plan = |parse| match PREV_PLANNER_HOOK {
+        Some(prev) => prev(parse, query_string, cursor_options, bound_params),
+        None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
+    };
+    if !should_rewrite(parse.cast(), null_mut()) {
+        return plan(parse);
+    }
+    crate::candidates::forget_counts();
+    let rewrite = |parse, topk| {
+        let rewritten = crate::candidates::with_bound_params(bound_params, || {
+            rewrite_query(parse, &[], true, topk)
+        });
         if rewritten && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
             let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
             debug1!(
@@ -42,10 +51,24 @@ unsafe extern "C-unwind" fn planner_hook(
                 sql.to_string_lossy()
             );
         }
-    }
-    match PREV_PLANNER_HOOK {
-        Some(prev) => prev(parse, query_string, cursor_options, bound_params),
-        None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
+        plan(parse)
+    };
+    let as_written = crate::topk::enabled()
+        .then(|| pg_sys::copyObjectImpl(parse.cast()).cast::<pg_sys::Query>());
+    let planned = rewrite(parse, false);
+    match as_written {
+        Some(as_written) if crate::topk::sorts_all_for_limit((*planned).planTree) => {
+            // The rounds are worth planning for when they cost less than the query as written,
+            // which the plan with them also holds.
+            let topk = rewrite(as_written, true);
+            let cost = |planned: *mut pg_sys::PlannedStmt| (*(*planned).planTree).total_cost;
+            if cost(topk) < 2.0 * cost(planned) {
+                topk
+            } else {
+                planned
+            }
+        }
+        _ => planned,
     }
 }
 
@@ -120,6 +143,10 @@ struct Rewrite {
     /// Conditions for copies of this query to replace it by once it is rewritten (see
     /// `candidates::duplicate`).
     gate: Option<(*mut pg_sys::Node, *mut pg_sys::Node)>,
+    /// Whether to check the best rows first where this query is a top-k (see `topk::overfetch`).
+    topk: bool,
+    /// The inlined top-level call, if it is the only one and lists no candidates.
+    check: Option<*mut pg_sys::Node>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
     /// Set when a call was replaced at this level or in its subqueries.
@@ -132,6 +159,7 @@ unsafe fn rewrite_query(
     query: *mut pg_sys::Query,
     outer_queries: &[*mut pg_sys::Query],
     copyable: bool,
+    topk: bool,
 ) -> bool {
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
     let top_level = top_level_calls((*(*query).jointree).quals);
@@ -146,6 +174,8 @@ unsafe fn rewrite_query(
         copyable,
         from_subqueries,
         gate: None,
+        topk,
+        check: None,
         sublinks: false,
         rewritten: false,
     };
@@ -155,8 +185,13 @@ unsafe fn rewrite_query(
         (&raw mut rewrite).cast(),
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
-    if let Some((few, member)) = rewrite.gate {
-        crate::candidates::duplicate(query, few, member);
+    let topk = rewrite
+        .check
+        .and_then(|check| crate::topk::overfetch(query, check, rewrite.gate.is_some()));
+    match (rewrite.gate, topk) {
+        (Some((few, member)), topk) => crate::candidates::duplicate(query, few, member, topk),
+        (None, Some(topk)) => *query = *topk,
+        (None, None) => {}
     }
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
@@ -176,18 +211,28 @@ unsafe extern "C-unwind" fn mutate(
     let new = match n.type_ {
         NodeTag::T_Query => {
             let copyable = rewrite.from_subqueries.contains(&node);
-            rewrite.rewritten |= rewrite_query(node.cast(), &rewrite.queries, copyable);
+            rewrite.rewritten |=
+                rewrite_query(node.cast(), &rewrite.queries, copyable, rewrite.topk);
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => {
             let top_level =
                 rewrite.copyable && rewrite.gate.is_none() && rewrite.top_level.contains(&node);
-            rewrite_enforce(node.cast(), &rewrite.queries, top_level, &mut rewrite.gate).inspect(
-                |_| {
-                    rewrite.sublinks = true;
-                    rewrite.rewritten = true;
-                },
+            let mut listed = false;
+            rewrite_enforce(
+                node.cast(),
+                &rewrite.queries,
+                top_level,
+                &mut rewrite.gate,
+                &mut listed,
             )
+            .inspect(|&check| {
+                if rewrite.topk && rewrite.copyable && rewrite.top_level == [node] && !listed {
+                    rewrite.check = Some(check);
+                }
+                rewrite.sublinks = true;
+                rewrite.rewritten = true;
+            })
         }
         _ => None,
     };
@@ -380,6 +425,7 @@ unsafe fn rewrite_enforce(
     queries: &[*mut pg_sys::Query],
     top_level: bool,
     gate: &mut Option<(*mut pg_sys::Node, *mut pg_sys::Node)>,
+    listed: &mut bool,
 ) -> Option<*mut pg_sys::Node> {
     let Inlinable {
         model,
@@ -409,7 +455,10 @@ unsafe fn rewrite_enforce(
     let expr = inline_expr(&model.check(enforce_context, varying), &types, &fields);
     let candidates =
         match crate::candidates::filter(&model, enforce_context, &fields, queries, top_level) {
-            Some(crate::candidates::Listing::Filter(filter)) => Some(filter),
+            Some(crate::candidates::Listing::Filter(filter)) => {
+                *listed = true;
+                Some(filter)
+            }
             Some(crate::candidates::Listing::Gate { few, member }) => {
                 *gate = Some((few, member));
                 None

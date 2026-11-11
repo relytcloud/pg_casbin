@@ -1,6 +1,7 @@
 -- Top-k full-text search over the items a user may read, with a ParadeDB (pg_search) BM25 index.
--- pg_search ranks inside the index only when LIMIT sits right above its scan, so with enforce
--- inlined as a semi-join it returns every match, unordered, and a top-N sort follows.
+-- pg_search ranks inside the index only when LIMIT sits right above its scan. With enforce
+-- inlined as a semi-join it would return every match, unordered, for a top-N sort; the query
+-- checks its best matches first instead (see pgcasbin.overfetch).
 create extension pg_search cascade;
 set max_parallel_workers_per_gather = 0;
 
@@ -18,7 +19,8 @@ e = some(where (p.eft == allow))
 m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
 $$, 'docs');
 
--- 10000 items in 100 folders. u50, u10 and u1 read 50, 10 and 1 folders; u01 reads 10 items.
+-- 10000 items in 100 folders. u50, u10 and u1 read 50, 10 and 1 folders; u01 reads 10 items, and
+-- u5 reads 1100 of which 5 match the search below.
 select setseed(0.5);
 create table item (id int primary key, folder int, body text);
 insert into item select i, i % 100,
@@ -31,6 +33,10 @@ insert into pgcasbin.rule_docs__p (sub, obj, act)
   select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
   select 'u1', 'f7', 'read' union all
   select 'u01', i::text, 'read' from generate_series(1001, 1010) i;
+create table u5 as
+  (select id from item where body ||| 'w7 w8' order by id limit 5) union all
+  (select id from item where id not in (select id from item where body ||| 'w7 w8') order by id limit 1095);
+insert into pgcasbin.rule_docs__p (sub, obj, act) select 'u5', id::text, 'read' from u5;
 analyze;
 
 -- The items each user may read, written out independently of the model.
@@ -39,11 +45,12 @@ insert into allowed
 select 'u50', id from item where folder < 50 union all
 select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
-select 'u01', i from generate_series(1001, 1010) i;
+select 'u01', i from generate_series(1001, 1010) i union all
+select 'u5', id from u5;
 
--- For u50 and u10 the scan returns all 4364 matches, and a hash join keeps those the user may
--- read. The items of u1 and u01 are few enough for enforce to list them, so pg_search filters
--- its matches by their keys inside the index.
+-- For u50 and u10 the scan ranks inside the index, and its best 100 matches are checked until 10
+-- are allowed. The items of u1 and u01 are few enough for enforce to list them, so pg_search
+-- filters its matches by their keys inside the index.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
@@ -65,6 +72,15 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'],
 order by pdb.score(id) desc, id
 limit 10;
 
+-- As written, the scan returns all 4364 matches, and a hash join keeps those the user may read.
+set pgcasbin.overfetch = 0;
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
+order by pdb.score(id) desc, id
+limit 10;
+reset pgcasbin.overfetch;
+
 -- As pgcasbin._candidates(), the items are joined rather than filtered inside the index.
 set pgcasbin.candidate_form = 'srf';
 explain (analyze, costs off, timing off, summary off)
@@ -82,16 +98,23 @@ where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u0
 order by pdb.score(id) desc, id
 limit 10;
 
--- The results are the top 10 matches among the permitted items.
-select u.sub,
-  array(select id from item
-    where body ||| 'w7 w8' and pgcasbin.enforce(array[u.sub, item.id::text, 'read'], 'docs')
-    order by pdb.score(id) desc, id limit 10)
+-- The results are the top 10 matches among the permitted items, from whichever round gives
+-- them; for u5 none does, so the query runs as written.
+select u.sub, count(t.id) as results,
+  array_agg(t.id order by t.score desc, t.id)
   = array(select id from item
     where body ||| 'w7 w8' and id = any(array(select id from allowed where allowed.sub = u.sub))
     order by pdb.score(id) desc, id limit 10) as same
-from (values ('u50'), ('u10'), ('u1'), ('u01')) u(sub);
+from (values ('u50'), ('u10'), ('u1'), ('u01'), ('u5')) u(sub), lateral (
+  select id, pdb.score(id) as score from item
+  where body ||| 'w7 w8' and pgcasbin.enforce(array[u.sub, item.id::text, 'read'], 'docs')
+  order by pdb.score(id) desc, id limit 10) t
+group by u.sub order by u.sub;
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array['u5', item.id::text, 'read'], 'docs')
+order by pdb.score(id) desc, id
+limit 10;
 
-drop table item, allowed;
+drop table item, allowed, u5;
 select pgcasbin.drop_model('docs');
 drop extension pg_search, vector;

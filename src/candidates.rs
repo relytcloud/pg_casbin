@@ -12,7 +12,7 @@ use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, JsonB, PgList};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -59,6 +59,19 @@ pub fn register_gucs() {
 thread_local! {
     /// The parameters bound for the plan being made, if any.
     static BOUND_PARAMS: Cell<pg_sys::ParamListInfo> = const { Cell::new(null_mut()) };
+}
+
+/// A count query, its arguments and its result.
+type Counted = (String, Vec<Option<String>>, i64);
+
+thread_local! {
+    /// The candidates counted for the statement being planned, by count query and arguments.
+    static COUNTS: RefCell<Vec<Counted>> = const { RefCell::new(vec![]) };
+}
+
+/// Starts planning a statement, which counts candidates once however often it is rewritten.
+pub fn forget_counts() {
+    COUNTS.with_borrow_mut(Vec::clear);
 }
 
 /// Runs `f` with `params` as the parameters bound for the plan being made.
@@ -254,24 +267,35 @@ pub unsafe fn filter(
             _ => None,
         })
         .collect();
-    let count = crate::pg::privileged(|| {
-        Spi::connect(|client| {
-            let args: Vec<_> = values.iter().map(|&v| v.into()).collect();
-            client
-                .select(
-                    &format!(
-                        "SELECT count(*) FROM ({candidates_query} LIMIT {over_limit}) candidates",
-                        over_limit = limit + 1
-                    ),
-                    Some(1),
-                    &args,
-                )?
-                .first()
-                .get_one::<i64>()
+    let count_query = format!(
+        "SELECT count(*) FROM ({candidates_query} LIMIT {over_limit}) candidates",
+        over_limit = limit + 1
+    );
+    let counted = COUNTS.with_borrow(|counts| {
+        counts
+            .iter()
+            .find(|(query, args, _)| {
+                *query == count_query
+                    && args.iter().map(Option::as_deref).eq(values.iter().copied())
+            })
+            .map(|&(_, _, count)| count)
+    });
+    let count = counted.unwrap_or_else(|| {
+        let count = crate::pg::privileged(|| {
+            Spi::connect(|client| {
+                let args: Vec<_> = values.iter().map(|&v| v.into()).collect();
+                client
+                    .select(&count_query, Some(1), &args)?
+                    .first()
+                    .get_one::<i64>()
+            })
         })
-    })
-    .unwrap_or_pg_error()
-    .unwrap_or_default();
+        .unwrap_or_pg_error()
+        .unwrap_or_default();
+        let args = values.iter().map(|v| v.map(str::to_owned)).collect();
+        COUNTS.with_borrow_mut(|counts| counts.push((count_query, args, count)));
+        count
+    });
     if count > limit {
         return None;
     }
@@ -325,31 +349,7 @@ unsafe fn gate(
     query: *mut pg_sys::Query,
     limit: i64,
 ) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
-    let plain = (*query).commandType == pg_sys::CmdType::CMD_SELECT
-        && (*query).utilityStmt.is_null()
-        && !(*query).hasAggs
-        && !(*query).hasWindowFuncs
-        && !(*query).hasTargetSRFs
-        && !(*query).hasRecursive
-        && !(*query).hasModifyingCTE
-        && !(*query).hasForUpdate
-        && (*query).groupClause.is_null()
-        && (*query).groupingSets.is_null()
-        && (*query).havingQual.is_null()
-        && (*query).distinctClause.is_null()
-        && (*query).setOperations.is_null()
-        && (*query).cteList.is_null()
-        && (*query).rowMarks.is_null();
-    let entries = PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList);
-    let sorted_by_default = PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
-        .iter_ptr()
-        .all(|sort_clause| {
-            entries
-                .iter_ptr()
-                .find(|&e| (*e).ressortgroupref == (*sort_clause).tleSortGroupRef)
-                .is_some_and(|e| sort_direction(sort_clause, (*e).expr.cast()).is_some())
-        });
-    if !plain || !sorted_by_default {
+    if !is_plain_select(query) {
         return None;
     }
     let (key, key_type) = typed_key(fields[field]);
@@ -380,6 +380,143 @@ unsafe fn gate(
     ))
 }
 
+/// Whether `query` is a plain SELECT: no aggregates, grouping, DISTINCT, window functions, set
+/// operations, locking or WITH, and sorted, if at all, by its types' default orderings.
+pub(crate) unsafe fn is_plain_select(query: *mut pg_sys::Query) -> bool {
+    let plain = (*query).commandType == pg_sys::CmdType::CMD_SELECT
+        && (*query).utilityStmt.is_null()
+        && !(*query).hasAggs
+        && !(*query).hasWindowFuncs
+        && !(*query).hasTargetSRFs
+        && !(*query).hasRecursive
+        && !(*query).hasModifyingCTE
+        && !(*query).hasForUpdate
+        && (*query).groupClause.is_null()
+        && (*query).groupingSets.is_null()
+        && (*query).havingQual.is_null()
+        && (*query).distinctClause.is_null()
+        && (*query).setOperations.is_null()
+        && (*query).cteList.is_null()
+        && (*query).rowMarks.is_null();
+    let entries = PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList);
+    plain
+        && PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
+            .iter_ptr()
+            .all(|sort_clause| {
+                entries
+                    .iter_ptr()
+                    .find(|&e| (*e).ressortgroupref == (*sort_clause).tleSortGroupRef)
+                    .is_some_and(|e| sort_direction(sort_clause, (*e).expr.cast()).is_some())
+            })
+}
+
+/// `NULL::<type> AS <name>`, with the type and collation of `expr`.
+pub(crate) unsafe fn typed_null(expr: *mut pg_sys::Node, name: &str) -> String {
+    let text = |c_str: *mut std::ffi::c_char| CStr::from_ptr(c_str).to_string_lossy().into_owned();
+    let type_name = text(pg_sys::format_type_with_typemod(
+        pg_sys::exprType(expr),
+        pg_sys::exprTypmod(expr),
+    ));
+    let collation = pg_sys::exprCollation(expr);
+    let collate_clause = if collation == pg_sys::InvalidOid {
+        String::new()
+    } else {
+        format!(
+            " COLLATE {collation_name}",
+            collation_name = text(pg_sys::generate_collation_name(collation))
+        )
+    };
+    format!("NULL::{type_name}{collate_clause} AS {name}")
+}
+
+/// The columns that copies of plain SELECT `query` return to be unioned: the selected columns,
+/// then the hidden sort keys, as c1..cn.
+pub(crate) struct UnionColumns {
+    pub outputs: Vec<*mut pg_sys::TargetEntry>,
+    /// `NULL::<type> AS c1, ..`, standing for a copy until it is put in place.
+    pub placeholder: String,
+    /// The selected columns of `u` under their names.
+    pub select: String,
+}
+
+impl UnionColumns {
+    pub unsafe fn new(query: *mut pg_sys::Query) -> Self {
+        let outputs: Vec<*mut pg_sys::TargetEntry> =
+            PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList)
+                .iter_ptr()
+                .filter(|&e| !(*e).resjunk || (*e).ressortgroupref != 0)
+                .collect();
+        let placeholder = outputs
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| typed_null((*e).expr.cast(), &format!("c{column}", column = i + 1)))
+            .join(", ");
+        let select = outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !(***e).resjunk)
+            .map(|(i, &e)| {
+                let name = if (*e).resname.is_null() {
+                    c"?column?".as_ptr()
+                } else {
+                    (*e).resname.cast_const()
+                };
+                format!(
+                    "u.c{column} AS {name}",
+                    column = i + 1,
+                    name = CStr::from_ptr(pg_sys::quote_identifier(name)).to_string_lossy()
+                )
+            })
+            .join(", ");
+        UnionColumns {
+            outputs,
+            placeholder,
+            select,
+        }
+    }
+
+    /// ` ORDER BY ..` as `query` sorts, over the columns of `alias`; empty if it does not sort.
+    pub unsafe fn order_by_clause(&self, query: *mut pg_sys::Query, alias: &str) -> String {
+        let order = PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
+            .iter_ptr()
+            .map(|sort_clause| {
+                let (i, e) = self
+                    .outputs
+                    .iter()
+                    .find_position(|&&e| (*e).ressortgroupref == (*sort_clause).tleSortGroupRef)
+                    .expect("a sort key");
+                format!(
+                    "{alias}.c{column} {direction} NULLS {nulls}",
+                    column = i + 1,
+                    direction =
+                        sort_direction(sort_clause, (**e).expr.cast()).expect("a plain SELECT"),
+                    nulls = if (*sort_clause).nulls_first {
+                        "FIRST"
+                    } else {
+                        "LAST"
+                    }
+                )
+            })
+            .join(", ");
+        if order.is_empty() {
+            order
+        } else {
+            format!(" ORDER BY {order}")
+        }
+    }
+
+    /// A copy of `query` returning these columns.
+    pub unsafe fn copy(&self, query: *mut pg_sys::Query) -> *mut pg_sys::Query {
+        let copy = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
+        for e in PgList::<pg_sys::TargetEntry>::from_pg((*copy).targetList).iter_ptr() {
+            if (*e).ressortgroupref != 0 {
+                (*e).resjunk = false;
+            }
+        }
+        copy
+    }
+}
+
 /// Replaces plain SELECT `query` by two copies of it, each keeping its ORDER BY, LIMIT and OFFSET,
 /// unioned under its ORDER BY again:
 ///
@@ -391,90 +528,18 @@ unsafe fn gate(
 /// ```
 ///
 /// Only one copy returns rows, so this is `query`'s result; `few` is counted once (see `gate`),
-/// in g.
+/// in g. `topk`, if given, stands in for the second copy (see `crate::topk::overfetch`).
 /// The planner turns `(select few from g)` into a one-time filter in each copy, plans each for
 /// itself and merges their ordered rows, reading only as many as its caller does.
 pub unsafe fn duplicate(
     query: *mut pg_sys::Query,
     few: *mut pg_sys::Node,
     member: *mut pg_sys::Node,
+    topk: Option<*mut pg_sys::Query>,
 ) {
-    let entries: Vec<*mut pg_sys::TargetEntry> =
-        PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList)
-            .iter_ptr()
-            .collect();
-    let sort: Vec<*mut pg_sys::SortGroupClause> =
-        PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
-            .iter_ptr()
-            .collect();
-    let sorts_by = |e: *mut pg_sys::TargetEntry| {
-        (*e).ressortgroupref != 0
-            && sort
-                .iter()
-                .any(|&sort_clause| (*sort_clause).tleSortGroupRef == (*e).ressortgroupref)
-    };
-    // The copies return the selected columns, then the hidden sort keys.
-    let outputs: Vec<*mut pg_sys::TargetEntry> = entries
-        .iter()
-        .copied()
-        .filter(|&e| !(*e).resjunk || sorts_by(e))
-        .collect();
-    let column =
-        |e: *mut pg_sys::TargetEntry| outputs.iter().position(|&o| o == e).expect("an output") + 1;
-    let text = |c_str: *mut std::ffi::c_char| CStr::from_ptr(c_str).to_string_lossy().into_owned();
-    let quote = |name: &str| {
-        let name = std::ffi::CString::new(name).expect("no NUL in a name");
-        text(pg_sys::quote_identifier(name.as_ptr()).cast_mut())
-    };
-    let branch = outputs
-        .iter()
-        .enumerate()
-        .map(|(i, &e)| {
-            let expr = (*e).expr.cast::<pg_sys::Node>();
-            let type_name = text(pg_sys::format_type_with_typemod(
-                pg_sys::exprType(expr),
-                pg_sys::exprTypmod(expr),
-            ));
-            format!("NULL::{type_name} AS c{column}", column = i + 1)
-        })
-        .join(", ");
-    let select = outputs
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| !(***e).resjunk)
-        .map(|(i, &e)| {
-            let name: std::borrow::Cow<str> = if (*e).resname.is_null() {
-                "?column?".into()
-            } else {
-                CStr::from_ptr((*e).resname).to_string_lossy()
-            };
-            format!("u.c{column} AS {name}", column = i + 1, name = quote(&name))
-        })
-        .join(", ");
-    let order = sort
-        .iter()
-        .map(|&sort_clause| {
-            let e = *outputs
-                .iter()
-                .find(|&&e| (*e).ressortgroupref == (*sort_clause).tleSortGroupRef)
-                .expect("a sort key");
-            format!(
-                "u.c{column} {direction} NULLS {nulls}",
-                column = column(e),
-                direction = sort_direction(sort_clause, (*e).expr.cast()).expect("checked by gate"),
-                nulls = if (*sort_clause).nulls_first {
-                    "FIRST"
-                } else {
-                    "LAST"
-                }
-            )
-        })
-        .join(", ");
-    let order = if order.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {order}")
-    };
+    let columns = UnionColumns::new(query);
+    let (branch, select) = (&columns.placeholder, &columns.select);
+    let order = columns.order_by_clause(query, "u");
     let new = crate::rewrite::parse_query(
         &format!(
             "WITH g AS MATERIALIZED (SELECT NULL::boolean AS few) SELECT {select} FROM \
@@ -512,12 +577,10 @@ pub unsafe fn duplicate(
             .cast::<pg_sys::Node>()
     };
     for (rte, drive) in branches.into_iter().zip([true, false]) {
-        let copy = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
-        for e in PgList::<pg_sys::TargetEntry>::from_pg((*copy).targetList).iter_ptr() {
-            if (*e).resjunk && sorts_by(e) {
-                (*e).resjunk = false;
-            }
-        }
+        let copy = match topk {
+            Some(topk) if !drive => topk,
+            _ => columns.copy(query),
+        };
         let jointree = (*copy).jointree;
         let quals = (*jointree).quals.cast::<pg_sys::Node>();
         let conditions = quals.as_ref().map(|_| quals).into_iter();
@@ -542,24 +605,6 @@ pub unsafe fn duplicate(
             }]))
             .cast();
         (*rte).subquery = copy;
-    }
-    // The template's columns take the copies' collations.
-    let collations: Vec<pg_sys::Oid> = outputs
-        .iter()
-        .map(|&e| pg_sys::exprCollation((*e).expr.cast()))
-        .collect();
-    let setop = (*union).setOperations.cast::<pg_sys::SetOperationStmt>();
-    (*setop).colCollations = collations
-        .iter()
-        .fold(null_mut(), |list, &c| pg_sys::lappend_oid(list, c));
-    for list in [(*union).targetList, (*new).targetList] {
-        for e in PgList::<pg_sys::TargetEntry>::from_pg(list).iter_ptr() {
-            let expr = (*e).expr.cast::<pg_sys::Node>();
-            if is_node(expr, NodeTag::T_Var) && (*expr.cast::<pg_sys::Var>()).varno == 1 {
-                let v = expr.cast::<pg_sys::Var>();
-                (*v).varcollid = collations[(*v).varattno as usize - 1];
-            }
-        }
     }
     (*new).canSetTag = (*query).canSetTag;
     (*new).queryId = (*query).queryId;
