@@ -1672,7 +1672,10 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         // allow. r.dom is listed by its equality; g, where it is the domain, is taken as true.
         let obj = candidates(2).unwrap();
         let obj = &obj.list_query;
-        assert!(obj.starts_with("select c.member from"), "{obj}");
+        assert!(
+            obj.starts_with("select listed.v from") && obj.contains("select c.member as v from"),
+            "{obj}"
+        );
         assert!(
             obj.contains("c.role = p.v2") && obj.contains("p.v4 = 'allow'"),
             "{obj}"
@@ -1681,6 +1684,16 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let dom = &dom.list_query;
         assert!(dom.starts_with("select p.v1 from"), "{dom}");
         assert!(candidates(0).unwrap().list_query.contains("c.dom = $2"));
+        // The lists are the values allowed when only allow rules decide, except r.dom's.
+        assert!((0..3).all(|field| !candidates(field).unwrap().exact));
+        let allow = compile(
+            &RBAC_DOM.replace(" && !some(where (p.eft == deny))", ""),
+            10,
+            None,
+        )
+        .unwrap();
+        let exact = |field| allow.candidates(Context::default(), field).unwrap().exact;
+        assert!(exact(0) && !exact(1) && exact(2));
         // In g(r.sub, p.sub, r.sub) the domain would compare with the listed field, NULL there.
         let own_domain = compile(
             &RBAC_DOM.replace("g(r.sub, p.sub, r.dom)", "g(r.sub, p.sub, r.sub)"),
@@ -1726,7 +1739,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let obj = or.candidates(Context::default(), 2).unwrap();
         assert!(
             obj.list_query.starts_with("select p.v2 from")
-                && obj.list_query.contains(" union all select c.member from"),
+                && obj.list_query.contains(" union all select listed.v from"),
             "{}",
             obj.list_query
         );

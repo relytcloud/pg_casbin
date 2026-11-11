@@ -992,16 +992,27 @@ impl Model {
                 conditions
             }
         }
+        // The list is read when it is short, or up to a limit to learn whether it is: closure
+        // rows are looked up per rule, which OFFSET 0 keeps the planner to, rather than joined.
         let list_query = listed
             .iter()
             .map(|a| {
                 let v = a.value.as_ref().expect("a listed arm");
-                format!(
-                    "select {value} from {from}{joined} where {allow_condition}{conditions}",
-                    value = v.sql,
-                    joined = v.from_clause,
-                    conditions = where_clause(v.where_clause.iter().chain(&a.terms))
-                )
+                match v.from_clause.strip_prefix(", ") {
+                    Some(closure_rows) => format!(
+                        "select listed.v from {from} cross join lateral (select {value} as v \
+                         from {closure_rows} where {closure_conditions} offset 0) listed \
+                         where {allow_condition}{conditions}",
+                        value = v.sql,
+                        closure_conditions = where_clause(v.where_clause.iter()),
+                        conditions = where_clause(a.terms.iter())
+                    ),
+                    None => format!(
+                        "select {value} from {from} where {allow_condition}{conditions}",
+                        value = v.sql,
+                        conditions = where_clause(v.where_clause.iter().chain(&a.terms))
+                    ),
+                }
             })
             .join(" union all ");
         let open_condition = (!open.is_empty()).then(|| {

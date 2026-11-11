@@ -117,68 +117,70 @@ select id from item
 where pgcasbin.enforce(array['u1', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    InitPlan 2
-     ->  Hash Join (actual rows=101 loops=1)
-           Hash Cond: (c_1.role = rule_docs__p.obj)
+     ->  Nested Loop (actual rows=101 loops=1)
            InitPlan 1
              ->  Append (actual rows=2 loops=1)
                    ->  Result (actual rows=1 loops=1)
                    ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
                          Filter: (member = 'u1'::text)
                          Rows Removed by Filter: 4
-           ->  Seq Scan on _role_closure_docs__g2 c_1 (actual rows=10061 loops=1)
-           ->  Hash (actual rows=1 loops=1)
-                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                 ->  Append (actual rows=1 loops=1)
-                       ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
-                             Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                             Rows Removed by Filter: 70
-                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                             ->  Result (actual rows=0 loops=1)
-                                   One-Time Filter: false
+           ->  Append (actual rows=1 loops=1)
+                 ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
+                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
+                       Rows Removed by Filter: 70
+                 ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                       ->  Result (actual rows=0 loops=1)
+                             One-Time Filter: false
+           ->  Bitmap Heap Scan on _role_closure_docs__g2 c_1 (actual rows=101 loops=1)
+                 Recheck Cond: (role = rule_docs__p.obj)
+                 Heap Blocks: exact=55
+                 ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=101 loops=1)
+                       Index Cond: (role = rule_docs__p.obj)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: top-N heapsort  Memory: 25kB
          ->  Index Scan using item_pkey on item (actual rows=100 loops=1)
                Index Cond: (id = ANY ((InitPlan 2).col1))
-(25 rows)
+(26 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    InitPlan 2
-     ->  Hash Join (actual rows=10 loops=1)
-           Hash Cond: (c_1.role = rule_docs__p.obj)
+     ->  Nested Loop (actual rows=10 loops=1)
            InitPlan 1
              ->  Append (actual rows=2 loops=1)
                    ->  Result (actual rows=1 loops=1)
                    ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
                          Filter: (member = 'u01'::text)
                          Rows Removed by Filter: 4
-           ->  Seq Scan on _role_closure_docs__g2 c_1 (actual rows=10061 loops=1)
-           ->  Hash (actual rows=10 loops=1)
-                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                 ->  Append (actual rows=10 loops=1)
-                       ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
-                             Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                             Rows Removed by Filter: 61
-                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                             ->  Result (actual rows=0 loops=1)
-                                   One-Time Filter: false
+           ->  Append (actual rows=10 loops=1)
+                 ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
+                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
+                       Rows Removed by Filter: 61
+                 ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                       ->  Result (actual rows=0 loops=1)
+                             One-Time Filter: false
+           ->  Bitmap Heap Scan on _role_closure_docs__g2 c_1 (actual rows=1 loops=10)
+                 Recheck Cond: (role = rule_docs__p.obj)
+                 Heap Blocks: exact=10
+                 ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=1 loops=10)
+                       Index Cond: (role = rule_docs__p.obj)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: quicksort  Memory: 25kB
          ->  Index Scan using item_pkey on item (actual rows=10 loops=1)
                Index Cond: (id = ANY ((InitPlan 2).col1))
-(25 rows)
+(26 rows)
 
 -- With pgcasbin.candidate_form = 'srf', the items come from pgcasbin._candidates(), whose row
 -- count the planner knows.
