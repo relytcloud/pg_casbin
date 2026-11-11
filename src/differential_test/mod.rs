@@ -95,53 +95,53 @@ fn casbin(conf: &str, policy: &str, wildcard: bool) -> Enforcer {
     })
 }
 
-fn lit(v: Option<&str>) -> String {
+fn literal(v: Option<&str>) -> String {
     v.map_or("null".into(), |v| format!("'{v}'"))
 }
 
-fn array(vals: &[Option<&str>]) -> String {
+fn array(values: &[Option<&str>]) -> String {
     format!(
         "array[{items}]::text[]",
-        items = vals.iter().map(|v| lit(*v)).join(", ")
+        items = values.iter().map(|v| literal(*v)).join(", ")
     )
 }
 
 /// pgcasbin.enforce in every way it can run, inlined or called, its request fields constant, read
 /// from a row or taken from a known set; all must agree.
-fn pg_enforce(model: &str, req: &[&str]) -> bool {
-    pg_enforce_in(model, "", req)
+fn pg_enforce(model: &str, request: &[&str]) -> bool {
+    pg_enforce_in(model, "", request)
 }
 
-/// `pg_enforce` in enforce context `ctx`, given as SQL arguments: `, '2'` or `, r => 'r2'`.
-fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
-    let req: Vec<Option<&str>> = req.iter().map(|v| Some(*v)).collect();
+/// `pg_enforce` in `enforce_context`, given as SQL arguments: `, '2'` or `, r => 'r2'`.
+fn pg_enforce_in(model: &str, enforce_context: &str, request: &[&str]) -> bool {
+    let request: Vec<Option<&str>> = request.iter().map(|v| Some(*v)).collect();
     let (inlined, called) = Spi::get_two::<bool, bool>(&format!(
-        "select pgcasbin.enforce({a}, '{model}'{ctx}), pgcasbin.enforce({a}, '{model}' || ''{ctx})",
-        a = array(&req)
+        "select pgcasbin.enforce({a}, '{model}'{enforce_context}), pgcasbin.enforce({a}, '{model}' || ''{enforce_context})",
+        a = array(&request)
     ))
     .unwrap();
     assert_eq!(
         inlined, called,
-        "inlined and called enforce disagree on {req:?}"
+        "inlined and called enforce disagree on {request:?}"
     );
     let enforce = |fields: Vec<String>| {
         format!(
-            "pgcasbin.enforce(array[{fields}]::text[], '{model}'{ctx})",
+            "pgcasbin.enforce(array[{fields}]::text[], '{model}'{enforce_context})",
             fields = fields.join(", ")
         )
     };
     // Field j as a column of a row (r.fj), as one of a known set (kj.v) or as a literal.
     let call = |column: &dyn Fn(usize) -> Option<String>| {
         enforce(
-            (0..req.len())
-                .map(|j| column(j).unwrap_or_else(|| lit(req[j])))
+            (0..request.len())
+                .map(|j| column(j).unwrap_or_else(|| literal(request[j])))
                 .collect(),
         )
     };
-    let n = req.len();
+    let n = request.len();
     // A subquery of constants, unlike VALUES, is no known set.
     let row = (0..n)
-        .map(|i| format!("{value} as f{i}", value = lit(req[i])))
+        .map(|i| format!("{value} as f{i}", value = literal(request[i])))
         .join(", ");
     let calls: Vec<String> = std::iter::once(call(&|j| Some(format!("r.f{j}"))))
         .chain((0..n).map(|i| call(&|j| (j == i).then(|| format!("r.f{j}")))))
@@ -161,7 +161,7 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
                 Some(if j == i {
                     format!("r.f{j}")
                 } else {
-                    format!("(select {value})", value = lit(req[j]))
+                    format!("(select {value})", value = literal(request[j]))
                 })
             });
             format!("((select count(*) from (select 1 from (select {row}) r where {check}) g) = 1)")
@@ -171,7 +171,10 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
         "select concat_ws(' ', {calls}) from (select {row}) r{known_sets}",
         calls = calls.join(", "),
         known_sets = (0..n)
-            .map(|i| format!(", unnest(array[{value}]) k{i}(v)", value = lit(req[i])))
+            .map(|i| format!(
+                ", unnest(array[{value}]) k{i}(v)",
+                value = literal(request[i])
+            ))
             .join("")
     );
     let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len()).join(" ");
@@ -180,7 +183,7 @@ fn pg_enforce_in(model: &str, ctx: &str, req: &[&str]) -> bool {
         assert_eq!(
             texts(&query)[0],
             want,
-            "enforce of constants and of fields from a row ({form}) disagree on {req:?}"
+            "enforce of constants and of fields from a row ({form}) disagree on {request:?}"
         );
     }
     Spi::run("reset pgcasbin.candidate_form").unwrap();
@@ -201,7 +204,7 @@ fn setup(name: &str, conf: &str, policy: &str) {
 fn setup_with(name: &str, conf: &str, policy: &str, wildcard: Option<&str>) {
     Spi::run(&format!(
         "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => {wildcard})",
-        wildcard = lit(wildcard)
+        wildcard = literal(wildcard)
     ))
     .unwrap();
     load(name, policy);
@@ -221,18 +224,18 @@ fn parse_csv_line(line: &str) -> Option<Vec<String>> {
             f.to_owned()
         }
     };
-    let (mut fields, mut cur, mut quoted) = (vec![], String::new(), false);
+    let (mut fields, mut field, mut quoted) = (vec![], String::new(), false);
     for ch in line.chars() {
         match ch {
-            ',' if !quoted => fields.push(finish(&std::mem::take(&mut cur))),
+            ',' if !quoted => fields.push(finish(&std::mem::take(&mut field))),
             '"' => {
                 quoted = !quoted;
-                cur.push(ch);
+                field.push(ch);
             }
-            _ => cur.push(ch),
+            _ => field.push(ch),
         }
     }
-    fields.push(finish(&cur));
+    fields.push(finish(&field));
     Some(fields)
 }
 
@@ -276,13 +279,13 @@ fn differential_with(
     setup_with(name, conf, policy, wildcard);
     setup_with(&leafy, &leafy_conf(conf), policy, wildcard);
     let e = casbin(conf, policy, wildcard.is_some());
-    for req in cartesian(domains) {
-        let want = e.enforce(req.clone()).unwrap();
-        assert_eq!(pg_enforce(name, &req), want, "enforce {req:?}");
+    for request in cartesian(domains) {
+        let want = e.enforce(request.clone()).unwrap();
+        assert_eq!(pg_enforce(name, &request), want, "enforce {request:?}");
         assert_eq!(
-            pg_enforce(&leafy, &req),
+            pg_enforce(&leafy, &request),
             want,
-            "enforce {req:?} with leafy roles"
+            "enforce {request:?} with leafy roles"
         );
     }
 }
@@ -338,12 +341,10 @@ impl Rng {
 
 /// The closure rows of every role definition of `model`, as `gtype dom member role depth`.
 fn closure_rows(model: &str) -> Vec<String> {
-    let m = crate::model::Model::new_from_cached(model)
-        .unwrap()
-        .unwrap();
+    let m = crate::model::Model::cached(model).unwrap().unwrap();
     let closure_query = m
-        .role_types()
-        .map(|(g, _)| {
+        .role_keys()
+        .map(|g| {
             let dom = m.dom_column(g, "c");
             if m.is_deep(g) {
                 return format!(

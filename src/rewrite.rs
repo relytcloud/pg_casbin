@@ -97,13 +97,13 @@ unsafe fn functions() -> Functions {
 }
 
 /// Whether the query tree contains a call that may be rewritten.
-unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, context: *mut c_void) -> bool {
     node.as_ref().is_some_and(|n| match n.type_ {
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => true,
         NodeTag::T_Query => {
-            pg_sys::query_tree_walker_impl(node.cast(), Some(should_rewrite), cx, 0)
+            pg_sys::query_tree_walker_impl(node.cast(), Some(should_rewrite), context, 0)
         }
-        _ => pg_sys::expression_tree_walker_impl(node, Some(should_rewrite), cx),
+        _ => pg_sys::expression_tree_walker_impl(node, Some(should_rewrite), context),
     })
 }
 
@@ -126,22 +126,22 @@ struct Rewrite {
     rewritten: bool,
 }
 
-/// Rewrites query `q`, given the queries enclosing it (innermost last); whether it replaced a
+/// Rewrites `query`, given the queries enclosing it (innermost last); whether it replaced a
 /// call.
 unsafe fn rewrite_query(
-    q: *mut pg_sys::Query,
+    query: *mut pg_sys::Query,
     outer_queries: &[*mut pg_sys::Query],
     copyable: bool,
 ) -> bool {
-    let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable);
-    let top_level = top_level_calls((*(*q).jointree).quals);
+    let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
+    let top_level = top_level_calls((*(*query).jointree).quals);
     let from_subqueries = rtable
         .iter_ptr()
         .filter(|&rte| (*rte).rtekind == pg_sys::RTEKind::RTE_SUBQUERY)
         .map(|rte| (*rte).subquery.cast())
         .collect();
     let mut rewrite = Rewrite {
-        queries: outer_queries.iter().copied().chain([q]).collect(),
+        queries: outer_queries.iter().copied().chain([query]).collect(),
         top_level,
         copyable,
         from_subqueries,
@@ -150,26 +150,29 @@ unsafe fn rewrite_query(
         rewritten: false,
     };
     pg_sys::query_tree_mutator_impl(
-        q,
+        query,
         Some(mutate),
         (&raw mut rewrite).cast(),
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
     if let Some((few, member)) = rewrite.gate {
-        crate::candidates::duplicate(q, few, member);
+        crate::candidates::duplicate(query, few, member);
     }
     if rewrite.sublinks {
-        (*q).hasSubLinks = true;
+        (*query).hasSubLinks = true;
     }
     rewrite.rewritten
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> *mut pg_sys::Node {
+unsafe extern "C-unwind" fn mutate(
+    node: *mut pg_sys::Node,
+    context: *mut c_void,
+) -> *mut pg_sys::Node {
     let Some(n) = node.as_ref() else {
         return node;
     };
-    let rewrite = &mut *cx.cast::<Rewrite>();
+    let rewrite = &mut *context.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
             let copyable = rewrite.from_subqueries.contains(&node);
@@ -188,7 +191,7 @@ unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> 
         }
         _ => None,
     };
-    new.unwrap_or_else(|| pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx))
+    new.unwrap_or_else(|| pg_sys::expression_tree_mutator_impl(node, Some(mutate), context))
 }
 
 /// The enforce calls among the top-level conditions of `quals`.
@@ -270,7 +273,7 @@ unsafe fn positional_args(call: *mut pg_sys::FuncExpr) -> PgList<pg_sys::Node> {
 /// another shape (or NULL) to the function itself.
 struct Inlinable {
     model: Rc<Model>,
-    ctx: Context,
+    enforce_context: Context,
     fields: Vec<*mut pg_sys::Node>,
     guard: Option<*mut pg_sys::Node>,
 }
@@ -281,7 +284,7 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         .get_ptr(EnforceArg::Model as usize)
         .and_then(|node| text_const(node))
         .ok_or(NotInlined::ModelNotConstant)?;
-    let model = Model::new_from_cached(&name)
+    let model = Model::cached(&name)
         .unwrap_or_pg_error()
         .ok_or_else(|| NotInlined::ModelNotFound(name.clone()))?;
     let context: Vec<String> = (EnforceArg::Context as usize..=EnforceArg::M as usize)
@@ -293,10 +296,10 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         .map(String::as_str)
         .collect_tuple()
         .expect("context, r, p, e and m");
-    let ctx = model
+    let enforce_context = model
         .context(context, [r, p, e, m])
         .map_err(NotInlined::Context)?;
-    let arity = model.requests[ctx.r].len();
+    let arity = model.requests[enforce_context.r].len();
     let request = args
         .get_ptr(EnforceArg::Request as usize)
         .expect("enforce takes a request");
@@ -327,7 +330,7 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
             .map(|k| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]"))
             .join(", ");
         let call_args = [model.name.as_str(), context, r, p, e, m]
-            .map(Quote::quoted)
+            .map(Quote::quote_literal)
             .join(", ");
         let sql = format!(
             "SELECT {fields}, CASE
@@ -339,10 +342,10 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         );
         let request = [request];
         let mut substitution = Substitution::new(&request);
-        let cx = (&raw mut substitution).cast();
+        let substitution_context = (&raw mut substitution).cast();
         let mut exprs: Vec<*mut pg_sys::Node> = parse_select(&sql, &[pg_sys::TEXTARRAYOID])
             .into_iter()
-            .map(|e| substitute(e, cx))
+            .map(|expr| substitute(expr, substitution_context))
             .collect();
         let guard = exprs.pop();
         (exprs, guard)
@@ -356,13 +359,13 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     }
     if fields
         .iter()
-        .any(|e| pg_sys::contain_volatile_functions(*e))
+        .any(|field| pg_sys::contain_volatile_functions(*field))
     {
         return Err(NotInlined::VolatileRequest);
     }
     Ok(Inlinable {
         model,
-        ctx,
+        enforce_context,
         fields,
         guard,
     })
@@ -380,7 +383,7 @@ unsafe fn rewrite_enforce(
 ) -> Option<*mut pg_sys::Node> {
     let Inlinable {
         model,
-        ctx,
+        enforce_context,
         fields,
         guard,
     } = inlinable(call)
@@ -403,15 +406,16 @@ unsafe fn rewrite_enforce(
         .iter()
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
-    let expr = inline_expr(&model.check(ctx, varying), &types, &fields);
-    let candidates = match crate::candidates::filter(&model, ctx, &fields, queries, top_level) {
-        Some(crate::candidates::Listing::Filter(filter)) => Some(filter),
-        Some(crate::candidates::Listing::Gate { few, member }) => {
-            *gate = Some((few, member));
-            None
-        }
-        None => None,
-    };
+    let expr = inline_expr(&model.check(enforce_context, varying), &types, &fields);
+    let candidates =
+        match crate::candidates::filter(&model, enforce_context, &fields, queries, top_level) {
+            Some(crate::candidates::Listing::Filter(filter)) => Some(filter),
+            Some(crate::candidates::Listing::Gate { few, member }) => {
+                *gate = Some((few, member));
+                None
+            }
+            None => None,
+        };
     // enforce() is false, never NULL, when a request field is NULL.
     let not_null = fields
         .iter()
@@ -429,22 +433,21 @@ unsafe fn rewrite_enforce(
             .into_iter()
             .chain(not_null)
             .chain(candidates)
-            .chain([expr])
-            .collect(),
+            .chain([expr]),
     ))
 }
 
 /// The expression `select_query`, a SELECT of one expression with parameters of `types`, reading
-/// rule tables as their owner and with its parameters replaced by `elems`.
+/// rule tables as their owner and with its parameters replaced by `elements`.
 pub(crate) unsafe fn inline_expr(
     select_query: &str,
     types: &[Oid],
-    elems: &[*mut pg_sys::Node],
+    elements: &[*mut pg_sys::Node],
 ) -> *mut pg_sys::Node {
     let expr = parse_select(select_query, types)[0];
     let (_, mut owner) = crate::model::model_relid_and_owner();
     check_as_owner(expr, (&raw mut owner).cast());
-    let mut substitution = Substitution::new(elems);
+    let mut substitution = Substitution::new(elements);
     substitute(expr, (&raw mut substitution).cast())
 }
 
@@ -456,27 +459,29 @@ pub(crate) unsafe extern "C-unwind" fn check_as_owner(
 ) -> bool {
     node.as_ref().is_some_and(|n| match n.type_ {
         NodeTag::T_Query => {
-            let q = node.cast::<pg_sys::Query>();
-            for info in PgList::<pg_sys::RTEPermissionInfo>::from_pg((*q).rteperminfos).iter_ptr() {
+            let query = node.cast::<pg_sys::Query>();
+            for info in
+                PgList::<pg_sys::RTEPermissionInfo>::from_pg((*query).rteperminfos).iter_ptr()
+            {
                 (*info).checkAsUser = *owner.cast::<Oid>();
             }
-            pg_sys::query_tree_walker_impl(q, Some(check_as_owner), owner, 0)
+            pg_sys::query_tree_walker_impl(query, Some(check_as_owner), owner, 0)
         }
         _ => pg_sys::expression_tree_walker_impl(node, Some(check_as_owner), owner),
     })
 }
 
-pub(crate) struct Substitution<'a> {
-    elems: &'a [*mut pg_sys::Node],
+pub(crate) struct Substitution<'request> {
+    elements: &'request [*mut pg_sys::Node],
     depth: u32,
     /// Set when an expression with a subquery was put into the query being mutated.
     sublinks: bool,
 }
 
-impl<'a> Substitution<'a> {
-    pub fn new(elems: &'a [*mut pg_sys::Node]) -> Self {
+impl<'request> Substitution<'request> {
+    pub fn new(elements: &'request [*mut pg_sys::Node]) -> Self {
         Substitution {
-            elems,
+            elements,
             depth: 0,
             sublinks: false,
         }
@@ -488,18 +493,18 @@ impl<'a> Substitution<'a> {
 #[pg_guard]
 pub(crate) unsafe extern "C-unwind" fn substitute(
     node: *mut pg_sys::Node,
-    cx: *mut c_void,
+    context: *mut c_void,
 ) -> *mut pg_sys::Node {
     let Some(n) = node.as_ref() else {
         return node;
     };
-    let substitution = &mut *cx.cast::<Substitution>();
+    let substitution = &mut *context.cast::<Substitution>();
     match n.type_ {
         NodeTag::T_Param
             if (*node.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN =>
         {
             let i = (*node.cast::<pg_sys::Param>()).paramid as usize - 1;
-            let e = pg_sys::copyObjectImpl(substitution.elems[i].cast()).cast();
+            let e = pg_sys::copyObjectImpl(substitution.elements[i].cast()).cast();
             if substitution.depth > 0 {
                 pg_sys::IncrementVarSublevelsUp(e, substitution.depth as c_int, 0);
             }
@@ -509,16 +514,16 @@ pub(crate) unsafe extern "C-unwind" fn substitute(
         NodeTag::T_Query => {
             let outer = std::mem::replace(&mut substitution.sublinks, false);
             substitution.depth += 1;
-            let q = pg_sys::query_tree_mutator_impl(node.cast(), Some(substitute), cx, 0)
+            let query = pg_sys::query_tree_mutator_impl(node.cast(), Some(substitute), context, 0)
                 .cast::<pg_sys::Query>();
             substitution.depth -= 1;
             if substitution.sublinks {
-                (*q).hasSubLinks = true;
+                (*query).hasSubLinks = true;
             }
             substitution.sublinks = outer;
-            q.cast()
+            query.cast()
         }
-        _ => pg_sys::expression_tree_mutator_impl(node, Some(substitute), cx),
+        _ => pg_sys::expression_tree_mutator_impl(node, Some(substitute), context),
     }
 }
 
@@ -554,13 +559,20 @@ unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
     .cast()
 }
 
-/// The conjunction of `conds`, which is not empty.
-pub(crate) unsafe fn make_and(mut conds: Vec<*mut pg_sys::Node>) -> *mut pg_sys::Node {
-    if conds.len() == 1 {
-        return conds.pop().expect("one condition");
-    }
-    let list = conds
+/// The conjunction of `conditions`, which is not empty.
+pub(crate) unsafe fn make_and(
+    conditions: impl IntoIterator<Item = *mut pg_sys::Node>,
+) -> *mut pg_sys::Node {
+    let mut conditions = conditions.into_iter();
+    let first = conditions.next().expect("a condition");
+    let Some(second) = conditions.next() else {
+        return first;
+    };
+    let list = [first, second]
         .into_iter()
-        .fold(null_mut(), |list, cond| pg_sys::lappend(list, cond.cast()));
+        .chain(conditions)
+        .fold(null_mut(), |list, condition| {
+            pg_sys::lappend(list, condition.cast())
+        });
     pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, list, -1).cast()
 }

@@ -42,17 +42,17 @@ impl<T, E: Display> UnwrapOrPgError<T> for Result<T, E> {
 /// Quotes text as a SQL string literal or identifier.
 pub trait Quote {
     /// `it's` becomes `'it''s'`.
-    fn quoted(&self) -> String;
-    /// `sub` becomes `"sub"`.
-    fn ident(&self) -> String;
+    fn quote_literal(&self) -> String;
+    /// `sub` becomes `"sub"`; always quoted, unlike Postgres's `quote_ident`.
+    fn quote_ident(&self) -> String;
 }
 
 impl Quote for str {
-    fn quoted(&self) -> String {
+    fn quote_literal(&self) -> String {
         format!("'{}'", self.replace('\'', "''"))
     }
 
-    fn ident(&self) -> String {
+    fn quote_ident(&self) -> String {
         format!("\"{}\"", self.replace('"', "\"\""))
     }
 }
@@ -75,17 +75,17 @@ pub fn is_column_list(columns: &str) -> bool {
         if !is_node(create, NodeTag::T_CreateStmt) {
             return false;
         }
-        let c = &*create.cast::<pg_sys::CreateStmt>();
-        c.inhRelations.is_null()
-            && c.partbound.is_null()
-            && c.partspec.is_null()
-            && c.ofTypename.is_null()
-            && c.constraints.is_null()
-            && c.options.is_null()
-            && c.oncommit == pg_sys::OnCommitAction::ONCOMMIT_NOOP
-            && c.tablespacename.is_null()
-            && c.accessMethod.is_null()
-            && PgList::<pg_sys::Node>::from_pg(c.tableElts)
+        let create_stmt = &*create.cast::<pg_sys::CreateStmt>();
+        create_stmt.inhRelations.is_null()
+            && create_stmt.partbound.is_null()
+            && create_stmt.partspec.is_null()
+            && create_stmt.ofTypename.is_null()
+            && create_stmt.constraints.is_null()
+            && create_stmt.options.is_null()
+            && create_stmt.oncommit == pg_sys::OnCommitAction::ONCOMMIT_NOOP
+            && create_stmt.tablespacename.is_null()
+            && create_stmt.accessMethod.is_null()
+            && PgList::<pg_sys::Node>::from_pg(create_stmt.tableElts)
                 .iter_ptr()
                 .all(|e| is_node(e, NodeTag::T_ColumnDef))
     }
@@ -126,10 +126,13 @@ pub fn relation_oid(qualified: &str) -> pg_sys::Oid {
 pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
     let (_, owner) = crate::model::model_relid_and_owner();
     unsafe {
-        let (mut uid, mut ctx) = (pg_sys::InvalidOid, 0);
-        pg_sys::GetUserIdAndSecContext(&mut uid, &mut ctx);
-        pg_sys::SetUserIdAndSecContext(owner, ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32);
-        let nest = pg_sys::NewGUCNestLevel();
+        let (mut user_id, mut security_context) = (pg_sys::InvalidOid, 0);
+        pg_sys::GetUserIdAndSecContext(&mut user_id, &mut security_context);
+        pg_sys::SetUserIdAndSecContext(
+            owner,
+            security_context | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32,
+        );
+        let nest_level = pg_sys::NewGUCNestLevel();
         pg_sys::set_config_option(
             c"search_path".as_ptr(),
             c"pg_catalog, pg_temp".as_ptr(),
@@ -140,10 +143,10 @@ pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
             0,
             false,
         );
-        let r = f();
-        pg_sys::AtEOXact_GUC(true, nest);
-        pg_sys::SetUserIdAndSecContext(uid, ctx);
-        r
+        let result = f();
+        pg_sys::AtEOXact_GUC(true, nest_level);
+        pg_sys::SetUserIdAndSecContext(user_id, security_context);
+        result
     }
 }
 

@@ -103,18 +103,18 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
 
     fn rs_enforce(b: &mut Bencher, rules: u64, roles: u64) {
         let e = casbin_rs(rules, roles);
-        let reqs = requests(rules, roles);
+        let request_list = requests(rules, roles);
         let mut i = 0;
         b.iter(move || {
             i += 1;
-            let r = &reqs[i % reqs.len()];
+            let r = &request_list[i % request_list.len()];
             e.enforce(black_box((&r[0], &r[1], &r[2]))).unwrap()
         });
     }
 
     fn pg_enforce(b: &mut Bencher, rules: u64, roles: u64) {
         pg_casbin(rules, roles);
-        let reqs = requests(rules, roles);
+        let request_list = requests(rules, roles);
         let text = PgOid::from(pg_sys::TEXTOID);
         let stmt = prepare(
             "select pgcasbin.enforce(array[$1, $2, $3], 'bench')",
@@ -123,7 +123,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         let mut i = 0;
         b.iter(move || {
             i += 1;
-            let r = &reqs[i % reqs.len()];
+            let r = &request_list[i % request_list.len()];
             let args = [
                 r[0].as_str().into(),
                 r[1].as_str().into(),

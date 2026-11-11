@@ -336,16 +336,17 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
                 let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
                 let wildcard = dir.join("wildcard").exists().then_some("*");
                 setup_with(&name, &read("model.conf"), &read("policy.csv"), wildcard);
-                let ctx = std::fs::read_to_string(dir.join("context")).map_or(String::new(), |c| {
-                    let (r, p, e, m) = c.trim().split(", ").collect_tuple().unwrap();
-                    format!(", r => '{r}', p => '{p}', e => '{e}', m => '{m}'")
-                });
+                let enforce_context =
+                    std::fs::read_to_string(dir.join("context")).map_or(String::new(), |c| {
+                        let (r, p, e, m) = c.trim().split(", ").collect_tuple().unwrap();
+                        format!(", r => '{r}', p => '{p}', e => '{e}', m => '{m}'")
+                    });
                 read("expected.csv")
                     .lines()
                     .filter(|line| {
-                        let mut req: Vec<&str> = line.split(", ").collect();
-                        let want = req.pop() == Some("true");
-                        pg_enforce_in(&name, &ctx, &req) != want
+                        let mut request: Vec<&str> = line.split(", ").collect();
+                        let want = request.pop() == Some("true");
+                        pg_enforce_in(&name, &enforce_context, &request) != want
                     })
                     .map(|line| format!("{case}: {line}"))
                     .collect_vec()

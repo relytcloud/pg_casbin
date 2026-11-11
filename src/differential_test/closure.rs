@@ -127,7 +127,7 @@ mod tests {
             RBAC_RESOURCES,
             "p, reader, data, read\ng, alice, reader\ng2, d1, data",
         );
-        let g_writes = || closure_writes("trunc")[0].clone();
+        let g_writes = || closure_writes("trunc").swap_remove(0);
         let before = g_writes();
         Spi::run("truncate pgcasbin.rule_trunc__g2").unwrap();
         assert_eq!(g_writes(), before);
@@ -143,11 +143,9 @@ mod tests {
     fn assert_closure_matches_rebuild(model: &str, step: &str) {
         let maintained = closure_rows(model);
         Spi::connect_mut(|client| {
-            let m = crate::model::Model::new_from_cached(model)
-                .unwrap()
-                .unwrap();
-            m.role_types()
-                .flat_map(|(g, _)| m.rebuild_stmt_iter(g))
+            let m = crate::model::Model::cached(model).unwrap().unwrap();
+            m.role_keys()
+                .flat_map(|g| m.rebuild_stmt_iter(g))
                 .for_each(|stmt| {
                     client.update(stmt.as_str(), None, &[]).unwrap();
                 });
@@ -265,7 +263,7 @@ mod tests {
              begin execute q; return 'ok'; exception when others then return sqlerrm; end $$",
         )
         .unwrap();
-        texts(&format!("select pg_temp.try_sql($q${stmt}$q$)"))[0].clone()
+        texts(&format!("select pg_temp.try_sql($q${stmt}$q$)")).swap_remove(0)
     }
 
     /// Links of a tree have one role per member in each domain, none in the wildcard domain, and

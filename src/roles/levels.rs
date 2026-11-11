@@ -2,7 +2,6 @@
 //! role definition g whenever it changes.
 
 use super::DerivedTable;
-use crate::EXTSCHEMA;
 use crate::model::{Key, Model};
 
 /// Levels the BFS stops at, which ends it on cycles.
@@ -10,32 +9,30 @@ const MAX_LEVEL_DEPTH: i32 = 64;
 
 impl Model {
     /// `pgcasbin._subject_level_{name}`, the level of each subject of role definition g.
-    #[inline]
-    pub fn subject_level_table(&self) -> String {
-        format!(
-            "{EXTSCHEMA}.{prefix}_{name}",
-            prefix = DerivedTable::SubjectLevel.prefix(),
-            name = self.name
-        )
+    pub fn subject_level_table(&self) -> DerivedTable<'_> {
+        DerivedTable::SubjectLevel(self)
     }
 
     /// Creates the subject level table.
-    pub fn create_subject_level_table_stmt(&self) -> String {
+    pub fn create_subject_level_table_stmt(&self) -> impl std::fmt::Display + '_ {
         let has_domain = self.has_domain(Key::default());
         let (dom_def, level_key) = if has_domain {
             ("dom text NOT NULL,", "dom, name")
         } else {
             ("", "name")
         };
-        format!(
-            "CREATE TABLE {subject_levels} (
-                {dom_def}
-                name text NOT NULL,
-                level int NOT NULL,
-                PRIMARY KEY ({level_key})
-            )",
-            subject_levels = self.subject_level_table()
-        )
+        std::fmt::from_fn(move |f| {
+            write!(
+                f,
+                "CREATE TABLE {subject_levels} (
+                    {dom_def}
+                    name text NOT NULL,
+                    level int NOT NULL,
+                    PRIMARY KEY ({level_key})
+                )",
+                subject_levels = self.subject_level_table()
+            )
+        })
     }
 
     /// Recomputes the subject levels the way casbin-go orders subjects: BFS levels from the roots

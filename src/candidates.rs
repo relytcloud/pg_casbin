@@ -86,16 +86,16 @@ pub enum Known {
     Set(Vec<String>),
 }
 
-/// The queries listing the candidates of request field `field` in context `ctx` (see
+/// The queries listing the candidates of request field `field` in `enforce_context` (see
 /// `Model::candidates`), given the other fields: a value is parameter $i+1, a set is unnested and
 /// joined. None if they cannot be listed.
 pub fn candidate_queries(
     model: &Model,
-    ctx: Context,
+    enforce_context: Context,
     field: usize,
     known: &[Option<Known>],
 ) -> Option<Rc<CandidateQueries>> {
-    let queries = model.candidates(ctx, field)?;
+    let queries = model.candidates(enforce_context, field)?;
     let sets: Vec<(usize, &[String])> = known
         .iter()
         .enumerate()
@@ -119,7 +119,7 @@ pub fn candidate_queries(
         .map(|(i, values)| {
             format!(
                 "unnest(ARRAY[{values}]::text[]) known{i}(v)",
-                values = values.iter().map(|v| v.quoted()).join(", ")
+                values = values.iter().map(|v| v.quote_literal()).join(", ")
             )
         })
         .join(" CROSS JOIN ");
@@ -128,7 +128,7 @@ pub fn candidate_queries(
             "SELECT candidates.* FROM {known_from_clause} CROSS JOIN LATERAL ({body}) candidates",
             body = bind(&queries.list_query)
         ),
-        open_cond: queries.open_cond.as_ref().map(|open| {
+        open_condition: queries.open_condition.as_ref().map(|open| {
             format!(
                 "EXISTS (SELECT FROM {known_from_clause} WHERE {open})",
                 open = bind(open)
@@ -153,15 +153,19 @@ unsafe fn typed_key(e: *mut pg_sys::Node) -> (*mut pg_sys::Node, pg_sys::Oid) {
 
 /// `{key} = ANY (ARRAY(<candidates>))`, with the candidates cast to `key_type`, dropping those
 /// not of that type, which cannot match it.
-unsafe fn any_candidate_cond(key: &str, candidates_query: &str, key_type: pg_sys::Oid) -> String {
+unsafe fn any_candidate_condition(
+    key: &str,
+    candidates_query: &str,
+    key_type: pg_sys::Oid,
+) -> String {
     if key_type == pg_sys::TEXTOID {
         return format!("{key} = ANY (ARRAY({candidates_query}))");
     }
-    let t = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
+    let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
     format!(
-        "{key} = ANY (ARRAY(SELECT v::{t} FROM ({candidates_query}) candidates(v) \
+        "{key} = ANY (ARRAY(SELECT v::{key_type_name} FROM ({candidates_query}) candidates(v) \
          WHERE pg_catalog.pg_input_is_valid(v, {type_name})))",
-        type_name = t.quoted()
+        type_name = key_type_name.quote_literal()
     )
 }
 
@@ -173,7 +177,7 @@ fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) -> String {
     while let Some(c) = chars.next() {
         match (quote, c) {
             (None, '\'' | '"') => quote = Some(c),
-            (Some(q), _) if q == c => quote = None,
+            (Some(open_quote), _) if open_quote == c => quote = None,
             (None, '$') if chars.peek().is_some_and(char::is_ascii_digit) => {
                 let mut digits = String::new();
                 while let Some(d) = chars.next_if(char::is_ascii_digit) {
@@ -195,7 +199,7 @@ fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) -> String {
 /// values can be allowed, or else a gate deciding that when the query runs (see `gate`).
 pub unsafe fn filter(
     model: &Model,
-    ctx: Context,
+    enforce_context: Context,
     fields: &[*mut pg_sys::Node],
     queries: &[*mut pg_sys::Query],
     top_level: bool,
@@ -225,20 +229,23 @@ pub unsafe fn filter(
         return None;
     };
     // Whether values outside the candidates may be allowed is decided when the query runs.
-    let open = model.candidates(ctx, field)?.open_cond.is_some();
+    let open = model
+        .candidates(enforce_context, field)?
+        .open_condition
+        .is_some();
     if open
         || known
             .iter()
             .enumerate()
             .any(|(i, k)| i != field && k.is_none())
     {
-        let q = *queries.last()?;
+        let query = *queries.last()?;
         return top_level
-            .then(|| gate(model, ctx, fields, field, &known, q, limit))
+            .then(|| gate(model, enforce_context, fields, field, &known, query, limit))
             .flatten()
             .map(|(few, member)| Listing::Gate { few, member });
     }
-    let queries = candidate_queries(model, ctx, field, &known)?;
+    let queries = candidate_queries(model, enforce_context, field, &known)?;
     let candidates_query = &queries.list_query;
     let values: Vec<Option<&str>> = known
         .iter()
@@ -272,105 +279,109 @@ pub unsafe fn filter(
     let n = fields.len() + 1;
     let filter_query = match CANDIDATE_FORM.get() {
         CandidateForm::Array => format!(
-            "SELECT {cond}",
-            cond = any_candidate_cond(&format!("${n}"), candidates_query, type_oid)
+            "SELECT {condition}",
+            condition = any_candidate_condition(&format!("${n}"), candidates_query, type_oid)
         ),
         CandidateForm::Srf => {
-            let t = CStr::from_ptr(pg_sys::format_type_be(type_oid)).to_string_lossy();
+            let key_type_name = CStr::from_ptr(pg_sys::format_type_be(type_oid)).to_string_lossy();
             let context = [
-                ctx.r.to_string(),
-                ctx.p.to_string(),
-                ctx.e.to_string(),
-                ctx.m.to_string(),
+                enforce_context.r.to_string(),
+                enforce_context.p.to_string(),
+                enforce_context.e.to_string(),
+                enforce_context.m.to_string(),
             ]
             .into_iter()
-            .map(|k| k.quoted())
+            .map(|k| k.quote_literal())
             .join(", ");
             format!(
-                "SELECT ${n} IN (SELECT v::{t} FROM {EXTSCHEMA}._candidates({model}, ARRAY['', {context}], \
+                "SELECT ${n} IN (SELECT v::{key_type_name} FROM {EXTSCHEMA}._candidates({model}, ARRAY['', {context}], \
                  {field}, {request}::jsonb, {type_name}, {count}) candidates(v))",
-                model = model.name.quoted(),
-                request = request_json(&known).quoted(),
-                type_name = t.quoted()
+                model = model.name.quote_literal(),
+                request = request_json(&known).quote_literal(),
+                type_name = key_type_name.quote_literal()
             )
         }
     };
     let types = std::iter::repeat_n(pg_sys::TEXTOID, fields.len())
         .chain([type_oid])
         .collect_vec();
-    let elems = fields.iter().copied().chain([column]).collect_vec();
-    Some(Listing::Filter(inline_expr(&filter_query, &types, &elems)))
+    let elements = fields.iter().copied().chain([column]).collect_vec();
+    Some(Listing::Filter(inline_expr(
+        &filter_query,
+        &types,
+        &elements,
+    )))
 }
 
 /// When some request fields are known only when the query runs: `few`, whether at most `limit`
 /// candidates can be allowed, and `member`, whether the field is one, for two copies of the
-/// check's plain SELECT `q` of which only one runs (see `duplicate`).
+/// check's plain SELECT `query` of which only one runs (see `duplicate`).
 unsafe fn gate(
     model: &Model,
-    ctx: Context,
+    enforce_context: Context,
     fields: &[*mut pg_sys::Node],
     field: usize,
     known: &[Option<Known>],
-    q: *mut pg_sys::Query,
+    query: *mut pg_sys::Query,
     limit: i64,
 ) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
-    let plain = (*q).commandType == pg_sys::CmdType::CMD_SELECT
-        && (*q).utilityStmt.is_null()
-        && !(*q).hasAggs
-        && !(*q).hasWindowFuncs
-        && !(*q).hasTargetSRFs
-        && !(*q).hasRecursive
-        && !(*q).hasModifyingCTE
-        && !(*q).hasForUpdate
-        && (*q).groupClause.is_null()
-        && (*q).groupingSets.is_null()
-        && (*q).havingQual.is_null()
-        && (*q).distinctClause.is_null()
-        && (*q).setOperations.is_null()
-        && (*q).cteList.is_null()
-        && (*q).rowMarks.is_null();
-    let entries = PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList);
-    let sorted_by_default = PgList::<pg_sys::SortGroupClause>::from_pg((*q).sortClause)
+    let plain = (*query).commandType == pg_sys::CmdType::CMD_SELECT
+        && (*query).utilityStmt.is_null()
+        && !(*query).hasAggs
+        && !(*query).hasWindowFuncs
+        && !(*query).hasTargetSRFs
+        && !(*query).hasRecursive
+        && !(*query).hasModifyingCTE
+        && !(*query).hasForUpdate
+        && (*query).groupClause.is_null()
+        && (*query).groupingSets.is_null()
+        && (*query).havingQual.is_null()
+        && (*query).distinctClause.is_null()
+        && (*query).setOperations.is_null()
+        && (*query).cteList.is_null()
+        && (*query).rowMarks.is_null();
+    let entries = PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList);
+    let sorted_by_default = PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
         .iter_ptr()
-        .all(|s| {
+        .all(|sort_clause| {
             entries
                 .iter_ptr()
-                .find(|&e| (*e).ressortgroupref == (*s).tleSortGroupRef)
-                .is_some_and(|e| sort_direction(s, (*e).expr.cast()).is_some())
+                .find(|&e| (*e).ressortgroupref == (*sort_clause).tleSortGroupRef)
+                .is_some_and(|e| sort_direction(sort_clause, (*e).expr.cast()).is_some())
         });
     if !plain || !sorted_by_default {
         return None;
     }
     let (key, key_type) = typed_key(fields[field]);
     // Values are parameters either way, so only the sets change the queries.
-    let queries = candidate_queries(model, ctx, field, known)?;
+    let queries = candidate_queries(model, enforce_context, field, known)?;
     let candidates_query = &queries.list_query;
     let n = fields.len();
-    let member_cond = any_candidate_cond(
+    let member_condition = any_candidate_condition(
         &format!("${param}", param = n + 1),
         candidates_query,
         key_type,
     );
-    let few_cond = format!(
+    let few_condition = format!(
         "(SELECT count(*) <= {limit} FROM ({candidates_query} LIMIT {over_limit}) candidates)",
         over_limit = limit + 1
     );
-    let few_cond = match &queries.open_cond {
-        Some(open) => format!("(NOT ({open}) AND {few_cond})"),
-        None => few_cond,
+    let few_condition = match &queries.open_condition {
+        Some(open) => format!("(NOT ({open}) AND {few_condition})"),
+        None => few_condition,
     };
     let types = std::iter::repeat_n(pg_sys::TEXTOID, n)
         .chain([key_type])
         .collect_vec();
-    let elems = fields.iter().copied().chain([key]).collect_vec();
+    let elements = fields.iter().copied().chain([key]).collect_vec();
     Some((
-        inline_expr(&format!("SELECT {few_cond}"), &types, &elems),
-        inline_expr(&format!("SELECT {member_cond}"), &types, &elems),
+        inline_expr(&format!("SELECT {few_condition}"), &types, &elements),
+        inline_expr(&format!("SELECT {member_condition}"), &types, &elements),
     ))
 }
 
-/// Replaces plain SELECT `q` by two copies of it, each keeping `q`'s ORDER BY, LIMIT and OFFSET,
-/// unioned under `q`'s ORDER BY again:
+/// Replaces plain SELECT `query` by two copies of it, each keeping its ORDER BY, LIMIT and OFFSET,
+/// unioned under its ORDER BY again:
 ///
 /// ```sql
 /// with g as materialized (select <few> as few)
@@ -379,23 +390,28 @@ unsafe fn gate(
 /// ) u order by ..
 /// ```
 ///
-/// Only one copy returns rows, so this is `q`'s result; `few` is counted once (see `gate`), in g.
+/// Only one copy returns rows, so this is `query`'s result; `few` is counted once (see `gate`),
+/// in g.
 /// The planner turns `(select few from g)` into a one-time filter in each copy, plans each for
 /// itself and merges their ordered rows, reading only as many as its caller does.
-pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *mut pg_sys::Node) {
+pub unsafe fn duplicate(
+    query: *mut pg_sys::Query,
+    few: *mut pg_sys::Node,
+    member: *mut pg_sys::Node,
+) {
     let entries: Vec<*mut pg_sys::TargetEntry> =
-        PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList)
+        PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList)
             .iter_ptr()
             .collect();
     let sort: Vec<*mut pg_sys::SortGroupClause> =
-        PgList::<pg_sys::SortGroupClause>::from_pg((*q).sortClause)
+        PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
             .iter_ptr()
             .collect();
     let sorts_by = |e: *mut pg_sys::TargetEntry| {
         (*e).ressortgroupref != 0
             && sort
                 .iter()
-                .any(|&s| (*s).tleSortGroupRef == (*e).ressortgroupref)
+                .any(|&sort_clause| (*sort_clause).tleSortGroupRef == (*e).ressortgroupref)
     };
     // The copies return the selected columns, then the hidden sort keys.
     let outputs: Vec<*mut pg_sys::TargetEntry> = entries
@@ -405,7 +421,7 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
         .collect();
     let column =
         |e: *mut pg_sys::TargetEntry| outputs.iter().position(|&o| o == e).expect("an output") + 1;
-    let text = |s: *mut std::ffi::c_char| CStr::from_ptr(s).to_string_lossy().into_owned();
+    let text = |c_str: *mut std::ffi::c_char| CStr::from_ptr(c_str).to_string_lossy().into_owned();
     let quote = |name: &str| {
         let name = std::ffi::CString::new(name).expect("no NUL in a name");
         text(pg_sys::quote_identifier(name.as_ptr()).cast_mut())
@@ -415,11 +431,11 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
         .enumerate()
         .map(|(i, &e)| {
             let expr = (*e).expr.cast::<pg_sys::Node>();
-            let t = text(pg_sys::format_type_with_typemod(
+            let type_name = text(pg_sys::format_type_with_typemod(
                 pg_sys::exprType(expr),
                 pg_sys::exprTypmod(expr),
             ));
-            format!("NULL::{t} AS c{column}", column = i + 1)
+            format!("NULL::{type_name} AS c{column}", column = i + 1)
         })
         .join(", ");
     let select = outputs
@@ -427,26 +443,30 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
         .enumerate()
         .filter(|(_, e)| !(***e).resjunk)
         .map(|(i, &e)| {
-            let name = if (*e).resname.is_null() {
-                "?column?".to_owned()
+            let name: std::borrow::Cow<str> = if (*e).resname.is_null() {
+                "?column?".into()
             } else {
-                text((*e).resname)
+                CStr::from_ptr((*e).resname).to_string_lossy()
             };
             format!("u.c{column} AS {name}", column = i + 1, name = quote(&name))
         })
         .join(", ");
     let order = sort
         .iter()
-        .map(|&s| {
+        .map(|&sort_clause| {
             let e = *outputs
                 .iter()
-                .find(|&&e| (*e).ressortgroupref == (*s).tleSortGroupRef)
+                .find(|&&e| (*e).ressortgroupref == (*sort_clause).tleSortGroupRef)
                 .expect("a sort key");
             format!(
                 "u.c{column} {direction} NULLS {nulls}",
                 column = column(e),
-                direction = sort_direction(s, (*e).expr.cast()).expect("checked by gate"),
-                nulls = if (*s).nulls_first { "FIRST" } else { "LAST" }
+                direction = sort_direction(sort_clause, (*e).expr.cast()).expect("checked by gate"),
+                nulls = if (*sort_clause).nulls_first {
+                    "FIRST"
+                } else {
+                    "LAST"
+                }
             )
         })
         .join(", ");
@@ -492,7 +512,7 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
             .cast::<pg_sys::Node>()
     };
     for (rte, drive) in branches.into_iter().zip([true, false]) {
-        let copy = pg_sys::copyObjectImpl(q.cast()).cast::<pg_sys::Query>();
+        let copy = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
         for e in PgList::<pg_sys::TargetEntry>::from_pg((*copy).targetList).iter_ptr() {
             if (*e).resjunk && sorts_by(e) {
                 (*e).resjunk = false;
@@ -503,27 +523,24 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
         let conditions = quals.as_ref().map(|_| quals).into_iter();
         let member = pg_sys::copyObjectImpl(member.cast()).cast::<pg_sys::Node>();
         if drive {
-            (*jointree).quals =
-                crate::rewrite::make_and(conditions.chain([member]).collect()).cast();
+            (*jointree).quals = crate::rewrite::make_and(conditions.chain([member])).cast();
         }
         // Both hold the inlined check's subqueries.
         (*copy).hasSubLinks = true;
-        // The copy sits two levels below where `q` was.
+        // The copy sits two levels below where `query` was.
         pg_sys::IncrementVarSublevelsUp(copy.cast(), 2, 1);
         if drive {
             lazy_candidates(member, pg_sys::copyObjectImpl(g_few.cast()).cast());
         }
         let quals = (*jointree).quals.cast::<pg_sys::Node>();
         let gate = pg_sys::copyObjectImpl(g_few.cast()).cast();
-        (*jointree).quals = crate::rewrite::make_and(
-            quals
-                .as_ref()
-                .map(|_| quals)
-                .into_iter()
-                .chain([if drive { gate } else { not(gate) }])
-                .collect(),
-        )
-        .cast();
+        (*jointree).quals =
+            crate::rewrite::make_and(quals.as_ref().map(|_| quals).into_iter().chain([if drive {
+                gate
+            } else {
+                not(gate)
+            }]))
+            .cast();
         (*rte).subquery = copy;
     }
     // The template's columns take the copies' collations.
@@ -544,11 +561,11 @@ pub unsafe fn duplicate(q: *mut pg_sys::Query, few: *mut pg_sys::Node, member: *
             }
         }
     }
-    (*new).canSetTag = (*q).canSetTag;
-    (*new).queryId = (*q).queryId;
-    (*new).stmt_location = (*q).stmt_location;
-    (*new).stmt_len = (*q).stmt_len;
-    *q = *new;
+    (*new).canSetTag = (*query).canSetTag;
+    (*new).queryId = (*query).queryId;
+    (*new).stmt_location = (*query).stmt_location;
+    (*new).stmt_len = (*query).stmt_len;
+    *query = *new;
 }
 
 /// Makes the candidates of `member`, `<field> = any(<candidates>)`, `case when <few> then
@@ -581,17 +598,17 @@ unsafe fn lazy_candidates(member: *mut pg_sys::Node, few: *mut pg_sys::Node) {
     (*op).args = args.into_pg();
 }
 
-/// ASC or DESC for sort clause `s` on `expr`, if it sorts by the default `<` or `>` of the
+/// ASC or DESC for `sort_clause` on `expr`, if it sorts by the default `<` or `>` of the
 /// expression's type.
 unsafe fn sort_direction(
-    s: *mut pg_sys::SortGroupClause,
+    sort_clause: *mut pg_sys::SortGroupClause,
     expr: *mut pg_sys::Node,
 ) -> Option<&'static str> {
     let cache = pg_sys::lookup_type_cache(
         pg_sys::exprType(expr),
         (pg_sys::TYPECACHE_LT_OPR | pg_sys::TYPECACHE_GT_OPR) as i32,
     );
-    match (*s).sortop {
+    match (*sort_clause).sortop {
         op if op == (*cache).lt_opr => Some("ASC"),
         op if op == (*cache).gt_opr => Some("DESC"),
         _ => None,
@@ -620,8 +637,9 @@ pub fn request_from_json(request: JsonB) -> Vec<Option<Known>> {
         .into_iter()
         .map(|f| match f {
             serde_json::Value::String(v) => Some(Known::Value(v)),
-            serde_json::Value::Array(vs) => Some(Known::Set(
-                vs.into_iter()
+            serde_json::Value::Array(values) => Some(Known::Set(
+                values
+                    .into_iter()
                     .filter_map(|v| match v {
                         serde_json::Value::String(v) => Some(v),
                         _ => None,
@@ -661,9 +679,9 @@ unsafe fn column_values(
     if (*var).vartype != pg_sys::TEXTOID {
         return None;
     }
-    let q = *queries.iter().rev().nth((*var).varlevelsup as usize)?;
-    let rte =
-        PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable).get_ptr((*var).varno as usize - 1)?;
+    let query = *queries.iter().rev().nth((*var).varlevelsup as usize)?;
+    let rte = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable)
+        .get_ptr((*var).varno as usize - 1)?;
     let column = (*var).varattno as usize;
     let consts: Vec<*mut pg_sys::Node> = match (*rte).rtekind {
         pg_sys::RTEKind::RTE_FUNCTION if column == 1 => {
@@ -699,14 +717,14 @@ unsafe fn column_values(
         // `FROM (VALUES ...) v`: the subquery's output column; its values are at most those of
         // its source.
         pg_sys::RTEKind::RTE_SUBQUERY => {
-            let sub = (*rte).subquery;
-            let entry =
-                PgList::<pg_sys::TargetEntry>::from_pg((*sub).targetList).get_ptr(column - 1)?;
+            let subquery = (*rte).subquery;
+            let entry = PgList::<pg_sys::TargetEntry>::from_pg((*subquery).targetList)
+                .get_ptr(column - 1)?;
             let expr = (*entry).expr.cast::<pg_sys::Node>();
             if !is_node(expr, NodeTag::T_Var) || (*expr.cast::<pg_sys::Var>()).varlevelsup != 0 {
                 return None;
             }
-            return column_values(expr.cast(), &[sub]);
+            return column_values(expr.cast(), &[subquery]);
         }
         pg_sys::RTEKind::RTE_VALUES => PgList::<pg_sys::List>::from_pg((*rte).values_lists)
             .iter_ptr()
@@ -722,10 +740,10 @@ unsafe fn column_values(
 }
 
 /// Whether `node` reads a column of any query level.
-unsafe extern "C-unwind" fn has_var(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+unsafe extern "C-unwind" fn has_var(node: *mut pg_sys::Node, context: *mut c_void) -> bool {
     node.as_ref().is_some_and(|n| match n.type_ {
         NodeTag::T_Var | NodeTag::T_Query => true,
-        _ => pg_sys::expression_tree_walker_impl(node, Some(has_var), cx),
+        _ => pg_sys::expression_tree_walker_impl(node, Some(has_var), context),
     })
 }
 

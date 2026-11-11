@@ -18,6 +18,7 @@ use std::num::NonZeroU8;
 use std::ops::Index;
 use std::rc::Rc;
 use std::slice::SliceIndex;
+use strum::IntoEnumIterator;
 
 /// Fields per rule at most, as Casbin's SQL adapters and the pgcasbin.rule view have columns
 /// v0..v5.
@@ -145,34 +146,33 @@ pub struct Model {
 
     // Per-backend state, not stored in pgcasbin.model.
     /// The check of each [`Context`], prepared on its first enforce().
-    pub prepared_checks: RefCell<HashMap<Context, Rc<spi::OwnedPreparedStatement>>>,
+    prepared_checks: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
     /// The has_link query of each role definition, prepared on its first has_link().
-    pub prepared_has_links: RefCell<HashMap<Key<'g'>, Rc<spi::OwnedPreparedStatement>>>,
+    prepared_has_links: Memo<Key<'g'>, Rc<spi::OwnedPreparedStatement>>,
     /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
     /// `pgcasbin.cache_ivm_plans`.
-    ///
-    pub ivm_plans: RefCell<HashMap<crate::roles::IvmPlanKey, crate::roles::IvmPlan>>,
+    ivm_plans: Memo<crate::roles::IvmPlanKey, Rc<crate::roles::IvmPlan>>,
     /// `reflexive_columns` of each role definition, found on first use.
     reflexive_columns: OnceCell<HashMap<Key<'g'>, Vec<(Key<'p'>, usize)>>>,
 }
 
-/// A definition's key in section `SEC`, numbered from 1 as Casbin loads them.
+/// A definition's key in section `SECTION`, numbered from 1 as Casbin loads them.
 ///
 /// `Key::<'p'>::new(2)` is `p2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Key<const SEC: char>(NonZeroU8);
+pub struct Key<const SECTION: char>(NonZeroU8);
 
 const _: () = {
     assert!(size_of::<Key<'p'>>() == 1);
     assert!(size_of::<Option<Key<'p'>>>() == 1);
 };
 
-impl<const SEC: char> Key<SEC> {
+impl<const SECTION: char> Key<SECTION> {
     pub const fn new(n: u8) -> Self {
         Key(NonZeroU8::new(n).expect("keys are numbered from 1"))
     }
 
-    /// `SEC`, `SEC2`, ..., as many as a section may hold.
+    /// `SECTION`, `SECTION2`, ..., as many as a section may hold.
     pub fn all() -> impl Iterator<Item = Self> {
         (1..=u8::MAX).map(Self::new)
     }
@@ -183,10 +183,10 @@ impl<const SEC: char> Key<SEC> {
 }
 
 /// A section's definitions by key: `policies[Key::<'p'>::new(2)]` is `p2`'s.
-impl<T, const SEC: char> Index<Key<SEC>> for Vec<T> {
+impl<T, const SECTION: char> Index<Key<SECTION>> for Vec<T> {
     type Output = T;
 
-    fn index(&self, key: Key<SEC>) -> &T {
+    fn index(&self, key: Key<SECTION>) -> &T {
         &self[key.offset()]
     }
 }
@@ -207,41 +207,41 @@ impl<T, I: SliceIndex<[T]>> Get<I> for Vec<T> {
     }
 }
 
-impl<T, const SEC: char> Get<Key<SEC>> for Vec<T> {
+impl<T, const SECTION: char> Get<Key<SECTION>> for Vec<T> {
     type Output = T;
 
-    fn get(&self, key: Key<SEC>) -> Option<&T> {
+    fn get(&self, key: Key<SECTION>) -> Option<&T> {
         <[T]>::get(self, key.offset())
     }
 }
 
-impl<const SEC: char> Default for Key<SEC> {
+impl<const SECTION: char> Default for Key<SECTION> {
     fn default() -> Self {
         Self::new(1)
     }
 }
 
 /// `p`, `p2`, `p3`, ...
-impl<const SEC: char> fmt::Display for Key<SEC> {
+impl<const SECTION: char> fmt::Display for Key<SECTION> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0.get() {
-            1 => write!(f, "{SEC}"),
-            n => write!(f, "{SEC}{n}"),
+            1 => write!(f, "{SECTION}"),
+            n => write!(f, "{SECTION}{n}"),
         }
     }
 }
 
 /// Parses `p`, `p2`, ..., but not `p1`, which Casbin never loads.
-impl<const SEC: char> std::str::FromStr for Key<SEC> {
+impl<const SECTION: char> std::str::FromStr for Key<SECTION> {
     type Err = ();
 
     fn from_str(key: &str) -> Result<Self, ()> {
-        match key.strip_prefix(SEC).ok_or(())? {
+        match key.strip_prefix(SECTION).ok_or(())? {
             "" => Ok(Self::default()),
             n => n
                 .parse::<u8>()
                 .ok()
-                .filter(|&i| i >= 2 && i.to_string() == n)
+                .filter(|&i| i >= 2 && !n.starts_with(['0', '+']))
                 .map(Self::new)
                 .ok_or(()),
         }
@@ -343,11 +343,13 @@ const _: () = {
 };
 
 /// `g` section value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
 pub enum RoleDefinition {
     /// `g = _, _`. (member, role).
+    #[strum(to_string = "_, _")]
     Grouping,
     /// `g = _, _, _`. (member, role, dom).
+    #[strum(to_string = "_, _, _")]
     GroupingWithDomain,
 }
 
@@ -415,13 +417,6 @@ impl RoleDefinition {
             RoleDefinition::GroupingWithDomain => &["member", "role", "dom"],
         }
     }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            RoleDefinition::Grouping => "_, _",
-            RoleDefinition::GroupingWithDomain => "_, _, _",
-        }
-    }
 }
 
 /// Parses a role definition's value, such as `_, _`. The caller names the definition in errors.
@@ -431,18 +426,11 @@ impl std::str::FromStr for RoleDefinition {
     fn from_str(value: &str) -> Result<RoleDefinition, ()> {
         // At most three `_`s, so four parts are enough.
         let parts = value.split(',').map(str::trim).take(4);
-        match parts.clone().all(|p| p == "_").then(|| parts.count()) {
+        match parts.clone().all(|part| part == "_").then(|| parts.count()) {
             Some(2) => Ok(RoleDefinition::Grouping),
             Some(3) => Ok(RoleDefinition::GroupingWithDomain),
             _ => Err(()),
         }
-    }
-}
-
-/// Prints the role definition's value, e.g. `_, _`.
-impl fmt::Display for RoleDefinition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.as_str().fmt(f)
     }
 }
 
@@ -474,19 +462,42 @@ pub struct Matcher {
     pub r: Option<Key<'r'>>,
     /// The policy definition whose fields it reads, which an enforce context must name.
     pub p: Option<Key<'p'>>,
-    /// Checks compiled on first use, which enforce() runs and the planner hook inlines.
-    pub checks: RefCell<Checks>,
-    /// Candidate lists compiled on first use.
-    pub candidates: RefCell<Candidates>,
+    /// [`Model::compile_check_query`] by effect, the policy definition whose rules it reads (see
+    /// [`Matcher::rules`]) and the request fields varying per row, compiled on first use; enforce()
+    /// runs them and the planner hook inlines them.
+    checks: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
+    /// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads
+    /// and the request field, compiled on first use; None where the values cannot be listed.
+    candidates: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<CandidateQueries>>>,
 }
 
-/// [`Model::compile_check_query`] by effect, the policy definition whose rules it reads (see
-/// [`Matcher::rules`]) and the request fields varying per row.
-type Checks = HashMap<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>;
+/// Per-backend values computed on first use, by key.
+pub struct Memo<K, V>(RefCell<HashMap<K, V>>);
 
-/// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads and
-/// the request field, None where the values cannot be listed.
-type Candidates = HashMap<(Effect, Option<Key<'p'>>, usize), Option<Rc<CandidateQueries>>>;
+impl<K, V> Default for Memo<K, V> {
+    fn default() -> Self {
+        Self(RefCell::default())
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> Memo<K, V> {
+    /// The value of `key` kept by an earlier call unless `stale`, or else the one `compute`
+    /// returns, which runs with no borrow held so it may use the memo again; `stale` runs with the
+    /// memo borrowed.
+    fn get_or_try_insert_with<E>(
+        &self,
+        key: K,
+        stale: impl FnOnce(&V) -> bool,
+        compute: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        if let Some(value) = self.0.borrow().get(&key).filter(|value| !stale(value)) {
+            return Ok(value.clone());
+        }
+        let value = compute()?;
+        self.0.borrow_mut().insert(key, value.clone());
+        Ok(value)
+    }
+}
 
 impl Matcher {
     /// The policy definition whose rules the matcher is evaluated against in a context with
@@ -498,13 +509,18 @@ impl Matcher {
 }
 
 /// A `#[pg_casbin.*]` comment line of a model config, about the definition it follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, strum::IntoStaticStr, strum::EnumIter,
+)]
 pub(crate) enum Directive {
     /// Extra columns of a rule table.
+    #[strum(serialize = "#[pg_casbin.extra_columns]")]
     ExtraColumns,
     /// Constraints of a role definition.
+    #[strum(serialize = "#[pg_casbin.constraints]")]
     Constraints,
     /// Hints on the shape of a role definition's links.
+    #[strum(serialize = "#[pg_casbin.hints]")]
     Hints,
 }
 
@@ -516,16 +532,6 @@ struct RoleFlagNames {
 }
 
 impl Directive {
-    const ALL: [Self; 3] = [Self::ExtraColumns, Self::Constraints, Self::Hints];
-
-    const fn prefix(self) -> &'static str {
-        match self {
-            Self::ExtraColumns => "#[pg_casbin.extra_columns]",
-            Self::Constraints => "#[pg_casbin.constraints]",
-            Self::Hints => "#[pg_casbin.hints]",
-        }
-    }
-
     /// What kind of definition it must follow.
     const fn follows(self) -> &'static str {
         match self {
@@ -548,12 +554,6 @@ impl Directive {
                 supported: "leafy, deep",
             }),
         }
-    }
-}
-
-impl fmt::Display for Directive {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.prefix().fmt(f)
     }
 }
 
@@ -598,9 +598,8 @@ fn parse_directives(conf: &str) -> Result<Directives, Error> {
     for line in conf.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             (section, key) = (name.parse::<Section>().ok(), None);
-        } else if let Some((directive, value)) = Directive::ALL
-            .into_iter()
-            .find_map(|d| Some((d, line.strip_prefix(d.prefix())?)))
+        } else if let Some((directive, value)) =
+            Directive::iter().find_map(|d| Some((d, line.strip_prefix(<&str>::from(d))?)))
         {
             let misplaced = || Error::MisplacedDirective(directive, line.to_owned());
             let key: &str = key.ok_or_else(misplaced)?;
@@ -657,7 +656,7 @@ fn parse_directives(conf: &str) -> Result<Directives, Error> {
 
 impl Model {
     /// Parses a Casbin model config and compiles it.
-    fn new(
+    fn try_new(
         name: &str,
         conf: &str,
         max_hierarchy_level: i32,
@@ -666,39 +665,38 @@ impl Model {
         if max_hierarchy_level < 1 {
             return Err(Error::MaxHierarchyLevel);
         }
-        let m = pollster::block_on(casbin::DefaultModel::from_str(conf))?;
-        let sections = m.get_model();
-        if let Some(sec) = sections
+        let casbin_model = pollster::block_on(casbin::DefaultModel::from_str(conf))?;
+        let sections = casbin_model.get_model();
+        if let Some(section) = sections
             .iter()
-            .find_map(|(sec, d)| (d.len() > MAX_DEFINITIONS).then_some(sec))
+            .find_map(|(section, d)| (d.len() > MAX_DEFINITIONS).then_some(section))
         {
-            return Err(Error::TooManyDefinitions(sec.clone()));
+            return Err(Error::TooManyDefinitions(section.clone()));
         }
         let value = |key: &str| Some(sections.get(&key[..1])?.get(key)?.value.as_str());
-        // The values of definitions `SEC`, `SEC2`, ...: casbin-rs loads them until the first
-        // missing number.
-        fn definitions<'a, const SEC: char>(
+        // The values of definitions `SECTION`, `SECTION2`, ...: casbin-rs loads them until the
+        // first missing number.
+        fn definitions<'a, const SECTION: char>(
             value: impl Fn(&str) -> Option<&'a str>,
-        ) -> Vec<(Key<SEC>, &'a str)> {
-            Key::all()
-                .map_while(|k| Some((k, value(&k.to_string())?)))
-                .collect()
+        ) -> impl Iterator<Item = (Key<SECTION>, &'a str)> {
+            Key::all().map_while(move |k| Some((k, value(&k.to_string())?)))
         }
         // Like Casbin, a model needs r, p, e and m; numbered ones are optional.
-        fn required<'a, const SEC: char>(
+        fn required<'a, const SECTION: char>(
             value: impl Fn(&str) -> Option<&'a str>,
-        ) -> Result<Vec<(Key<SEC>, &'a str)>, Error> {
-            let d = definitions(value);
-            (!d.is_empty())
-                .then_some(d)
-                .ok_or_else(|| Error::MissingDefinition(SEC.to_string()))
+        ) -> Result<impl Iterator<Item = (Key<SECTION>, &'a str)>, Error> {
+            let mut found = definitions(value).peekable();
+            found
+                .peek()
+                .is_some()
+                .then_some(found)
+                .ok_or_else(|| Error::MissingDefinition(SECTION.to_string()))
         }
         fn field_names(value: &str) -> impl Iterator<Item = &str> {
             value.split(',').map(str::trim)
         }
 
         let requests = required::<'r'>(value)?
-            .into_iter()
             .map(|(r, value)| {
                 let fields: Vec<String> = field_names(value).map(str::to_owned).collect();
                 if fields.len() > MAX_REQUEST_FIELDS {
@@ -711,7 +709,6 @@ impl Model {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let policies = required::<'p'>(value)?
-            .into_iter()
             .map(|(p, value)| {
                 let name = p.to_string();
                 let fields: Vec<&str> = field_names(value).collect();
@@ -733,7 +730,6 @@ impl Model {
             .collect::<Result<Vec<_>, _>>()?;
 
         let roles = definitions::<'g'>(value)
-            .into_iter()
             .map(|(g, value)| {
                 value
                     .parse::<RoleDefinition>()
@@ -745,9 +741,8 @@ impl Model {
             .collect::<Result<Vec<_>, _>>()?;
 
         let effects = required::<'e'>(value)?
-            .into_iter()
             .map(|(_, value)| {
-                let e = value.trim().unescaped();
+                let e = value.trim().to_unescaped();
                 e.parse::<Effect>().map_err(|_| Error::UnsupportedEffect(e))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -756,13 +751,12 @@ impl Model {
         }
 
         let matchers = required::<'m'>(value)?
-            .into_iter()
             .map(|(_, value)| Matcher {
                 expr: value.to_owned(),
                 r: None,
                 p: None,
-                checks: RefCell::default(),
-                candidates: RefCell::default(),
+                checks: Memo::default(),
+                candidates: Memo::default(),
             })
             .collect();
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
@@ -772,7 +766,7 @@ impl Model {
             extra_columns,
             role_flags,
         } = parse_directives(conf)?;
-        let mut m = Model {
+        let mut model = Model {
             requests,
             policies,
             roles,
@@ -783,39 +777,41 @@ impl Model {
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             extra_columns,
             role_flags,
-            prepared_checks: RefCell::default(),
-            prepared_has_links: RefCell::default(),
-            ivm_plans: RefCell::default(),
+            prepared_checks: Memo::default(),
+            prepared_has_links: Memo::default(),
+            ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
         };
-        if let Some(ptype) = m.extra_columns.keys().find(|&&t| match t {
-            PType::P(p) => m.policies.get(p).is_none(),
-            PType::G(g) => m.role(g).is_none(),
+        if let Some(ptype) = model.extra_columns.keys().find(|&&t| match t {
+            PType::P(p) => model.policies.get(p).is_none(),
+            PType::G(g) => model.role(g).is_none(),
         }) {
             return Err(Error::DirectiveOfUnloadedDefinition(
                 Directive::ExtraColumns,
                 ptype.to_string(),
             ));
         }
-        for (&gtype, &flags) in &m.role_flags {
-            let name = gtype.to_string();
-            if m.role(gtype).is_none() {
+        for (&gtype, &flags) in &model.role_flags {
+            if model.role(gtype).is_none() {
                 let directive = if flags.contains(RoleFlags::TREE) {
                     Directive::Constraints
                 } else {
                     Directive::Hints
                 };
-                return Err(Error::DirectiveOfUnloadedDefinition(directive, name));
+                return Err(Error::DirectiveOfUnloadedDefinition(
+                    directive,
+                    gtype.to_string(),
+                ));
             }
             if flags.contains(RoleFlags::DEEP) && !flags.contains(RoleFlags::TREE) {
-                return Err(Error::DeepWithoutTree(name));
+                return Err(Error::DeepWithoutTree(gtype.to_string()));
             }
         }
         // Casbin binds one r and one p definition per enforce context.
         let reads = Key::<'m'>::all()
-            .zip(&m.matchers)
-            .map(|(k, def)| {
-                let (rs, ps) = m.definitions_read(&matcher::parse(&def.expr)?);
+            .zip(&model.matchers)
+            .map(|(k, matcher)| {
+                let (rs, ps) = model.definitions_read(&*matcher::parse(&matcher.expr)?);
                 let unbindable = |first: &dyn fmt::Display, second: &dyn fmt::Display| {
                     Error::UnbindableMatcher {
                         matcher: k.to_string(),
@@ -830,16 +826,16 @@ impl Model {
                 }
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        for (def, (r, p)) in m.matchers.iter_mut().zip(reads) {
-            (def.r, def.p) = (r, p);
+        for (matcher, (r, p)) in model.matchers.iter_mut().zip(reads) {
+            (matcher.r, matcher.p) = (r, p);
         }
         // Validates the matchers: their other checks differ only in effect, rules and which role
         // calls join closures.
-        for def in &m.matchers {
-            m.compiled_check(def, m.effects[0], def.p, FieldSet::default())?;
-            m.compiled_check(def, m.effects[0], def.p, FieldSet::ALL)?;
+        for matcher in &model.matchers {
+            model.compiled_check(matcher, model.effects[0], matcher.p, FieldSet::default())?;
+            model.compiled_check(matcher, model.effects[0], matcher.p, FieldSet::ALL)?;
         }
-        Ok(m)
+        Ok(model)
     }
 
     /// The check of `matcher` with `effect` over the rules of policy definition `rules`, for
@@ -851,15 +847,15 @@ impl Model {
         rules: Option<Key<'p'>>,
         varying: FieldSet,
     ) -> Result<Rc<str>, Error> {
-        let key = (effect, rules, varying);
-        if let Some(sql) = matcher.checks.borrow().get(&key) {
-            return Ok(sql.clone());
-        }
-        let sql: Rc<str> = self
-            .compile_check_query(matcher, effect, rules, varying)?
-            .into();
-        matcher.checks.borrow_mut().insert(key, sql.clone());
-        Ok(sql)
+        matcher.checks.get_or_try_insert_with(
+            (effect, rules, varying),
+            |_| false,
+            || {
+                Ok(self
+                    .compile_check_query(matcher, effect, rules, varying)?
+                    .into())
+            },
+        )
     }
 
     /// The r and p definitions whose fields matcher `root` reads.
@@ -896,105 +892,156 @@ impl Model {
     /// The context an enforce() call names: definitions `r{context}`, `p{context}`, ... unless
     /// named by `r`, `p`, `e` or `m` themselves.
     pub fn context(&self, context: &str, [r, p, e, m]: [&str; 4]) -> Result<Context, crate::Error> {
-        fn definition<const SEC: char, T>(
+        fn definition<const SECTION: char, T>(
             model: &Model,
             context: &str,
             name: &str,
-            defs: &Vec<T>,
-        ) -> Result<Key<SEC>, crate::Error> {
+            definitions: &[T],
+        ) -> Result<Key<SECTION>, crate::Error> {
             let name = if name.is_empty() {
-                format!("{SEC}{context}")
+                format!("{SECTION}{context}")
             } else {
                 name.to_owned()
             };
-            name.parse::<Key<SEC>>()
+            name.parse::<Key<SECTION>>()
                 .ok()
-                .filter(|&k| defs.get(k).is_some())
+                .filter(|&k| k.offset() < definitions.len())
                 .ok_or_else(|| crate::Error::UnknownDefinition {
                     model: model.name.clone(),
                     name,
                 })
         }
-        let ctx = Context {
+        let enforce_context = Context {
             r: definition(self, context, r, &self.requests)?,
             p: definition(self, context, p, &self.policies)?,
             e: definition(self, context, e, &self.effects)?,
             m: definition(self, context, m, &self.matchers)?,
         };
-        let matcher = &self.matchers[ctx.m];
-        if matcher.r.is_some_and(|r| r != ctx.r) || matcher.p.is_some_and(|p| p != ctx.p) {
+        let matcher = &self.matchers[enforce_context.m];
+        if matcher.r.is_some_and(|r| r != enforce_context.r)
+            || matcher.p.is_some_and(|p| p != enforce_context.p)
+        {
             let root = matcher::parse(&matcher.expr).expect("compiled matcher parses");
             let unbound = matcher::variables(&root)
                 .find(|v| {
                     self.token(v).is_some_and(|token| match token {
-                        Token::R(r, _) => r != ctx.r,
-                        Token::P(p, _) => p != ctx.p,
+                        Token::R(r, _) => r != enforce_context.r,
+                        Token::P(p, _) => p != enforce_context.p,
                     })
                 })
-                .map_or_default(Unescape::unescaped);
+                .map_or_default(Unescape::to_unescaped);
             return Err(crate::Error::UnboundMatcherField {
                 model: self.name.clone(),
-                context: ctx.to_string(),
+                context: enforce_context.to_string(),
                 field: unbound,
             });
         }
-        Ok(ctx)
+        Ok(enforce_context)
     }
 
-    /// The check of context `ctx`, which [`Model::context`] returned, for request fields varying per row
-    /// in `varying`.
-    pub fn check(&self, ctx: Context, varying: FieldSet) -> Rc<str> {
-        let m = &self.matchers[ctx.m];
-        self.compiled_check(m, self.effects[ctx.e], m.rules(ctx.p), varying)
-            .expect("a matcher compiles with every effect and rules")
+    /// The check of `enforce_context`, which [`Model::context`] returned, for request fields
+    /// varying per row in `varying`.
+    pub fn check(&self, enforce_context: Context, varying: FieldSet) -> Rc<str> {
+        let m = &self.matchers[enforce_context.m];
+        self.compiled_check(
+            m,
+            self.effects[enforce_context.e],
+            m.rules(enforce_context.p),
+            varying,
+        )
+        .expect("a matcher compiles with every effect and rules")
     }
 
-    /// The values request field `field` may take to be allowed in context `ctx`, given the other
-    /// fields as $1..$n (see [`Model::compile_candidates_query`]); None if they cannot be listed.
-    pub fn candidates(&self, ctx: Context, field: usize) -> Option<Rc<CandidateQueries>> {
-        let m = &self.matchers[ctx.m];
-        let (effect, rules) = (self.effects[ctx.e], m.rules(ctx.p));
-        let key = (effect, rules, field);
-        if let Some(sql) = m.candidates.borrow().get(&key) {
-            return sql.clone();
-        }
-        let sql = self
-            .compile_candidates_query(m, effect, rules, field)
-            .expect("a matcher compiles")
-            .map(Rc::from);
-        m.candidates.borrow_mut().insert(key, sql.clone());
-        sql
+    /// The values request field `field` may take to be allowed in `enforce_context`, given the
+    /// other fields as $1..$n (see [`Model::compile_candidates_query`]); None if they cannot be
+    /// listed.
+    pub fn candidates(
+        &self,
+        enforce_context: Context,
+        field: usize,
+    ) -> Option<Rc<CandidateQueries>> {
+        let m = &self.matchers[enforce_context.m];
+        let (effect, rules) = (self.effects[enforce_context.e], m.rules(enforce_context.p));
+        let Ok(queries) = m
+            .candidates
+            .get_or_try_insert_with::<std::convert::Infallible>(
+                (effect, rules, field),
+                |_| false,
+                || {
+                    Ok(self
+                        .compile_candidates_query(m, effect, rules, field)
+                        .expect("a matcher compiles")
+                        .map(Rc::from))
+                },
+            );
+        queries
     }
 
     /// The model `name` from this backend's cache, compiled from pgcasbin.model on first use; None
     /// if there is no such model.
-    pub fn new_from_cached(name: &str) -> Result<Option<Rc<Self>>, crate::Error> {
+    pub fn cached(name: &str) -> Result<Option<Rc<Self>>, crate::Error> {
         // Drops the cached models if pgcasbin.model changed.
         let _ = model_relid_and_owner();
-        if let Some(m) = MODELS.with(|m| m.borrow_mut().get(name)) {
-            return Ok(Some(m));
+        if let Some(model) = MODELS.with(|cache| cache.borrow_mut().get(name)) {
+            return Ok(Some(model));
         }
-        let m = Spi::connect(|client| {
+        let model = Spi::connect(|client| {
             #[allow(deprecated)]
             let stored = client.select(&stored_model_query(""), Some(1), &[name.into()])?;
             compile_stored(name, stored)
         })?;
-        let Some(m) = m else {
+        let Some(model) = model else {
             return Ok(None);
         };
-        let m = Rc::new(m);
+        let model = Rc::new(model);
         let capacity = usize::try_from(MODEL_CACHE_SIZE.get()).unwrap_or(1);
-        MODELS.with(|ms| ms.borrow_mut().insert(name, m.clone(), capacity));
-        Ok(Some(m))
+        MODELS.with(|cache| cache.borrow_mut().insert(name, model.clone(), capacity));
+        Ok(Some(model))
+    }
+
+    /// The check of `enforce_context`, prepared by `prepare` on first use.
+    pub(crate) fn prepared_check<E>(
+        &self,
+        enforce_context: Context,
+        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
+    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
+        self.prepared_checks
+            .get_or_try_insert_with(enforce_context, |_| false, prepare)
+    }
+
+    /// The has_link query of role definition `g`, prepared by `prepare` on first use.
+    pub(crate) fn prepared_has_link<E>(
+        &self,
+        g: Key<'g'>,
+        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
+    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
+        self.prepared_has_links
+            .get_or_try_insert_with(g, |_| false, prepare)
+    }
+
+    /// Maintenance plan `key`, kept by an earlier call unless `stale`, or else from `prepare`.
+    pub(crate) fn kept_ivm_plan<E>(
+        &self,
+        key: crate::roles::IvmPlanKey,
+        stale: impl FnOnce(&crate::roles::IvmPlan) -> bool,
+        prepare: impl FnOnce() -> Result<Rc<crate::roles::IvmPlan>, E>,
+    ) -> Result<Rc<crate::roles::IvmPlan>, E> {
+        self.ivm_plans
+            .get_or_try_insert_with(key, |plan| stale(plan), prepare)
     }
 
     pub fn role(&self, g: Key<'g'>) -> Option<RoleDefinition> {
         self.roles.get(g).copied()
     }
 
-    /// Role definitions with their keys.
-    pub fn role_types(&self) -> impl Iterator<Item = (Key<'g'>, RoleDefinition)> + '_ {
-        Key::<'g'>::all().zip(self.roles.iter().copied())
+    /// Keys of the policy definitions.
+    pub fn policy_keys(&self) -> impl Iterator<Item = Key<'p'>> {
+        Key::<'p'>::all().take(self.policies.len())
+    }
+
+    /// Keys of the role definitions.
+    pub fn role_keys(&self) -> impl Iterator<Item = Key<'g'>> {
+        Key::<'g'>::all().take(self.roles.len())
     }
 
     /// The rule columns, as (policy definition, column), whose values role definition `g` keeps
@@ -1003,8 +1050,8 @@ impl Model {
     pub fn reflexive_columns(&self, g: Key<'g'>) -> &[(Key<'p'>, usize)] {
         self.reflexive_columns
             .get_or_init(|| {
-                self.role_types()
-                    .map(|(g, _)| (g, self.find_reflexive_columns(g)))
+                self.role_keys()
+                    .map(|g| (g, self.find_reflexive_columns(g)))
                     .collect()
             })
             .get(&g)
@@ -1022,7 +1069,6 @@ impl Model {
                     p: m.p,
                 };
                 matcher::conjuncts(&root)
-                    .into_iter()
                     .filter_map(|term| bound.role_join(term))
                     .filter(|&(_, role, _, _)| role == g)
                     .map(|(_, _, _, j)| (p, j))
@@ -1034,10 +1080,9 @@ impl Model {
 
     /// Rule types: the policy definitions followed by the role definitions.
     pub fn ptypes(&self) -> impl Iterator<Item = PType> + '_ {
-        Key::<'p'>::all()
-            .take(self.policies.len())
+        self.policy_keys()
             .map(PType::P)
-            .chain(self.role_types().map(|(g, _)| PType::G(g)))
+            .chain(self.role_keys().map(PType::G))
     }
 
     /// Field names of rule type `ptype`, also its columns, e.g. `["sub", "obj", "act"]` for
@@ -1092,7 +1137,7 @@ impl fmt::Display for Model {
         }
         if !self.roles.is_empty() {
             writeln!(f, "\n[role_definition]")?;
-            for (g, r) in self.role_types() {
+            for (g, r) in self.role_keys().zip(&self.roles) {
                 writeln!(f, "{g} = {r}")?;
             }
         }
@@ -1102,7 +1147,7 @@ impl fmt::Display for Model {
         }
         writeln!(f, "\n[matchers]")?;
         for (k, m) in Key::<'m'>::all().zip(&self.matchers) {
-            writeln!(f, "{k} = {}", m.expr.unescaped())?;
+            writeln!(f, "{k} = {}", m.expr.to_unescaped())?;
         }
         Ok(())
     }
@@ -1129,12 +1174,13 @@ fn stored_model_query(locking_clause: &str) -> String {
 /// Model names: at most 32 lowercase letters, digits and single underscores, starting with a
 /// letter, so they can be part of table names.
 fn check_name(name: &str) -> Result<(), crate::Error> {
-    let b = name.as_bytes();
+    let bytes = name.as_bytes();
     let valid = name.len() <= 32
-        && b.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
         && !name.ends_with('_')
         && !name.contains("__")
-        && b.iter()
+        && bytes
+            .iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
     valid.ok_or_else(|| crate::Error::InvalidModelName(name.to_owned()))
 }
@@ -1176,23 +1222,23 @@ pub fn register_gucs() {
 impl ModelCache {
     fn get(&mut self, name: &str) -> Option<Rc<Model>> {
         self.clock += 1;
-        let (m, used) = self.models.get_mut(name)?;
+        let (model, used) = self.models.get_mut(name)?;
         *used = self.clock;
-        Some(m.clone())
+        Some(model.clone())
     }
 
-    fn insert(&mut self, name: &str, m: Rc<Model>, capacity: usize) {
+    fn insert(&mut self, name: &str, model: Rc<Model>, capacity: usize) {
         while self.models.len() >= capacity
-            && let Some(lru) = self
+            && let Some(least_recently_used) = self
                 .models
                 .iter()
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(name, _)| name.clone())
         {
-            self.models.remove(&lru);
+            self.models.remove(&least_recently_used);
         }
         self.clock += 1;
-        self.models.insert(name.to_owned(), (m, self.clock));
+        self.models.insert(name.to_owned(), (model, self.clock));
     }
 
     fn remove(&mut self, name: &str) {
@@ -1227,9 +1273,9 @@ pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
     if catalog.0 != pg_sys::InvalidOid {
         catalog
     } else {
-        MODELS.with(|m| m.borrow_mut().clear());
-        let (relid, owner) = Spi::connect(|c| {
-            c.select(
+        MODELS.with(|cache| cache.borrow_mut().clear());
+        let (relid, owner) = Spi::connect(|client| {
+            client.select(
                 &format!("select oid, relowner from pg_catalog.pg_class where oid = '{EXTSCHEMA}.model'::pg_catalog.regclass"),
                 Some(1),
                 &[],
@@ -1266,13 +1312,12 @@ fn create_model(
     role_domain_wildcard: default!(Option<&str>, "NULL"),
 ) -> Result<(), crate::Error> {
     check_name(model)?;
-    let c =
-        Model::new(model, conf, max_hierarchy_level, role_domain_wildcard).map_err(|source| {
-            crate::Error::Config {
-                name: model.to_owned(),
-                source,
-            }
-        })?;
+    let c = Model::try_new(model, conf, max_hierarchy_level, role_domain_wildcard).map_err(
+        |source| crate::Error::Config {
+            name: model.to_owned(),
+            source,
+        },
+    )?;
     for (ptype, columns) in &c.extra_columns {
         crate::pg::is_column_list(columns).ok_or_else(|| crate::Error::InvalidExtraColumns {
             ptype: ptype.to_string(),
@@ -1305,24 +1350,24 @@ fn create_model(
     Ok(())
 }
 
-/// Creates model `c`'s tables, views and suggested indexes, with the rows a new model starts with
+/// Creates `model`'s tables, views and suggested indexes, with the rows a new model starts with
 /// if `seed`.
 fn create_model_relations(
     client: &mut SpiClient,
-    c: &Model,
+    model: &Model,
     seed: bool,
 ) -> Result<(), crate::Error> {
     // Seeded before indexes are built, which estimate the tables' sizes.
-    let seeds = c.seed_stmt_iter().filter(|_| seed);
-    for sql in c
+    let seeds = model.seed_stmt_iter().filter(|_| seed);
+    for sql in model
         .create_stmt_iter()
         .chain(seeds)
-        .chain(c.create_suggested_index_stmt_iter())
+        .chain(model.create_suggested_index_stmt_iter())
     {
         client.update(sql.as_str(), None, &[])?;
     }
     create_rule_view(client)?;
-    record_dependencies_on_model(client, &c.name)
+    record_dependencies_on_model(client, &model.name)
 }
 
 /// Drops the tables and views of model `name`, whose row of pgcasbin.model is gone.
@@ -1367,7 +1412,7 @@ fn compile_stored(name: &str, stored: SpiTupleTable) -> Result<Option<Model>, cr
         return Ok(None);
     }
     let (conf, level, wildcard) = stored.first().get_three::<String, i32, String>()?;
-    let m = Model::new(
+    let model = Model::try_new(
         name,
         &conf.unwrap_or_default(),
         level.unwrap_or(DEFAULT_MAX_HIERARCHY_LEVEL),
@@ -1377,7 +1422,7 @@ fn compile_stored(name: &str, stored: SpiTupleTable) -> Result<Option<Model>, cr
         name: name.to_owned(),
         source,
     })?;
-    Ok(Some(m))
+    Ok(Some(model))
 }
 
 /// On a logical replication subscriber, creates the tables of a model whose row of pgcasbin.model
@@ -1508,7 +1553,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         let c = stored_model(client, model, "FOR UPDATE")?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        MODELS.with(|ms| ms.borrow_mut().remove(model));
+        MODELS.with(|cache| cache.borrow_mut().remove(model));
         let drop_stmt = client
             .select(c.drop_suggested_indexes_query().as_str(), Some(1), &[])?
             .first()
@@ -1525,8 +1570,10 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                 (false, pg_sys::InvalidOid),
                 || {
                     // Adds those an older pg_casbin did not create.
-                    let (tables, create_stmts): (Vec<_>, Vec<_>) =
-                        c.create_materialized_table_stmt_iter().unzip();
+                    let (tables, create_stmts): (Vec<_>, Vec<_>) = c
+                        .derived_table_iter()
+                        .map(|table| (table.to_string(), table.create_stmt().to_string()))
+                        .unzip();
                     let create_stmt = client
                         .select(
                             "SELECT pg_catalog.string_agg(s, '; ')
@@ -1592,7 +1639,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
 ";
 
     fn compile(conf: &str, level: i32, wildcard: Option<&str>) -> Result<Model, String> {
-        Model::new("test", conf, level, wildcard).map_err(|e| e.to_string())
+        Model::try_new("test", conf, level, wildcard).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -1623,13 +1670,15 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let candidates = |field| c.candidates(Context::default(), field);
         // r.obj through g2's closure and r.sub through g's in domain $2; only allow rules can
         // allow. r.dom is listed by its equality; g, where it is the domain, is taken as true.
-        let obj = candidates(2).unwrap().list_query.clone();
+        let obj = candidates(2).unwrap();
+        let obj = &obj.list_query;
         assert!(obj.starts_with("select c.member from"), "{obj}");
         assert!(
             obj.contains("c.role = p.v2") && obj.contains("p.v4 = 'allow'"),
             "{obj}"
         );
-        let dom = candidates(1).unwrap().list_query.clone();
+        let dom = candidates(1).unwrap();
+        let dom = &dom.list_query;
         assert!(dom.starts_with("select p.v1 from"), "{dom}");
         assert!(candidates(0).unwrap().list_query.contains("c.dom = $2"));
         // In g(r.sub, p.sub, r.sub) the domain would compare with the listed field, NULL there.
@@ -1654,12 +1703,12 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             obj.list_query
         );
         assert!(
-            obj.open_cond
+            obj.open_condition
                 .as_deref()
                 .unwrap()
                 .contains("strpos(p.v2, '*') > 0"),
             "{:?}",
-            obj.open_cond
+            obj.open_condition
         );
         // Each alternative of a disjunction lists its values, or opens the list when it names
         // none: the parent's alternative, when a rule matches it.
@@ -1681,7 +1730,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             "{}",
             obj.list_query
         );
-        let open = obj.open_cond.as_deref().unwrap();
+        let open = obj.open_condition.as_deref().unwrap();
         assert!(
             open.contains("($5 <> '')") && !open.contains("$3"),
             "{open}"
@@ -1697,7 +1746,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let open = any
             .candidates(Context::default(), 2)
             .unwrap()
-            .open_cond
+            .open_condition
             .clone()
             .unwrap();
         assert!(
@@ -1735,10 +1784,10 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert!(check_sql.contains("pgcasbin.rule_test__p"), "{check_sql}");
         let ddl: Vec<String> = c.create_suggested_index_stmt_iter().collect();
         for stmt in [
-            r#"CREATE INDEX rule_test__p_casbin1 ON pgcasbin.rule_test__p ("tenant", "act", "sub")"#,
-            r#"CREATE INDEX rule_test__p_casbin2 ON pgcasbin.rule_test__p ("act", "tenant", "sub")"#,
-            r#"CREATE INDEX rule_test__p_casbin3 ON pgcasbin.rule_test__p ("sub", "tenant", "act")"#,
-            r#"CREATE STATISTICS pgcasbin.rule_test__p_casbin4 ON "tenant", "act", "sub" FROM pgcasbin.rule_test__p"#,
+            r#"CREATE INDEX rule_test__p_casbin1 ON pgcasbin.rule_test__p ("sub", "tenant", "act")"#,
+            r#"CREATE INDEX rule_test__p_casbin2 ON pgcasbin.rule_test__p ("tenant", "sub", "act")"#,
+            r#"CREATE INDEX rule_test__p_casbin3 ON pgcasbin.rule_test__p ("act", "sub", "tenant")"#,
+            r#"CREATE STATISTICS pgcasbin.rule_test__p_casbin4 ON "sub", "tenant", "act" FROM pgcasbin.rule_test__p"#,
             "CREATE INDEX _role_closure_test__g_casbin1 ON pgcasbin._role_closure_test__g (role, dom, member)",
             "CREATE STATISTICS pgcasbin._role_closure_test__g_casbin2 ON dom, member, role FROM pgcasbin._role_closure_test__g",
         ] {
@@ -1771,11 +1820,11 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     #[test]
     fn unescapes_casbin_identifiers() {
         assert_eq!(
-            "|| r_sub == \"root\" && p2_eft".unescaped(),
+            "|| r_sub == \"root\" && p2_eft".to_unescaped(),
             "|| r.sub == \"root\" && p2.eft"
         );
         assert_eq!(
-            "priority(p_eft) || deny_x".unescaped(),
+            "priority(p_eft) || deny_x".to_unescaped(),
             "priority(p.eft) || deny_x"
         );
     }
@@ -1812,9 +1861,14 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         let mut out: Vec<_> = m
             .get_model()
             .iter()
-            .flat_map(|(sec, map)| {
+            .flat_map(|(section, map)| {
                 map.iter().map(move |(key, a)| {
-                    (sec.clone(), key.clone(), a.value.clone(), a.tokens.clone())
+                    (
+                        section.clone(),
+                        key.clone(),
+                        a.value.clone(),
+                        a.tokens.clone(),
+                    )
                 })
             })
             .collect();
@@ -1823,13 +1877,13 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
     }
 
     fn row(
-        sec: &str,
+        section: &str,
         key: &str,
         value: &str,
         tokens: &[&str],
     ) -> (String, String, String, Vec<String>) {
         (
-            sec.into(),
+            section.into(),
             key.into(),
             value.into(),
             tokens.iter().map(ToString::to_string).collect(),
@@ -1960,7 +2014,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             let checks = |m: &Model| {
                 m.matchers
                     .iter()
-                    .map(|m| m.checks.borrow().clone())
+                    .map(|m| m.checks.0.borrow().clone())
                     .collect::<Vec<_>>()
             };
             assert_eq!(reparsed.to_string(), m.to_string(), "{conf}");
@@ -2190,7 +2244,7 @@ m4 = r.sub == \"p3_admin\"
             m.matchers
                 .iter()
                 .map(|m| {
-                    let mut checks: Vec<_> = m.checks.borrow().keys().copied().collect();
+                    let mut checks: Vec<_> = m.checks.0.borrow().keys().copied().collect();
                     checks.sort_by_key(|(e, rules, varying)| (format!("{e:?}"), *rules, *varying));
                     (m.r, m.p, checks)
                 })
@@ -2228,11 +2282,14 @@ m4 = r.sub == \"p3_admin\"
                 ),
             ]
         );
-        let check = |ctx: &str| {
-            let ctx = m
-                .context("", ["r", "p", "e", "m"].map(|s| ctx_part(ctx, s)))
+        let check = |enforce_context: &str| {
+            let enforce_context = m
+                .context(
+                    "",
+                    ["r", "p", "e", "m"].map(|s| context_part(enforce_context, s)),
+                )
                 .unwrap();
-            m.check(ctx, FieldSet::default()).to_string()
+            m.check(enforce_context, FieldSet::default()).to_string()
         };
         assert_eq!(check("r p2 e m3"), check("r p3 e m3"));
         assert!(!check("r p e m3").contains("rule_test"));
@@ -2293,23 +2350,35 @@ m4 = r.sub == \"p3_admin\"
         );
     }
 
-    /// The definition of section `sec` in a context written as `r2 p2 e m2`.
-    fn ctx_part<'a>(ctx: &'a str, sec: &str) -> &'a str {
-        ctx.split(' ').find(|d| d.starts_with(sec)).unwrap()
+    /// The definition of `section` in a context written as `r2 p2 e m2`.
+    fn context_part<'a>(enforce_context: &'a str, section: &str) -> &'a str {
+        enforce_context
+            .split(' ')
+            .find(|d| d.starts_with(section))
+            .unwrap()
     }
 
     #[test]
     fn enforce_context_names_definitions_like_casbin() {
         let m = compile(MULTIPLE, 10, None).unwrap();
-        let ctx = |context: &str, names: [&str; 4]| {
+        let enforce_context = |context: &str, names: [&str; 4]| {
             m.context(context, names)
                 .map(|c| c.to_string())
                 .map_err(|e| e.to_string())
         };
-        assert_eq!(ctx("", ["", "", "", ""]).unwrap(), "r, p, e, m");
-        assert_eq!(ctx("2", ["", "", "", ""]).unwrap(), "r2, p2, e2, m2");
-        assert_eq!(ctx("2", ["", "", "e", ""]).unwrap(), "r2, p2, e, m2");
-        assert_eq!(ctx("", ["", "p3", "", "m3"]).unwrap(), "r, p3, e, m3");
+        assert_eq!(enforce_context("", ["", "", "", ""]).unwrap(), "r, p, e, m");
+        assert_eq!(
+            enforce_context("2", ["", "", "", ""]).unwrap(),
+            "r2, p2, e2, m2"
+        );
+        assert_eq!(
+            enforce_context("2", ["", "", "e", ""]).unwrap(),
+            "r2, p2, e, m2"
+        );
+        assert_eq!(
+            enforce_context("", ["", "p3", "", "m3"]).unwrap(),
+            "r, p3, e, m3"
+        );
         for (context, names, missing) in [
             ("3", ["", "", "", ""], "r3"),
             ("1", ["", "", "", ""], "r1"),
@@ -2318,12 +2387,12 @@ m4 = r.sub == \"p3_admin\"
             ("", ["", "p02", "", ""], "p02"),
         ] {
             assert_eq!(
-                ctx(context, names).unwrap_err(),
+                enforce_context(context, names).unwrap_err(),
                 format!("model \"test\" has no definition \"{missing}\"")
             );
         }
         assert_eq!(
-            ctx("", ["", "p2", "", ""]).unwrap_err(),
+            enforce_context("", ["", "p2", "", ""]).unwrap_err(),
             "matcher of model \"test\" reads p.sub, which enforce context (r, p2, e, m) does not bind"
         );
     }

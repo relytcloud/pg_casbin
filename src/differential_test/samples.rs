@@ -36,7 +36,7 @@ mod tests {
             "select pgcasbin.create_model($c${conf}$c$, '{name}', role_domain_wildcard => '*')"
         ))
         .unwrap();
-        let col = |i: usize| rows.iter().map(|r| r[i].as_str()).collect_vec();
+        let column = |i: usize| rows.iter().map(|r| r[i].as_str()).collect_vec();
         let ids = rows
             .iter()
             .map(|r| r[0].parse::<i64>().unwrap())
@@ -48,17 +48,17 @@ mod tests {
             ),
             &[
                 ids.into(),
-                col(1).into(),
-                col(2).into(),
-                col(3).into(),
-                col(4).into(),
-                col(5).into(),
-                col(6).into(),
-                col(7).into(),
+                column(1).into(),
+                column(2).into(),
+                column(3).into(),
+                column(4).into(),
+                column(5).into(),
+                column(6).into(),
+                column(7).into(),
             ],
         )
         .unwrap();
-        let model = crate::model::Model::new_from_cached(name).unwrap().unwrap();
+        let model = crate::model::Model::cached(name).unwrap().unwrap();
         model.ptypes().for_each(|ptype| {
             let columns = model.field_columns(ptype);
             let values = (0..columns.len()).map(|i| format!("v{i}")).join(", ");
@@ -91,9 +91,9 @@ mod tests {
             })
             .collect();
         let e = casbin(conf, &policy.join("\n"), true);
-        let allowed = |req: &[&str]| e.enforce(req.to_vec()).unwrap();
+        let allowed = |request: &[&str]| e.enforce(request.to_vec()).unwrap();
 
-        let of = |pt: &'static str| rows.iter().filter(move |r| r[1] == pt);
+        let of = |ptype: &'static str| rows.iter().filter(move |r| r[1] == ptype);
         let user_tenants: Vec<(&str, &str)> = of("g")
             .filter(|r| r[2].starts_with("user::") && r[4] != "*")
             .map(|r| (r[2].as_str(), r[4].as_str()))
@@ -114,14 +114,18 @@ mod tests {
                 } else {
                     tenant
                 };
-                let req = [
+                let request = [
                     *user,
                     *tenant,
                     rng.pick(&concrete).as_str(),
                     *rng.pick(&acts),
                 ];
-                let want = allowed(&req);
-                assert_eq!(pg_enforce(name, &req), want, "{name}: enforce {req:?}");
+                let want = allowed(&request);
+                assert_eq!(
+                    pg_enforce(name, &request),
+                    want,
+                    "{name}: enforce {request:?}"
+                );
                 checked += 1;
                 granted += want as usize;
             }

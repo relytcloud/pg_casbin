@@ -14,195 +14,32 @@ use crate::model::{Key, Model};
 use itertools::Itertools;
 use pgrx::spi::SpiClient;
 
-/// Updates the paths of deep tree `gtype` for the links a statement changed.
-pub fn update(
-    client: &mut SpiClient,
-    c: &Model,
-    gtype: Key<'g'>,
-    changes: Changes,
-) -> Result<(), Error> {
-    let tables = changes.tables;
-    let update = c.ivm_plan(client, IvmStmt::Paths, gtype, tables, &[], || {
-        c.path_update_stmt(gtype, tables, changes.new_rows)
-    })?;
-    client.update(&*update, None, &[])?;
-    Ok(())
-}
-
 impl Model {
     /// `pgcasbin._role_path_{name}__{gtype}`, the paths of tree `gtype`.
-    pub fn path_table(&self, gtype: Key<'g'>) -> String {
-        self.derived_table(super::DerivedTable::Path, gtype)
+    pub fn path_table(&self, gtype: Key<'g'>) -> super::DerivedTable<'_> {
+        super::DerivedTable::Path(self, gtype)
     }
 
     /// Creates the path table of tree `gtype`. A path holding its node twice is a cycle.
-    pub fn create_path_table_stmt(&self, gtype: Key<'g'>) -> String {
+    pub fn create_path_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
         let (dom_def, key) = if self.has_domain(gtype) {
             ("dom text NOT NULL,", "member, dom")
         } else {
             ("", "member")
         };
-        format!(
-            "CREATE TABLE {table} (
-                member text NOT NULL,
-                {dom_def}
-                path text[] NOT NULL,
-                CONSTRAINT acyclic CHECK (NOT member = ANY (path[2:])),
-                PRIMARY KEY ({key})
-            )",
-            table = self.path_table(gtype)
-        )
-    }
-
-    /// The column list of a path row and its values, `member` and `path` as given, with `dom` if
-    /// the tree has a domain.
-    fn path_row(
-        &self,
-        gtype: Key<'g'>,
-        member: &str,
-        dom: &str,
-        path: &str,
-    ) -> (&'static str, String) {
-        if self.has_domain(gtype) {
-            ("member, dom, path", format!("{member}, {dom}, {path}"))
-        } else {
-            ("member, path", format!("{member}, {path}"))
-        }
-    }
-
-    /// The key of a path row, for ON CONFLICT.
-    fn path_key(&self, gtype: Key<'g'>) -> &'static str {
-        if self.has_domain(gtype) {
-            "member, dom"
-        } else {
-            "member"
-        }
-    }
-
-    /// Whether node `member` has a path in domain `dom` of tree `gtype`: if it is in a link there,
-    /// or with leafy, the role of one.
-    /// Scalar subqueries rather than EXISTS, which the planner may hash over every link when it
-    /// expects many nodes.
-    fn has_path(&self, gtype: Key<'g'>, member: &str, dom: &str) -> String {
-        let links = self.rule_table(gtype);
-        let link_dom = self.dom_column(gtype, "x");
-        let as_role = format!(
-            "(SELECT true FROM {links} x WHERE x.role = {member} AND {link_dom} = {dom} AND x.member <> x.role LIMIT 1) IS NOT NULL"
-        );
-        if self.is_leafy(gtype) {
-            as_role
-        } else {
-            format!(
-                "({as_role} OR (SELECT true FROM {links} x WHERE x.member = {member} AND {link_dom} = {dom} AND x.member <> x.role LIMIT 1) IS NOT NULL)"
+        std::fmt::from_fn(move |f| {
+            write!(
+                f,
+                "CREATE TABLE {table} (
+                    member text NOT NULL,
+                    {dom_def}
+                    path text[] NOT NULL,
+                    CONSTRAINT acyclic CHECK (NOT member = ANY (path[2:])),
+                    PRIMARY KEY ({key})
+                )",
+                table = self.path_table(gtype)
             )
-        }
-    }
-
-    /// Whether value `v` keeps a row in domain '': '' itself, or held by a rule in a reflexive
-    /// column.
-    fn reflexive_held(&self, gtype: Key<'g'>, v: &str) -> String {
-        let columns = self.reflexive_columns(gtype);
-        if columns.is_empty() {
-            return "false".to_owned();
-        }
-        let held = columns
-            .iter()
-            .map(|&(p, j)| {
-                format!(
-                    "EXISTS (SELECT 1 FROM {rule_table} p WHERE p.{column} = {v})",
-                    rule_table = self.rule_table(p),
-                    column = self.field_columns(p)[j]
-                )
-            })
-            .join(" OR ");
-        format!("({v} = '' OR {held})")
-    }
-
-    /// Statements that recompute every path of tree `gtype`, from its roots down, and the rows of
-    /// the values of its reflexive columns.
-    pub fn path_rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
-        let table = self.path_table(gtype);
-        let links = self.rule_table(gtype);
-        let link_dom = self.dom_column(gtype, "l");
-        let root_dom = self.dom_column(gtype, "p");
-        let (columns, values) = self.path_row(gtype, "member", "dom", "path");
-        [
-            format!("DELETE FROM {table}"),
-            format!(
-                "INSERT INTO {table} ({columns})
-                WITH RECURSIVE walk(member, dom, path) AS (
-                    SELECT n.member, n.dom, ARRAY[n.member]
-                    FROM (
-                        SELECT DISTINCT l.role AS member, {link_dom} AS dom FROM {links} l WHERE l.member <> l.role
-                    ) n
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM {links} p WHERE p.member = n.member AND {root_dom} = n.dom AND p.member <> p.role
-                    )
-                    UNION ALL
-                    SELECT c.member, w.dom, (c.member || w.path)[1:{length}]
-                    FROM walk w, LATERAL (
-                        SELECT l.member FROM {links} l
-                        WHERE l.role = w.member AND {link_dom} = w.dom AND l.member <> l.role OFFSET 0
-                    ) c
-                    WHERE {has_path} AND NOT w.member = ANY (w.path[2:])
-                )
-                SELECT {values} FROM walk",
-                length = self.max_hierarchy_level + 1,
-                has_path = self.has_path(gtype, "c.member", "w.dom")
-            ),
-        ]
-        .into_iter()
-        .chain(
-            self.reflexive_values_query(gtype)
-                .map(|values_query| self.path_reflexive_insert_stmt(gtype, &values_query)),
-        )
-    }
-
-    /// The `changed_links`, `changed` and `affected` CTEs of a path update, the latter two as
-    /// (member, dom): the members of the links a statement changed, their roles that get their
-    /// first row or lose their last one, and the nodes below them, whose paths hold them.
-    pub fn path_affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
-        let table = self.path_table(gtype);
-        let path_dom = self.dom_column(gtype, "p");
-        // The links below a node find the nodes below it by role, with leafy those that have a
-        // path, the roles. Not the paths holding it: the planner scans them, as it cannot tell a
-        // node is in few.
-        let links = self.rule_table(gtype);
-        let child_dom = self.dom_column(gtype, "l");
-        let roles_only = if self.is_leafy(gtype) {
-            format!(
-                " WHERE {has_path}",
-                has_path = self.has_path(gtype, "l.member", "below.dom")
-            )
-        } else {
-            String::new()
-        };
-        let below = format!(
-            "SELECT l.member, below.dom FROM below, LATERAL (
-                SELECT l.member FROM {links} l
-                WHERE l.role = below.member AND {child_dom} = below.dom AND l.member <> l.role OFFSET 0
-            ) l{roles_only}"
-        );
-        // A role's own path stays unless it gets its first row or loses its last one.
-        // `affected` is distinct over the recursive `below`, whose size the planner cannot tell:
-        // estimated as few groups, it is hashed where checks look nodes up in it.
-        format!(
-            "{changed_links}, changed(member, dom) AS (
-                SELECT t.member, t.dom FROM changed_links t
-                UNION
-                SELECT t.role, t.dom FROM changed_links t
-                WHERE NOT EXISTS (SELECT 1 FROM {table} p WHERE p.member = t.role AND {path_dom} = t.dom)
-                OR NOT {role_has_path}
-            ), below(member, dom) AS (
-                SELECT member, dom FROM changed
-                UNION
-                {below}
-            ), affected(member, dom) AS MATERIALIZED (
-                SELECT DISTINCT member, dom FROM below
-            )",
-            changed_links = self.changed_links_cte(gtype, transition_tables),
-            role_has_path = self.has_path(gtype, "t.role", "t.dom")
-        )
+        })
     }
 
     /// Updates the paths of tree `gtype` after a statement changed links (`new_rows` those it
@@ -319,6 +156,157 @@ impl Model {
         ]
     }
 
+    /// Statements that recompute every path of tree `gtype`, from its roots down, and the rows of
+    /// the values of its reflexive columns.
+    pub fn path_rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
+        let table = self.path_table(gtype);
+        let links = self.rule_table(gtype);
+        let link_dom = self.dom_column(gtype, "l");
+        let root_dom = self.dom_column(gtype, "p");
+        let (columns, values) = self.path_row(gtype, "member", "dom", "path");
+        [
+            format!("DELETE FROM {table}"),
+            format!(
+                "INSERT INTO {table} ({columns})
+                WITH RECURSIVE walk(member, dom, path) AS (
+                    SELECT n.member, n.dom, ARRAY[n.member]
+                    FROM (
+                        SELECT DISTINCT l.role AS member, {link_dom} AS dom FROM {links} l WHERE l.member <> l.role
+                    ) n
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM {links} p WHERE p.member = n.member AND {root_dom} = n.dom AND p.member <> p.role
+                    )
+                    UNION ALL
+                    SELECT c.member, w.dom, (c.member || w.path)[1:{length}]
+                    FROM walk w, LATERAL (
+                        SELECT l.member FROM {links} l
+                        WHERE l.role = w.member AND {link_dom} = w.dom AND l.member <> l.role OFFSET 0
+                    ) c
+                    WHERE {has_path} AND NOT w.member = ANY (w.path[2:])
+                )
+                SELECT {values} FROM walk",
+                length = self.max_hierarchy_level + 1,
+                has_path = self.has_path(gtype, "c.member", "w.dom")
+            ),
+        ]
+        .into_iter()
+        .chain(
+            self.reflexive_values_query(gtype)
+                .map(|values_query| self.path_reflexive_insert_stmt(gtype, &values_query)),
+        )
+    }
+
+    /// The column list of a path row and its values, `member` and `path` as given, with `dom` if
+    /// the tree has a domain.
+    fn path_row(
+        &self,
+        gtype: Key<'g'>,
+        member: &str,
+        dom: &str,
+        path: &str,
+    ) -> (&'static str, String) {
+        if self.has_domain(gtype) {
+            ("member, dom, path", format!("{member}, {dom}, {path}"))
+        } else {
+            ("member, path", format!("{member}, {path}"))
+        }
+    }
+
+    /// The key of a path row, for ON CONFLICT.
+    fn path_key(&self, gtype: Key<'g'>) -> &'static str {
+        if self.has_domain(gtype) {
+            "member, dom"
+        } else {
+            "member"
+        }
+    }
+
+    /// Whether node `member` has a path in domain `dom` of tree `gtype`: if it is in a link there,
+    /// or with leafy, the role of one.
+    /// Scalar subqueries rather than EXISTS, which the planner may hash over every link when it
+    /// expects many nodes.
+    fn has_path(&self, gtype: Key<'g'>, member: &str, dom: &str) -> String {
+        let links = self.rule_table(gtype);
+        let link_dom = self.dom_column(gtype, "x");
+        let as_role = format!(
+            "(SELECT true FROM {links} x WHERE x.role = {member} AND {link_dom} = {dom} AND x.member <> x.role LIMIT 1) IS NOT NULL"
+        );
+        if self.is_leafy(gtype) {
+            as_role
+        } else {
+            format!(
+                "({as_role} OR (SELECT true FROM {links} x WHERE x.member = {member} AND {link_dom} = {dom} AND x.member <> x.role LIMIT 1) IS NOT NULL)"
+            )
+        }
+    }
+
+    /// Whether value `v` keeps a row in domain '': '' itself, or held by a rule in a reflexive
+    /// column.
+    fn reflexive_held(&self, gtype: Key<'g'>, v: &str) -> String {
+        let columns = self.reflexive_columns(gtype);
+        if columns.is_empty() {
+            return "false".to_owned();
+        }
+        let held = columns
+            .iter()
+            .map(|&(p, j)| {
+                format!(
+                    "EXISTS (SELECT 1 FROM {rule_table} p WHERE p.{column} = {v})",
+                    rule_table = self.rule_table(p),
+                    column = self.field_columns(p)[j]
+                )
+            })
+            .join(" OR ");
+        format!("({v} = '' OR {held})")
+    }
+
+    /// The `changed_links`, `changed` and `affected` CTEs of a path update, the latter two as
+    /// (member, dom): the members of the links a statement changed, their roles that get their
+    /// first row or lose their last one, and the nodes below them, whose paths hold them.
+    pub fn path_affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
+        let table = self.path_table(gtype);
+        let path_dom = self.dom_column(gtype, "p");
+        // The links below a node find the nodes below it by role, with leafy those that have a
+        // path, the roles. Not the paths holding it: the planner scans them, as it cannot tell a
+        // node is in few.
+        let links = self.rule_table(gtype);
+        let child_dom = self.dom_column(gtype, "l");
+        let roles_only = if self.is_leafy(gtype) {
+            format!(
+                " WHERE {has_path}",
+                has_path = self.has_path(gtype, "l.member", "below.dom")
+            )
+        } else {
+            String::new()
+        };
+        let below = format!(
+            "SELECT l.member, below.dom FROM below, LATERAL (
+                SELECT l.member FROM {links} l
+                WHERE l.role = below.member AND {child_dom} = below.dom AND l.member <> l.role OFFSET 0
+            ) l{roles_only}"
+        );
+        // A role's own path stays unless it gets its first row or loses its last one.
+        // `affected` is distinct over the recursive `below`, whose size the planner cannot tell:
+        // estimated as few groups, it is hashed where checks look nodes up in it.
+        format!(
+            "{changed_links}, changed(member, dom) AS (
+                SELECT t.member, t.dom FROM changed_links t
+                UNION
+                SELECT t.role, t.dom FROM changed_links t
+                WHERE NOT EXISTS (SELECT 1 FROM {table} p WHERE p.member = t.role AND {path_dom} = t.dom)
+                OR NOT {role_has_path}
+            ), below(member, dom) AS (
+                SELECT member, dom FROM changed
+                UNION
+                {below}
+            ), affected(member, dom) AS MATERIALIZED (
+                SELECT DISTINCT member, dom FROM below
+            )",
+            changed_links = self.changed_links_cte(gtype, transition_tables),
+            role_has_path = self.has_path(gtype, "t.role", "t.dom")
+        )
+    }
+
     /// Whether member $1 reaches role $2 through tree `gtype` in domain $3 or $4, by at least one
     /// link: in its own path, or with leafy, through its link to a role, in that role's path.
     pub fn path_has_link_query(&self, gtype: Key<'g'>) -> String {
@@ -359,20 +347,20 @@ impl Model {
         let anchor = format!("{alias}_a");
         let holder = if leafy { anchor.as_str() } else { alias };
         let max = self.max_hierarchy_level;
-        let conds = [
+        let conditions = [
             leafy.then(|| format!("{alias}.member = {anchor}.anchor")),
-            member.map(|m| format!("{holder}.member = {m}")),
-            role.map(|r| format!("{alias}.path @> array[{r}]")),
-            role.filter(|_| leafy).map(|r| {
+            member.map(|member| format!("{holder}.member = {member}")),
+            role.map(|role| format!("{alias}.path @> array[{role}]")),
+            role.filter(|_| leafy).map(|role| {
                 format!(
-                    "({anchor}.member = {anchor}.anchor or array_position({alias}.path, {r}) <= {max})"
+                    "({anchor}.member = {anchor}.anchor or array_position({alias}.path, {role}) <= {max})"
                 )
             }),
             dom.filter(|_| leafy)
-                .map(|d| format!("({anchor}.member = {anchor}.anchor or {anchor}.dom = {d})")),
-            dom.map(|d| match role {
-                Some(r) => format!("({alias}.dom in ({d}, '') or {alias}.member = {r})"),
-                None => format!("{alias}.dom in ({d}, '')"),
+                .map(|dom| format!("({anchor}.member = {anchor}.anchor or {anchor}.dom = {dom})")),
+            dom.map(|dom| match role {
+                Some(role) => format!("({alias}.dom in ({dom}, '') or {alias}.member = {role})"),
+                None => format!("{alias}.dom in ({dom}, '')"),
             }),
         ]
         .into_iter()
@@ -394,10 +382,10 @@ impl Model {
             } else {
                 format!("{paths} {alias}")
             },
-            conds: if conds.is_empty() {
+            conditions: if conditions.is_empty() {
                 "true".to_owned()
             } else {
-                format!("({conds})", conds = conds.join(" and "))
+                format!("({conditions})", conditions = conditions.join(" and "))
             },
             member: if leafy {
                 format!("{anchor}.member")
@@ -407,4 +395,19 @@ impl Model {
             role: format!("unnest({path})"),
         }
     }
+}
+
+/// Updates the paths of deep tree `gtype` for the links a statement changed.
+pub fn update(
+    client: &mut SpiClient,
+    model: &Model,
+    gtype: Key<'g'>,
+    changes: Changes,
+) -> Result<(), Error> {
+    let tables = changes.tables;
+    let update = model.ivm_plan(client, IvmStmt::Update, gtype, tables, &[], || {
+        model.path_update_stmt(gtype, tables, changes.new_rows)
+    })?;
+    client.update(&*update, None, &[])?;
+    Ok(())
 }

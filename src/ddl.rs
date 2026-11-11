@@ -4,33 +4,32 @@
 //! with `_`, as they are not for users to write.
 
 use crate::EXTSCHEMA;
-use crate::matcher::{self, Bound, Operand, equality};
+use crate::matcher::{self, Bound, FieldSet, Operand, equality};
 use crate::model::{Key, MAX_RULE_COLUMNS, Matcher, Model, PType};
 use crate::pg::Quote;
-use crate::roles::DerivedTable;
+use crate::roles::{DerivedKind, DerivedTable};
 use itertools::Itertools;
 use rhai::Expr;
 use std::collections::HashMap;
-
-/// Suffix of the indexes and statistics that `create_suggested_index_stmt_iter` names, numbered:
-/// `rule_docs__p_casbin1`. refresh_model re-creates these and keeps the others.
-const SUGGESTED_SUFFIX: &str = "_casbin";
+use std::fmt::{self, Display};
+use strum::IntoEnumIterator;
 
 impl Model {
     /// `pgcasbin.rule_{name}`, the view of the model's rules in Casbin's SQL adapter layout.
-    #[inline]
-    fn rule_view(&self) -> String {
-        format!("{EXTSCHEMA}.rule_{name}", name = self.name)
+    fn rule_view(&self) -> impl fmt::Display + '_ {
+        fmt::from_fn(|f| write!(f, "{EXTSCHEMA}.rule_{name}", name = self.name))
     }
 
     /// `pgcasbin.rule_{name}__{ptype}`, the rules of one rule type.
-    #[inline]
-    pub fn rule_table(&self, ptype: impl Into<PType>) -> String {
-        format!(
-            "{EXTSCHEMA}.rule_{name}__{ptype}",
-            name = self.name,
-            ptype = ptype.into()
-        )
+    pub fn rule_table(&self, ptype: impl Into<PType>) -> impl fmt::Display + '_ {
+        let relname = self.rule_relname(ptype);
+        fmt::from_fn(move |f| write!(f, "{EXTSCHEMA}.{relname}"))
+    }
+
+    /// `rule_{name}__{ptype}`, `rule_table` without the schema.
+    fn rule_relname(&self, ptype: impl Into<PType>) -> impl fmt::Display + '_ {
+        let ptype = ptype.into();
+        fmt::from_fn(move |f| write!(f, "rule_{name}__{ptype}", name = self.name))
     }
 
     /// The domain column of role definition `gtype`'s tables, qualified by `alias`: `alias.dom`,
@@ -48,7 +47,7 @@ impl Model {
         self.field_names(ptype)
             .expect("listed rule type")
             .iter()
-            .map(|f| f.ident())
+            .map(|f| f.quote_ident())
             .collect()
     }
 
@@ -89,14 +88,14 @@ impl Model {
             yield self.create_view_stmt();
         }
         .chain(
-            self.create_materialized_table_stmt_iter()
-                .map(|(_, stmt)| stmt),
+            self.derived_table_iter()
+                .map(|table| table.create_stmt().to_string()),
         )
     }
 
     /// Adds the reflexive closure rows of value '' to a new model's materialized tables.
     pub fn seed_stmt_iter(&self) -> impl Iterator<Item = String> {
-        self.role_types().filter_map(|(gtype, _)| {
+        self.role_keys().filter_map(|gtype| {
             let values_query = self.self_values_query(gtype)?;
             Some(self.reflexive_insert_stmt(gtype, &values_query))
         })
@@ -116,10 +115,10 @@ impl Model {
             CONSTRAINT acyclic CHECK (member <> role),",
             name = self.name
         );
-        if let Some(w) = self.wildcard(gtype) {
+        if let Some(wildcard) = self.wildcard(gtype) {
             defs += &format!(
                 " CONSTRAINT no_wildcard CHECK (dom <> {wildcard}),",
-                wildcard = w.quoted()
+                wildcard = wildcard.quote_literal()
             );
         }
         defs
@@ -127,9 +126,9 @@ impl Model {
 
     /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables
     /// current. One per event: Postgres allows transition tables only on such triggers.
-    pub fn create_trigger_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + use<> {
+    pub fn create_trigger_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + use<'_> {
         let rule_table = self.rule_table(ptype);
-        let (model, ptype) = (self.name.quoted(), ptype.to_string().quoted());
+        let (model, ptype) = (self.name.quote_literal(), ptype.to_string().quote_literal());
         [
             ("INSERT", "REFERENCING NEW TABLE AS new_rows"),
             (
@@ -165,7 +164,7 @@ impl Model {
                     .join(", ");
                 format!(
                     "SELECT id, {ptype}::text AS ptype, {adapter_columns} FROM {rule_table}",
-                    ptype = ptype.to_string().quoted(),
+                    ptype = ptype.to_string().quote_literal(),
                     rule_table = self.rule_table(ptype)
                 )
             })
@@ -179,118 +178,57 @@ impl Model {
     /// Creates optional indexes and extended statistics that make enforcement fast, named
     /// `<table>_casbin<n>` so that refresh_model can tell them from the user's.
     pub fn create_suggested_index_stmt_iter(&self) -> impl Iterator<Item = String> {
-        // Matchers comparing the same fields need the same indexes. Rule tables of role
-        // definitions need none but for leafy ones: closure maintenance looks links up by member,
-        // the leading column of their primary key.
+        // Matchers comparing the same fields need the same indexes.
         let policy_indexes = self.matchers.iter().flat_map(|m| self.policy_index_iter(m));
-        // Closure tables are keyed by member; checks also look members up by role.
-        let closure_indexes = self.role_types().flat_map(|(gtype, role)| {
-            let closure_table = self.closure_table(gtype);
-            let (by_role, columns) = if role.has_domain() {
-                ("role, dom, member", "dom, member, role")
-            } else {
-                ("role, member", "member, role")
-            };
+        // Closure tables are keyed by member; checks also look members up by role. Members of a
+        // leafy definition reach its closure through their links, which reverse lookups find by
+        // role, as path updates find children. Paths are found by the nodes they hold.
+        let role_indexes = self.role_keys().flat_map(|gtype| {
             [
-                (closure_table.clone(), Suggested::Index, by_role.to_owned()),
-                (closure_table, Suggested::Statistics, columns.to_owned()),
+                Suggested::Closure(gtype, ClosureKind::Index),
+                Suggested::Closure(gtype, ClosureKind::Statistics),
             ]
+            .into_iter()
+            .chain((self.is_leafy(gtype) || self.is_deep(gtype)).then_some(Suggested::Links(gtype)))
+            .chain(self.is_deep(gtype).then_some(Suggested::Paths(gtype)))
         });
-        // Members of a leafy definition reach its closure through their links, which reverse
-        // lookups find by role, as path updates find children. Paths are found by the nodes they
-        // hold.
-        let anchor_indexes = self
-            .role_types()
-            .filter(|&(gtype, _)| self.is_leafy(gtype) || self.is_deep(gtype))
-            .map(|(gtype, role)| {
-                let columns = if role.has_domain() {
-                    "role, dom"
-                } else {
-                    "role"
-                };
-                (self.rule_table(gtype), Suggested::Index, columns.to_owned())
-            });
-        let path_indexes = self
-            .role_types()
-            .filter(|&(gtype, _)| self.is_deep(gtype))
-            .map(|(gtype, _)| {
-                (
-                    self.path_table(gtype),
-                    Suggested::GinIndex,
-                    "path".to_owned(),
-                )
-            });
         policy_indexes
-            .chain(closure_indexes)
-            .chain(anchor_indexes)
-            .chain(path_indexes)
+            .chain(role_indexes)
             .unique()
-            .scan(HashMap::new(), |counts, (table, kind, columns)| {
-                let n = counts.entry(table.clone()).or_insert(0);
+            .scan(HashMap::new(), |counts, suggested| {
+                let n = counts.entry(suggested.table()).or_insert(0);
                 *n += 1;
-                let (schema, relation) = table.split_once('.').expect("qualified name");
-                let name = format!("{relation}{SUGGESTED_SUFFIX}{n}");
-                Some(match kind {
-                    Suggested::Index => format!("CREATE INDEX {name} ON {table} ({columns})"),
-                    Suggested::GinIndex => {
-                        format!("CREATE INDEX {name} ON {table} USING gin ({columns})")
-                    }
-                    Suggested::Statistics => {
-                        format!("CREATE STATISTICS {schema}.{name} ON {columns} FROM {table}")
-                    }
-                })
+                Some(suggested.create_stmt(self, *n).to_string())
             })
     }
 
     /// Indexes and statistics on the rules of the policy definition `m` reads, over the columns it
-    /// compares with the request, as (table, kind, columns).
-    fn policy_index_iter(&self, m: &Matcher) -> impl Iterator<Item = (String, Suggested, String)> {
+    /// compares with the request.
+    fn policy_index_iter(&self, m: &Matcher) -> impl Iterator<Item = Suggested> {
         gen move {
             let Some(p) = m.p else {
                 return;
             };
-            let policy_table = self.rule_table(p);
             let root = matcher::parse(&m.expr).expect("compiled matcher parses");
-            let bound_columns = Bound {
+            let columns = Bound {
                 model: self,
                 r: m.r,
                 p: m.p,
             }
             .bound_columns(&root);
-            let primary_key = self.field_columns(p);
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
-            // The primary key, on the fields in order, serves one whose columns lead it.
-            let indexes = bound_columns
+            // The primary key, on the fields in order, serves the one led by the first field if
+            // the columns are the first fields.
+            let primary_key_prefix = columns.iter().eq(0..columns.iter().count());
+            for lead in columns
                 .iter()
-                .enumerate()
-                .map(|(i, lead)| {
-                    std::iter::once(lead)
-                        .chain(
-                            bound_columns
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(j, c)| (j != i).then_some(c)),
-                        )
-                        .collect_vec()
-                })
-                .filter(|index_columns| {
-                    !primary_key
-                        .iter()
-                        .take(index_columns.len())
-                        .eq(index_columns.iter().copied())
-                })
-                .map(|index_columns| index_columns.iter().join(", "))
-                .collect_vec();
-            for index_columns in indexes {
-                yield (policy_table.clone(), Suggested::Index, index_columns);
+                .filter(move |&lead| !(lead == 0 && primary_key_prefix))
+            {
+                yield Suggested::Bound(p, columns, BoundKind::Index { lead });
             }
-            if bound_columns.len() > 1 {
-                yield (
-                    policy_table,
-                    Suggested::Statistics,
-                    bound_columns.join(", "),
-                );
+            if columns.iter().count() > 1 {
+                yield Suggested::Bound(p, columns, BoundKind::Statistics);
             }
         }
     }
@@ -299,7 +237,7 @@ impl Model {
     /// `create_suggested_index_stmt_iter` made on the model's tables, NULL if there are none.
     pub fn drop_suggested_indexes_query(&self) -> String {
         let tables = Self::tables_query(&self.name, "oid");
-        let suggested = format!("'{SUGGESTED_SUFFIX}[0-9]+$'");
+        let suggested = format!("'{suffix}[0-9]+$'", suffix = Suggested::SUFFIX);
         format!(
             "SELECT pg_catalog.string_agg(stmt, '; ') FROM (
                 SELECT pg_catalog.format('DROP INDEX %s', i.indexrelid::pg_catalog.regclass)
@@ -317,9 +255,13 @@ impl Model {
     /// so that a model an older pg_casbin compiled stays droppable.
     pub fn tables_query(model: &str, column: &str) -> String {
         let name_filters = std::iter::once("rule")
-            .chain(DerivedTable::PER_ROLE_DEFINITION.map(DerivedTable::prefix))
+            .chain(
+                DerivedKind::iter()
+                    .filter(|&kind| kind != DerivedKind::SubjectLevel)
+                    .map(<&str>::from),
+            )
             .map(|t| {
-                let prefix = format!("{t}_{model}__").quoted();
+                let prefix = format!("{t}_{model}__").quote_literal();
                 format!("pg_catalog.starts_with(relname, {prefix})")
             })
             .join(" OR ");
@@ -327,12 +269,12 @@ impl Model {
             "SELECT {column} FROM pg_catalog.pg_class
             WHERE relnamespace = {schema}::pg_catalog.regnamespace AND relkind = 'r'
             AND ({name_filters} OR relname = {subject_level_table})",
-            schema = EXTSCHEMA.quoted(),
+            schema = EXTSCHEMA.quote_literal(),
             subject_level_table = format!(
                 "{prefix}_{model}",
-                prefix = DerivedTable::SubjectLevel.prefix()
+                prefix = <&str>::from(DerivedKind::SubjectLevel)
             )
-            .quoted()
+            .quote_literal()
         )
     }
 
@@ -350,7 +292,7 @@ impl Model {
                 ), ' UNION ALL ' ORDER BY m.name),
                 {empty_select})
             FROM {EXTSCHEMA}.model m",
-            empty_select = empty_select.quoted()
+            empty_select = empty_select.quote_literal()
         )
     }
 }
@@ -358,26 +300,28 @@ impl Model {
 impl Bound<'_> {
     /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
     /// the rule side of a role call whose other side is a request field or literal.
-    fn bound_columns(&self, root: &Expr) -> Vec<String> {
+    fn bound_columns(&self, root: &Expr) -> FieldSet<u8> {
         let is_request = |o: Option<Operand>| matches!(o, Some(Operand::R(_)));
-        let fixed = |o: Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Lit(_)));
-        let fields = &self.model.policies[self.p.expect("reads p fields")];
+        let fixed = |o: Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Literal(_)));
         matcher::walk(root)
             .flat_map(|e| {
-                let compared = equality(e).map(|(l, r)| (self.resolve(l), self.resolve(r)));
+                let compared =
+                    equality(e).map(|(left, right)| (self.resolve(left), self.resolve(right)));
                 let any_of = match e {
-                    Expr::Or(xs, _) => self
-                        .any_of(xs)
-                        .filter(|(_, values)| values.iter().any(|v| matches!(v, Operand::R(_))))
-                        .map(|(column, _)| column),
+                    Expr::Or(terms, _) => self.any_of(terms).and_then(|(column, mut values)| {
+                        values.any(|v| matches!(v, Operand::R(_))).then_some(column)
+                    }),
                     _ => None,
                 };
                 let role_args = match e {
-                    Expr::FnCall(f, _)
-                        if f.op_token.is_none()
-                            && f.name.parse().is_ok_and(|g| self.model.role(g).is_some()) =>
+                    Expr::FnCall(call, _)
+                        if call.op_token.is_none()
+                            && call
+                                .name
+                                .parse()
+                                .is_ok_and(|g| self.model.role(g).is_some()) =>
                     {
-                        f.args
+                        call.args
                             .iter()
                             .take(2)
                             .map(|a| self.resolve(a))
@@ -387,31 +331,141 @@ impl Bound<'_> {
                 };
                 [
                     compared
-                        .filter(|&(_, r)| is_request(r))
-                        .and_then(|(l, _)| l),
+                        .filter(|&(_, right)| is_request(right))
+                        .and_then(|(left, _)| left),
                     compared
-                        .filter(|&(l, _)| is_request(l))
-                        .and_then(|(_, r)| r),
+                        .filter(|&(left, _)| is_request(left))
+                        .and_then(|(_, right)| right),
                     any_of,
-                    role_args.filter(|&(m, _)| fixed(m)).and_then(|(_, r)| r),
-                    role_args.filter(|&(_, r)| fixed(r)).and_then(|(m, _)| m),
+                    role_args
+                        .filter(|&(member, _)| fixed(member))
+                        .and_then(|(_, role)| role),
+                    role_args
+                        .filter(|&(_, role)| fixed(role))
+                        .and_then(|(member, _)| member),
                 ]
             })
             .filter_map(|o| match o {
                 Some(Operand::P(i)) => Some(i),
                 _ => None,
             })
-            .unique()
-            .map(|i| fields[i].as_ref().ident())
             .collect()
     }
 }
 
-/// What `create_suggested_index_stmt_iter` creates.
+// Bound columns are kept in a `FieldSet<u8>`.
+const _: () = assert!(MAX_RULE_COLUMNS <= u8::BITS as usize);
+
+/// An optional object that makes enforcement fast, named `<table>_casbin<n>`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Suggested {
-    Index,
-    /// A GIN index, for the paths of a deep tree.
-    GinIndex,
+    /// On policy `p`'s rules, over the field columns its matchers compare with the request.
+    Bound(Key<'p'>, FieldSet<u8>, BoundKind),
+    /// On the closure of `g`.
+    Closure(Key<'g'>, ClosureKind),
+    /// An index on the links of leafy or deep `g`, by role.
+    Links(Key<'g'>),
+    /// A GIN index on the paths of deep `g`.
+    Paths(Key<'g'>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BoundKind {
+    /// Led by field `lead`, then the others in field order.
+    Index {
+        lead: usize,
+    },
     Statistics,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ClosureKind {
+    /// By role.
+    Index,
+    /// Over the key.
+    Statistics,
+}
+
+impl Suggested {
+    /// Suffix of their names, numbered: `rule_docs__p_casbin1`. refresh_model re-creates these
+    /// and keeps the others.
+    const SUFFIX: &str = "_casbin";
+
+    /// The table it is on: a derived one of a kind, or None for a rule table.
+    fn table(self) -> (Option<DerivedKind>, PType) {
+        match self {
+            Self::Bound(p, ..) => (None, PType::P(p)),
+            Self::Links(g) => (None, PType::G(g)),
+            Self::Closure(g, _) => (Some(DerivedKind::Closure), PType::G(g)),
+            Self::Paths(g) => (Some(DerivedKind::Path), PType::G(g)),
+        }
+    }
+
+    /// Creates it as the `n`th suggested object on its table.
+    fn create_stmt(self, model: &Model, n: usize) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |f| {
+            let relname = fmt::from_fn(|f| match self {
+                Self::Bound(p, ..) => model.rule_relname(p).fmt(f),
+                Self::Links(g) => model.rule_relname(g).fmt(f),
+                Self::Closure(g, _) => DerivedTable::Closure(model, g).relname().fmt(f),
+                Self::Paths(g) => DerivedTable::Path(model, g).relname().fmt(f),
+            });
+            let name = fmt::from_fn(|f| write!(f, "{relname}{suffix}{n}", suffix = Self::SUFFIX));
+            let table = fmt::from_fn(|f| write!(f, "{EXTSCHEMA}.{relname}"));
+            match self {
+                Self::Bound(p, columns, kind) => {
+                    let fields = model.field_columns(p);
+                    let column = |i: usize| &fields[i];
+                    match kind {
+                        BoundKind::Index { lead } => write!(
+                            f,
+                            "CREATE INDEX {name} ON {table} ({columns})",
+                            columns = std::iter::once(lead)
+                                .chain(columns.remove(lead).iter())
+                                .map(column)
+                                .format(", ")
+                        ),
+                        BoundKind::Statistics => write!(
+                            f,
+                            "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
+                            columns = columns.iter().map(column).format(", ")
+                        ),
+                    }
+                }
+                Self::Closure(g, kind) => {
+                    let has_domain = model.has_domain(g);
+                    match kind {
+                        ClosureKind::Index => write!(
+                            f,
+                            "CREATE INDEX {name} ON {table} ({columns})",
+                            columns = if has_domain {
+                                "role, dom, member"
+                            } else {
+                                "role, member"
+                            }
+                        ),
+                        ClosureKind::Statistics => write!(
+                            f,
+                            "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
+                            columns = if has_domain {
+                                "dom, member, role"
+                            } else {
+                                "member, role"
+                            }
+                        ),
+                    }
+                }
+                Self::Links(g) => write!(
+                    f,
+                    "CREATE INDEX {name} ON {table} ({columns})",
+                    columns = if model.has_domain(g) {
+                        "role, dom"
+                    } else {
+                        "role"
+                    }
+                ),
+                Self::Paths(_) => write!(f, "CREATE INDEX {name} ON {table} USING gin (path)"),
+            }
+        })
+    }
 }

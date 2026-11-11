@@ -36,7 +36,7 @@ m3 = r.sub == \"root\" || r.act == \"list\"
         let subs: &[&str] = &["alice", "bob", "root", "reader"];
         let objs: &[&str] = &["doc1", "doc2", "/docs/a", "/x"];
         let acts: &[&str] = &["read", "write", "list"];
-        for (args, [r, p, ef, m]) in [
+        for (args, [r, p, effect, m]) in [
             ("", ["r", "p", "e", "m"]),
             (", '2'", ["r2", "p2", "e2", "m2"]),
             (", context => '2', e => 'e'", ["r2", "p2", "e", "m2"]),
@@ -49,15 +49,21 @@ m3 = r.sub == \"root\" || r.act == \"list\"
             } else {
                 &[subs, objs, acts]
             };
-            for req in cartesian(domains) {
-                let ctx = EnforceContext {
+            for request in cartesian(domains) {
+                let enforce_context = EnforceContext {
                     r_type: r.into(),
                     p_type: p.into(),
-                    e_type: ef.into(),
+                    e_type: effect.into(),
                     m_type: m.into(),
                 };
-                let want = e.enforce_with_context(ctx, req.clone()).unwrap();
-                assert_eq!(pg_enforce_in("multi", args, &req), want, "{args}: {req:?}");
+                let want = e
+                    .enforce_with_context(enforce_context, request.clone())
+                    .unwrap();
+                assert_eq!(
+                    pg_enforce_in("multi", args, &request),
+                    want,
+                    "{args}: {request:?}"
+                );
             }
         }
     }

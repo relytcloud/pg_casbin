@@ -160,9 +160,9 @@ mod tests {
             )
         };
         let before = indexes();
-        assert!(before.contains(&"pgcasbin.mine".to_owned()), "{before:?}");
+        assert!(before.iter().any(|t| t == "pgcasbin.mine"), "{before:?}");
         assert!(
-            before.contains(&"pgcasbin.rule_idx__p_casbin1".to_owned()),
+            before.iter().any(|t| t == "pgcasbin.rule_idx__p_casbin1"),
             "{before:?}"
         );
         Spi::run("select pgcasbin.refresh_model('idx')").unwrap();
