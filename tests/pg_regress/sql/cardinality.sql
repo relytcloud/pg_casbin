@@ -59,6 +59,20 @@ select u, (select count(*) from docs d where pgcasbin.enforce(array[u, d.id, a],
        (select count(*) from docs d where pgcasbin.enforce(array[u, d.id, a], 'card' || '')) as called
 from (values ('alice', 'read'), ('bob', 'read'), ('carol', 'write'), ('dave', 'write')) v(u, a);
 
+-- A key cast to text is compared in its own type, with the rule objects a key is written as: '7',
+-- but not '007' or 'x'. Listed from allow rules by equality, they are the documents allowed, so
+-- no check follows.
+create table numbered (id int primary key);
+insert into numbered select generate_series(1, 100);
+insert into pgcasbin.rule_card__p (sub, obj, act)
+  values ('frank', '7', 'read'), ('frank', '007', 'read'), ('frank', '08', 'read'), ('frank', 'x', 'read');
+explain (costs off) select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
+select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
+set pgcasbin.candidate_limit = 0;
+select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
+reset pgcasbin.candidate_limit;
+drop table numbered;
+
 -- A top-k checks the best rows first when that is cheaper than sorting every allowed row (see
 -- pgcasbin.overfetch). With no index to read documents in order it is not, so the query runs as
 -- written.

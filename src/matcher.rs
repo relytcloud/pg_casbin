@@ -80,7 +80,8 @@ fn enforce(
 /// The values that request field `field` (from 0) may take to be allowed in enforce context
 /// `context` (`[context, r, p, e, m]` as enforce takes them), listed from the rules (see
 /// `compile_candidates_query`), given the other fields in `request`: a string for a value, an array
-/// for one of a few values. With `valid_for` other than 'text', only those valid as that type.
+/// for one of a few values. With `valid_for` other than 'text', only those a value of that type
+/// is written as.
 /// Inlined enforce reads it when pgcasbin.candidate_form is 'srf'. The planner expects `estimate`
 /// rows, the count when the query was planned.
 #[pg_extern(stable, parallel_safe, name = "_candidates", support = candidates_support)]
@@ -110,8 +111,9 @@ fn candidates(
             Cow::Borrowed(candidates_query)
         } else {
             Cow::Owned(format!(
-                "SELECT v FROM ({candidates_query}) candidates(v) WHERE pg_catalog.pg_input_is_valid(v, {type_name})",
-                type_name = valid_for.quote_literal()
+                "SELECT v FROM ({key_candidates_query}) candidates",
+                key_candidates_query =
+                    crate::candidates::key_candidates_query(candidates_query, valid_for)
             ))
         };
         Spi::connect(|client| {
@@ -407,6 +409,8 @@ pub struct CandidateQueries {
     pub list_query: String,
     /// A condition that holds when values not in `list_query` may be allowed.
     pub open_condition: Option<String>,
+    /// Whether `list_query` lists the values allowed and no others.
+    pub exact: bool,
 }
 
 /// An alternative under which a matcher may hold, as conditions on a rule row `p`.
@@ -415,6 +419,8 @@ struct Arm {
     /// The value it allows the listed field, if it names one; otherwise any.
     value: Option<Value>,
     terms: Vec<String>,
+    /// Whether it may hold where the matcher does not.
+    loose: bool,
 }
 
 /// A value of the listed field: `sql` over `p` and the closure rows `from_clause` adds, which
@@ -432,6 +438,7 @@ impl Arm {
         Arm {
             value: self.value.clone().or_else(|| other.value.clone()),
             terms: self.terms.iter().chain(&other.terms).cloned().collect(),
+            loose: self.loose || other.loose || (self.value.is_some() && other.value.is_some()),
         }
     }
 }
@@ -531,8 +538,8 @@ impl Bound<'_> {
     fn arms(&self, e: &Expr, field: usize) -> Result<Option<Vec<Arm>>, Error> {
         if !self.reads(e, field) {
             return Ok(Some(vec![Arm {
-                value: None,
                 terms: vec![e.deparse(self)?.into_bool()?],
+                ..Arm::default()
             }]));
         }
         // Each step gives up (None) once there are too many, skipping the remaining terms.
@@ -573,7 +580,7 @@ impl Bound<'_> {
                 from_clause,
                 where_clause,
             }),
-            terms: vec![],
+            ..Arm::default()
         };
         if let Some((call, g, i, j)) = self.role_join(e)
             && i == field
@@ -622,12 +629,15 @@ impl Bound<'_> {
             return Ok(vec![
                 listed(pattern_sql, String::new(), Some(exact)),
                 Arm {
-                    value: None,
                     terms: vec![wildcard],
+                    ..Arm::default()
                 },
             ]);
         }
-        Ok(vec![Arm::default()])
+        Ok(vec![Arm {
+            loose: true,
+            ..Arm::default()
+        }])
     }
 
     /// Whether `e` reads request field `R(i)`.
@@ -1003,9 +1013,11 @@ impl Model {
                     .join(" or ")
             )
         });
+        let exact = effect == Effect::Allow && open.is_empty() && !listed.iter().any(|a| a.loose);
         Ok(Some(CandidateQueries {
             list_query,
             open_condition,
+            exact,
         }))
     }
 

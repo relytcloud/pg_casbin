@@ -101,13 +101,13 @@ order by 1, 2;
 (4 rows)
 
 explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice', d.id, 'write'], 'meta');
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
- Nested Loop Semi Join
-   Join Filter: (d.id = c1.member)
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Seq Scan on doc d
+   Filter: (id = ANY ((InitPlan 2).col1))
    InitPlan 2
      ->  Nested Loop
-           Join Filter: (rule_meta__p_1.obj = c_1.role)
+           Join Filter: (rule_meta__p.obj = c_1.role)
            InitPlan 1
              ->  Append
                    ->  Result
@@ -115,38 +115,21 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
                          Filter: (member = 'alice'::text)
            ->  Seq Scan on _role_closure_meta__g2 c_1
            ->  Append
-                 ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p rule_meta__p_1
+                 ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p
                        Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Subquery Scan on "*SELECT* 2_1"
+                 ->  Subquery Scan on "*SELECT* 2"
                        ->  Result
                              One-Time Filter: false
-   InitPlan 3
-     ->  Append
-           ->  Result
-           ->  Seq Scan on _role_closure_meta__g c_2
-                 Filter: (member = 'alice'::text)
-   ->  Seq Scan on doc d
-         Filter: (id = ANY ((InitPlan 2).col1))
-   ->  Materialize
-         ->  Nested Loop
-               Join Filter: (rule_meta__p.obj = c1.role)
-               ->  Seq Scan on _role_closure_meta__g2 c1
-               ->  Append
-                     ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p
-                           Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 3).col1)))
-                     ->  Subquery Scan on "*SELECT* 2"
-                           ->  Result
-                                 One-Time Filter: false
-(34 rows)
+(17 rows)
 
 explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice', d.id, 'write'], 'plain2');
-                                             QUERY PLAN                                              
------------------------------------------------------------------------------------------------------
- Nested Loop Semi Join
-   Join Filter: (d.id = c1.member)
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Seq Scan on doc d
+   Filter: (id = ANY ((InitPlan 2).col1))
    InitPlan 2
      ->  Nested Loop
-           Join Filter: (rule_plain2__p_1.obj = c_1.role)
+           Join Filter: (rule_plain2__p.obj = c_1.role)
            InitPlan 1
              ->  Append
                    ->  Result
@@ -154,29 +137,12 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
                          Filter: (member = 'alice'::text)
            ->  Seq Scan on _role_closure_plain2__g2 c_1
            ->  Append
-                 ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p rule_plain2__p_1
+                 ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p
                        Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Subquery Scan on "*SELECT* 2_1"
+                 ->  Subquery Scan on "*SELECT* 2"
                        ->  Result
                              One-Time Filter: false
-   InitPlan 3
-     ->  Append
-           ->  Result
-           ->  Seq Scan on _role_closure_plain2__g c_2
-                 Filter: (member = 'alice'::text)
-   ->  Seq Scan on doc d
-         Filter: (id = ANY ((InitPlan 2).col1))
-   ->  Materialize
-         ->  Nested Loop
-               Join Filter: (rule_plain2__p.obj = c1.role)
-               ->  Seq Scan on _role_closure_plain2__g2 c1
-               ->  Append
-                     ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p
-                           Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 3).col1)))
-                     ->  Subquery Scan on "*SELECT* 2"
-                           ->  Result
-                                 One-Time Filter: false
-(34 rows)
+(17 rows)
 
 -- Rules found and removed by their extra columns, across rule types.
 select ptype, v0, v1 from pgcasbin.rule_meta where (ptype, id) in (

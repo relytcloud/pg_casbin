@@ -1,7 +1,8 @@
 //! Candidate values of the request field an inlined check reads per row: when few can be allowed,
 //! the check is inlined with a condition that the field is one of them, listed from the rules when
 //! the query runs, so that the planner can start from the rows they match instead of checking rows
-//! until it finds them. The check still decides; see `Model::compile_candidates_query`.
+//! until it finds them. The check still decides, unless the candidates are exactly the values
+//! allowed; see `Model::compile_candidates_query`.
 
 use crate::EXTSCHEMA;
 use crate::matcher::CandidateQueries;
@@ -82,8 +83,12 @@ pub fn with_bound_params<R>(params: pg_sys::ParamListInfo, f: impl FnOnce() -> R
 
 /// What an inlined check gets to start from the few rows it can match (see `filter`).
 pub enum Listing {
-    /// A condition to add to the check, decided when planning.
-    Filter(*mut pg_sys::Node),
+    /// A condition to add to the check, decided when planning; `exact` when it holds for the
+    /// rows the check allows and no others, so that it can stand for the check.
+    Filter {
+        condition: *mut pg_sys::Node,
+        exact: bool,
+    },
     /// `few` and `member` for two copies of the check's query, starting from the candidates or
     /// not, of which only one runs, decided when the query runs (see `gate` and `duplicate`).
     Gate {
@@ -147,6 +152,8 @@ pub fn candidate_queries(
                 open = bind(open)
             )
         }),
+        // The candidates of all the values, of which a row has one.
+        exact: false,
     }))
 }
 
@@ -164,8 +171,19 @@ unsafe fn typed_key(e: *mut pg_sys::Node) -> (*mut pg_sys::Node, pg_sys::Oid) {
     }
 }
 
-/// `{key} = ANY (ARRAY(<candidates>))`, with the candidates cast to `key_type`, dropping those
-/// not of that type, which cannot match it.
+/// The candidates of `candidates_query` that a key of type `type_name` cast to text can equal,
+/// those a value of the type is written as: `v`, and `key`, as that type.
+pub(crate) fn key_candidates_query(candidates_query: &str, type_name: &str) -> String {
+    // The values are cast once those not of the type are gone.
+    format!(
+        "SELECT v, key FROM (SELECT v, v::{type_name} AS key FROM ({candidates_query}) candidates(v) \
+         WHERE pg_catalog.pg_input_is_valid(v, {type_literal}) OFFSET 0) valid \
+         WHERE key::text OPERATOR(pg_catalog.=) v",
+        type_literal = type_name.quote_literal()
+    )
+}
+
+/// `{key} = ANY (ARRAY(<candidates>))`, with the candidates as `key_type`.
 unsafe fn any_candidate_condition(
     key: &str,
     candidates_query: &str,
@@ -176,9 +194,8 @@ unsafe fn any_candidate_condition(
     }
     let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
     format!(
-        "{key} = ANY (ARRAY(SELECT v::{key_type_name} FROM ({candidates_query}) candidates(v) \
-         WHERE pg_catalog.pg_input_is_valid(v, {type_name})))",
-        type_name = key_type_name.quote_literal()
+        "{key} = ANY (ARRAY(SELECT key FROM ({key_candidates_query}) candidates))",
+        key_candidates_query = key_candidates_query(candidates_query, &key_type_name)
     )
 }
 
@@ -330,11 +347,14 @@ pub unsafe fn filter(
         .chain([type_oid])
         .collect_vec();
     let elements = fields.iter().copied().chain([column]).collect_vec();
-    Some(Listing::Filter(inline_expr(
-        &filter_query,
-        &types,
-        &elements,
-    )))
+    // A nondeterministic collation may equate the key with values the check does not.
+    let collation = pg_sys::exprCollation(column);
+    let exact = queries.exact
+        && (collation == pg_sys::InvalidOid || pg_sys::get_collation_isdeterministic(collation));
+    Some(Listing::Filter {
+        condition: inline_expr(&filter_query, &types, &elements),
+        exact,
+    })
 }
 
 /// When some request fields are known only when the query runs: `few`, whether at most `limit`

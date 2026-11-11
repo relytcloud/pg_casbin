@@ -49,8 +49,9 @@ select 'u01', i from generate_series(1001, 1010) i union all
 select 'u5', id from u5;
 
 -- For u50 and u10 the scan ranks inside the index, and its best 100 matches are checked until 10
--- are allowed. The items of u1 and u01 are few enough for enforce to list them, so pg_search
--- filters its matches by their keys inside the index.
+-- are allowed. The items of u1 and u01 are few enough for enforce to list them, and the list
+-- is all the check would allow, so pg_search filters by their keys and ranks inside the index,
+-- reading k rows.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
@@ -90,8 +91,7 @@ order by pdb.score(id) desc, id
 limit 10;
 reset pgcasbin.candidate_form;
 
--- Given the permitted items as an array, pg_search filters and ranks inside the index and reads
--- only k rows: the plan a rewrite starting from the rules could produce.
+-- The same plan as with the permitted items given as an array.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u01'))

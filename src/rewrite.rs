@@ -453,17 +453,17 @@ unsafe fn rewrite_enforce(
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
     let expr = inline_expr(&model.check(enforce_context, varying), &types, &fields);
-    let candidates =
+    let (candidates, exact) =
         match crate::candidates::filter(&model, enforce_context, &fields, queries, top_level) {
-            Some(crate::candidates::Listing::Filter(filter)) => {
+            Some(crate::candidates::Listing::Filter { condition, exact }) => {
                 *listed = true;
-                Some(filter)
+                (Some(condition), exact)
             }
             Some(crate::candidates::Listing::Gate { few, member }) => {
                 *gate = Some((few, member));
-                None
+                (None, false)
             }
-            None => None,
+            None => (None, false),
         };
     // enforce() is false, never NULL, when a request field is NULL.
     let not_null = fields
@@ -482,7 +482,7 @@ unsafe fn rewrite_enforce(
             .into_iter()
             .chain(not_null)
             .chain(candidates)
-            .chain([expr]),
+            .chain((!exact).then_some(expr)),
     ))
 }
 

@@ -56,8 +56,9 @@ select 'u1', id from item where folder = 7 union all
 select 'u01', i from generate_series(1001, 1010) i union all
 select 'u5', id from u5;
 -- For u50 and u10 the scan ranks inside the index, and its best 100 matches are checked until 10
--- are allowed. The items of u1 and u01 are few enough for enforce to list them, so pg_search
--- filters its matches by their keys inside the index.
+-- are allowed. The items of u1 and u01 are few enough for enforce to list them, and the list
+-- is all the check would allow, so pg_search filters by their keys and ranks inside the index,
+-- reading k rows.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
@@ -357,134 +358,92 @@ select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u1', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
-                                                                                                                                                                                         QUERY PLAN                                                                                                                                                                                          
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                    
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    InitPlan 2
-     ->  Hash Join (actual rows=100 loops=1)
-           Hash Cond: (rule_docs__p_1.obj = c_1.role)
-           InitPlan 1
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                         Filter: (member = 'u1'::text)
-                         Rows Removed by Filter: 5
-           ->  Append (actual rows=1 loops=1)
-                 ->  Seq Scan on rule_docs__p rule_docs__p_1 (actual rows=1 loops=1)
-                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                       Rows Removed by Filter: 1170
-                 ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=1)
-                       ->  Result (actual rows=0 loops=1)
-                             One-Time Filter: false
-           ->  Hash (actual rows=11104 loops=1)
-                 Buckets: 16384 (originally 4096)  Batches: 1 (originally 1)  Memory Usage: 571kB
-                 ->  Seq Scan on _role_closure_docs__g2 c_1 (actual rows=11104 loops=1)
-                       Filter: pg_input_is_valid(member, 'integer'::text)
-                       Rows Removed by Filter: 51
-   InitPlan 3
-     ->  Append (actual rows=2 loops=1)
-           ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on _role_closure_docs__g c_2 (actual rows=1 loops=1)
-                 Filter: (member = 'u1'::text)
-                 Rows Removed by Filter: 5
-   ->  Sort (actual rows=10 loops=1)
-         Sort Key: (pdb.score(item.id)) DESC, item.id
-         Sort Method: top-N heapsort  Memory: 25kB
-         ->  Hash Semi Join (actual rows=38 loops=1)
-               Hash Cond: ((item.id)::text = c1.member)
-               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=38 loops=1)
-                     Table: item
-                     Index: item_bm25_idx
-                     Segments:
-                       Included: 1
-                       Pruned: 0
-                     Heap Fetches: 38
-                     Exec Method: NormalScanExecState
-                     Scores: true
-                     Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $2, false)"}}}]}}
-               ->  Hash (actual rows=101 loops=1)
-                     Buckets: 16384  Batches: 1  Memory Usage: 132kB
-                     ->  Hash Join (actual rows=101 loops=1)
-                           Hash Cond: (rule_docs__p.obj = c1.role)
-                           ->  Append (actual rows=1 loops=1)
-                                 ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
-                                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 3).col1)))
-                                       Rows Removed by Filter: 1170
-                                 ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                                       ->  Result (actual rows=0 loops=1)
-                                             One-Time Filter: false
-                           ->  Hash (actual rows=11155 loops=1)
-                                 Buckets: 16384  Batches: 1  Memory Usage: 573kB
-                                 ->  Seq Scan on _role_closure_docs__g2 c1 (actual rows=11155 loops=1)
-(57 rows)
+     ->  Subquery Scan on valid (actual rows=100 loops=1)
+           Filter: ((valid.key)::text = valid.v)
+           ->  Hash Join (actual rows=100 loops=1)
+                 Hash Cond: (rule_docs__p.obj = c_1.role)
+                 InitPlan 1
+                   ->  Append (actual rows=2 loops=1)
+                         ->  Result (actual rows=1 loops=1)
+                         ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
+                               Filter: (member = 'u1'::text)
+                               Rows Removed by Filter: 5
+                 ->  Append (actual rows=1 loops=1)
+                       ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
+                             Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
+                             Rows Removed by Filter: 1170
+                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                             ->  Result (actual rows=0 loops=1)
+                                   One-Time Filter: false
+                 ->  Hash (actual rows=11104 loops=1)
+                       Buckets: 16384 (originally 4096)  Batches: 1 (originally 1)  Memory Usage: 571kB
+                       ->  Seq Scan on _role_closure_docs__g2 c_1 (actual rows=11104 loops=1)
+                             Filter: pg_input_is_valid(member, 'integer'::text)
+                             Rows Removed by Filter: 51
+   ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=10 loops=1)
+         Table: item
+         Index: item_bm25_idx
+         Segments:
+           Included: 1
+           Pruned: 0
+         Heap Fetches: 10
+         Exec Method: TopKScanExecState
+         Scores: true
+            TopK Order By: pdb.score() desc, id asc
+            TopK Limit: 10
+            Queries: 1
+         Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $2, false)"}}}]}}
+(37 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
-                                                                                                                                                                                         QUERY PLAN                                                                                                                                                                                          
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                    
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=4 loops=1)
    InitPlan 2
-     ->  Hash Join (actual rows=10 loops=1)
-           Hash Cond: (rule_docs__p_1.obj = c_1.role)
-           InitPlan 1
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                         Filter: (member = 'u01'::text)
-                         Rows Removed by Filter: 5
-           ->  Append (actual rows=10 loops=1)
-                 ->  Seq Scan on rule_docs__p rule_docs__p_1 (actual rows=10 loops=1)
-                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                       Rows Removed by Filter: 1161
-                 ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=1)
-                       ->  Result (actual rows=0 loops=1)
-                             One-Time Filter: false
-           ->  Hash (actual rows=11104 loops=1)
-                 Buckets: 16384 (originally 4096)  Batches: 1 (originally 1)  Memory Usage: 571kB
-                 ->  Seq Scan on _role_closure_docs__g2 c_1 (actual rows=11104 loops=1)
-                       Filter: pg_input_is_valid(member, 'integer'::text)
-                       Rows Removed by Filter: 51
-   InitPlan 3
-     ->  Append (actual rows=2 loops=1)
-           ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on _role_closure_docs__g c_2 (actual rows=1 loops=1)
-                 Filter: (member = 'u01'::text)
-                 Rows Removed by Filter: 5
-   ->  Sort (actual rows=4 loops=1)
-         Sort Key: (pdb.score(item.id)) DESC, item.id
-         Sort Method: quicksort  Memory: 25kB
-         ->  Hash Semi Join (actual rows=4 loops=1)
-               Hash Cond: ((item.id)::text = c1.member)
-               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4 loops=1)
-                     Table: item
-                     Index: item_bm25_idx
-                     Segments:
-                       Included: 1
-                       Pruned: 0
-                     Heap Fetches: 4
-                     Exec Method: NormalScanExecState
-                     Scores: true
-                     Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $2, false)"}}}]}}
-               ->  Hash (actual rows=10 loops=1)
-                     Buckets: 16384  Batches: 1  Memory Usage: 129kB
-                     ->  Hash Join (actual rows=10 loops=1)
-                           Hash Cond: (rule_docs__p.obj = c1.role)
-                           ->  Append (actual rows=10 loops=1)
-                                 ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
-                                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 3).col1)))
-                                       Rows Removed by Filter: 1161
-                                 ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                                       ->  Result (actual rows=0 loops=1)
-                                             One-Time Filter: false
-                           ->  Hash (actual rows=11155 loops=1)
-                                 Buckets: 16384  Batches: 1  Memory Usage: 573kB
-                                 ->  Seq Scan on _role_closure_docs__g2 c1 (actual rows=11155 loops=1)
-(57 rows)
+     ->  Subquery Scan on valid (actual rows=10 loops=1)
+           Filter: ((valid.key)::text = valid.v)
+           ->  Hash Join (actual rows=10 loops=1)
+                 Hash Cond: (rule_docs__p.obj = c_1.role)
+                 InitPlan 1
+                   ->  Append (actual rows=2 loops=1)
+                         ->  Result (actual rows=1 loops=1)
+                         ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
+                               Filter: (member = 'u01'::text)
+                               Rows Removed by Filter: 5
+                 ->  Append (actual rows=10 loops=1)
+                       ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
+                             Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
+                             Rows Removed by Filter: 1161
+                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
+                             ->  Result (actual rows=0 loops=1)
+                                   One-Time Filter: false
+                 ->  Hash (actual rows=11104 loops=1)
+                       Buckets: 16384 (originally 4096)  Batches: 1 (originally 1)  Memory Usage: 571kB
+                       ->  Seq Scan on _role_closure_docs__g2 c_1 (actual rows=11104 loops=1)
+                             Filter: pg_input_is_valid(member, 'integer'::text)
+                             Rows Removed by Filter: 51
+   ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4 loops=1)
+         Table: item
+         Index: item_bm25_idx
+         Segments:
+           Included: 1
+           Pruned: 0
+         Heap Fetches: 4
+         Exec Method: TopKScanExecState
+         Scores: true
+            TopK Order By: pdb.score() desc, id asc
+            TopK Limit: 10
+            Queries: 1
+         Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $2, false)"}}}]}}
+(37 rows)
 
 -- As written, the scan returns all 4364 matches, and a hash join keeps those the user may read.
 set pgcasbin.overfetch = 0;
@@ -542,52 +501,31 @@ select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
-                                                                                                                             QUERY PLAN                                                                                                                              
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                          QUERY PLAN                                                                                                                           
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=4 loops=1)
-   InitPlan 1
-     ->  Append (actual rows=2 loops=1)
-           ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                 Filter: (member = 'u01'::text)
-                 Rows Removed by Filter: 5
    ->  Sort (actual rows=4 loops=1)
          Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: quicksort  Memory: 25kB
-         ->  Nested Loop Semi Join (actual rows=4 loops=1)
-               ->  Hash Semi Join (actual rows=4 loops=1)
-                     Hash Cond: (item.id = (candidates.v)::integer)
-                     ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
-                           Table: item
-                           Index: item_bm25_idx
-                           Segments:
-                             Included: 1
-                             Pruned: 0
-                           Heap Fetches: 4364
-                           Exec Method: NormalScanExecState
-                           Scores: true
-                           Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
-                     ->  Hash (actual rows=10 loops=1)
-                           Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                           ->  Function Scan on _candidates candidates (actual rows=10 loops=1)
-               ->  Nested Loop (actual rows=1 loops=4)
-                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1 (actual rows=1 loops=4)
-                           Index Cond: (member = (item.id)::text)
-                           Heap Fetches: 4
-                     ->  Append (actual rows=1 loops=4)
-                           ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p (actual rows=1 loops=4)
-                                 Index Cond: ((obj = c1.role) AND (sub = ANY ((InitPlan 1).col1)) AND (act = 'read'::text))
-                                 Heap Fetches: 4
-                           ->  Subquery Scan on "*SELECT* 2" (never executed)
-                                 Filter: (c1.role = "*SELECT* 2"."?column?_2")
-                                 ->  Result (never executed)
-                                       One-Time Filter: false
-(38 rows)
+         ->  Hash Semi Join (actual rows=4 loops=1)
+               Hash Cond: (item.id = (candidates.v)::integer)
+               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                     Table: item
+                     Index: item_bm25_idx
+                     Segments:
+                       Included: 1
+                       Pruned: 0
+                     Heap Fetches: 4364
+                     Exec Method: NormalScanExecState
+                     Scores: true
+                     Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"exists":{"field":"id"}}]}}
+               ->  Hash (actual rows=10 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                     ->  Function Scan on _candidates candidates (actual rows=10 loops=1)
+(19 rows)
 
 reset pgcasbin.candidate_form;
--- Given the permitted items as an array, pg_search filters and ranks inside the index and reads
--- only k rows: the plan a rewrite starting from the rules could produce.
+-- The same plan as with the permitted items given as an array.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u01'))
