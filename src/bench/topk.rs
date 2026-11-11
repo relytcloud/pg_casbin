@@ -2,7 +2,8 @@
 //! btree-indexed score standing in for a vector or BM25 index, for users reading 50%, 10%, 1% and
 //! 0.1% of the items; `_srf` list few allowed items with pgcasbin.candidate_form = 'srf',
 //! `known_set` asks for items u01 or u1 may read, and `generic` runs a generic plan taking the user
-//! as a parameter.
+//! as a parameter. `bm25_` rank by a ParadeDB (pg_search) BM25 score, which pg_search computes inside
+//! its index only when LIMIT sits right above its scan; they need pg_search installed.
 
 use pgrx::prelude::*;
 
@@ -129,6 +130,85 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
 
         fn topk_generic_01pct_10k_items(b) {
             topk_generic(b, "u01");
+        }
+    }
+
+    /// `items` with 5 to 24 of 50 words each and a BM25 index; about 44% match `w7 w8`.
+    fn bm25_items() {
+        Spi::run(&format!(
+            "create extension if not exists pg_search cascade;
+             select pgcasbin.create_model($m${MODEL}$m$, 'topk');
+             select setseed(0.5);
+             create table item (id int primary key, folder int, body text);
+             insert into item select i, i % 100,
+               (select string_agg('w' || floor(random() * 50)::int, ' ')
+                from generate_series(1, 5 + i % 20))
+             from generate_series(1, 10000) i;
+             create index on item using paradedb (id, folder, body);
+             insert into pgcasbin.rule_topk__g2 (member, role) select id::text, 'f' || folder from item;
+             insert into pgcasbin.rule_topk__p (sub, obj, act)
+               select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
+               select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
+               select 'u1', 'f7', 'read' union all
+               select 'u01', i::text, 'read' from generate_series(1001, 1010) i;
+             analyze item;
+             analyze pgcasbin.rule_topk__p, pgcasbin.rule_topk__g2;
+             analyze pgcasbin._role_closure_topk__g, pgcasbin._role_closure_topk__g2;"
+        ))
+        .unwrap();
+    }
+
+    /// The 10 best matches of `w7 w8` that `user` may read; a generic plan takes the user as a
+    /// parameter.
+    fn bm25_topk(b: &mut Bencher, user: &str, generic: bool) {
+        bm25_items();
+        let (sub, types, args) = if generic {
+            Spi::run("set plan_cache_mode = force_generic_plan").unwrap();
+            (
+                "$1".to_owned(),
+                vec![PgOid::from(pg_sys::TEXTOID)],
+                vec![user.into()],
+            )
+        } else {
+            (format!("'{user}'"), vec![], vec![])
+        };
+        let stmt = prepare(
+            &format!(
+                "select id from item \
+                 where body ||| 'w7 w8' and pgcasbin.enforce(array[{sub}, item.id::text, 'read'], 'topk') \
+                 order by pdb.score(id) desc, id limit 10"
+            ),
+            &types,
+        );
+        b.iter(move || {
+            let n = Spi::connect(|client| client.select(&stmt, None, &args).map(|t| t.len()));
+            assert!(n.unwrap() > 0);
+        });
+    }
+
+    bench! {
+        fn bm25_topk_50pct_10k_items(b) {
+            bm25_topk(b, "u50", false);
+        }
+
+        fn bm25_topk_10pct_10k_items(b) {
+            bm25_topk(b, "u10", false);
+        }
+
+        fn bm25_topk_1pct_10k_items(b) {
+            bm25_topk(b, "u1", false);
+        }
+
+        fn bm25_topk_01pct_10k_items(b) {
+            bm25_topk(b, "u01", false);
+        }
+
+        fn bm25_topk_generic_50pct_10k_items(b) {
+            bm25_topk(b, "u50", true);
+        }
+
+        fn bm25_topk_generic_01pct_10k_items(b) {
+            bm25_topk(b, "u01", true);
         }
     }
 }

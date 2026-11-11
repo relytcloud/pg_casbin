@@ -5,6 +5,10 @@
 //!
 //!     cargo pgrx bench --group-name memory --postgresql-conf shared_buffers=4GB
 //!     cargo pgrx bench --group-name disk --postgresql-conf shared_buffers=8MB
+//!
+//! The `bm25_` benches need pg_search preloaded:
+//!
+//!     cargo pgrx bench pg17 topk --postgresql-conf shared_preload_libraries=pg_search
 
 /// Benches of 10 samples, each measured for 3 s after a 1 s warm-up.
 macro_rules! bench {
