@@ -1,6 +1,6 @@
 //! Top-k search over the items a user may read: 10000 items in 100 folders (g2), ranked by a
 //! btree-indexed score standing in for a vector or BM25 index, for users reading 50%, 10%, 1% and
-//! 0.1% of the items; `_srf` list few allowed items with pgcasbin.candidate_form = 'srf',
+//! 0.1% of the items, among 2000 other users reading 5 folders each; `_srf` list few allowed items with pgcasbin.candidate_form = 'srf',
 //! `known_set` asks for items u01 or u1 may read, and `generic` runs a generic plan taking the user
 //! as a parameter. `bm25_` rank by a ParadeDB (pg_search) BM25 score, which pg_search computes inside
 //! its index only when LIMIT sits right above its scan; they need pg_search installed.
@@ -38,6 +38,8 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
                select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
                select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
                select 'u1', 'f7', 'read' union all
+               select 'o' || u, 'f' || (u * 7 + j * 13) % 100, 'read'
+               from generate_series(1, 2000) u, generate_series(1, 5) j union all
                select 'u01', 'i' || i, 'read' from generate_series(1001, 1010) i;
              analyze item;
              analyze pgcasbin.rule_topk__p, pgcasbin.rule_topk__g2;
@@ -150,6 +152,8 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
                select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
                select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
                select 'u1', 'f7', 'read' union all
+               select 'o' || u, 'f' || (u * 7 + j * 13) % 100, 'read'
+               from generate_series(1, 2000) u, generate_series(1, 5) j union all
                select 'u01', i::text, 'read' from generate_series(1001, 1010) i;
              analyze item;
              analyze pgcasbin.rule_topk__p, pgcasbin.rule_topk__g2;
