@@ -73,6 +73,24 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'],
 order by pdb.score(id) desc, id
 limit 10;
 
+-- A generic plan, taking the user as a parameter, holds a copy for few items and one for many,
+-- and runs one: for u01 the first, ranking inside the index among the items listed.
+set plan_cache_mode = force_generic_plan;
+prepare search(text) as
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, item.id::text, 'read'], 'docs')
+order by pdb.score(id) desc, id
+limit 10;
+explain (analyze, costs off, timing off, summary off) execute search('u01');
+execute search('u50');
+execute search('u01');
+deallocate search;
+select u.sub, array(select id from item
+    where body ||| 'w7 w8' and id = any(array(select id from allowed where allowed.sub = u.sub))
+    order by pdb.score(id) desc, id limit 10) as expected
+from (values ('u50'), ('u01')) u(sub);
+reset plan_cache_mode;
+
 -- As written, the scan returns all 4364 matches, and a hash join keeps those the user may read.
 set pgcasbin.overfetch = 0;
 explain (analyze, costs off, timing off, summary off)

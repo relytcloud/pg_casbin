@@ -91,10 +91,18 @@ pub enum Listing {
     },
     /// `few` and `member` for two copies of the check's query, starting from the candidates or
     /// not, of which only one runs, decided when the query runs (see `gate` and `duplicate`).
-    Gate {
-        few: *mut pg_sys::Node,
-        member: *mut pg_sys::Node,
-    },
+    Gate(Gate),
+}
+
+/// Conditions for two copies of a query, of which only one runs (see `gate` and `duplicate`).
+#[derive(Clone, Copy)]
+pub struct Gate {
+    /// Whether few candidates can be allowed.
+    pub few: *mut pg_sys::Node,
+    /// Whether the field is a candidate.
+    pub member: *mut pg_sys::Node,
+    /// Whether the candidates are the values allowed and no others.
+    pub exact: bool,
 }
 
 /// A request field whose value the planner knows: one value, or one of a few.
@@ -273,7 +281,7 @@ pub unsafe fn filter(
         return top_level
             .then(|| gate(model, enforce_context, fields, field, &known, query, limit))
             .flatten()
-            .map(|(few, member)| Listing::Gate { few, member });
+            .map(Listing::Gate);
     }
     let queries = candidate_queries(model, enforce_context, field, &known)?;
     let candidates_query = &queries.list_query;
@@ -347,13 +355,9 @@ pub unsafe fn filter(
         .chain([type_oid])
         .collect_vec();
     let elements = fields.iter().copied().chain([column]).collect_vec();
-    // A nondeterministic collation may equate the key with values the check does not.
-    let collation = pg_sys::exprCollation(column);
-    let exact = queries.exact
-        && (collation == pg_sys::InvalidOid || pg_sys::get_collation_isdeterministic(collation));
     Some(Listing::Filter {
         condition: inline_expr(&filter_query, &types, &elements),
-        exact,
+        exact: queries.exact && is_deterministic(column),
     })
 }
 
@@ -368,7 +372,7 @@ unsafe fn gate(
     known: &[Option<Known>],
     query: *mut pg_sys::Query,
     limit: i64,
-) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
+) -> Option<Gate> {
     if !is_plain_select(query) {
         return None;
     }
@@ -394,10 +398,18 @@ unsafe fn gate(
         .chain([key_type])
         .collect_vec();
     let elements = fields.iter().copied().chain([key]).collect_vec();
-    Some((
-        inline_expr(&format!("SELECT {few_condition}"), &types, &elements),
-        inline_expr(&format!("SELECT {member_condition}"), &types, &elements),
-    ))
+    Some(Gate {
+        few: inline_expr(&format!("SELECT {few_condition}"), &types, &elements),
+        member: inline_expr(&format!("SELECT {member_condition}"), &types, &elements),
+        exact: queries.exact && is_deterministic(key),
+    })
+}
+
+/// Whether equality on `key` is that of the check: not by a nondeterministic collation, which may
+/// equate it with other values.
+unsafe fn is_deterministic(key: *mut pg_sys::Node) -> bool {
+    let collation = pg_sys::exprCollation(key);
+    collation == pg_sys::InvalidOid || pg_sys::get_collation_isdeterministic(collation)
 }
 
 /// Whether `query` is a plain SELECT: no aggregates, grouping, DISTINCT, window functions, set
@@ -548,13 +560,14 @@ impl UnionColumns {
 /// ```
 ///
 /// Only one copy returns rows, so this is `query`'s result; `few` is counted once (see `gate`),
-/// in g. `topk`, if given, stands in for the second copy (see `crate::topk::overfetch`).
+/// in g. With exact candidates, `member` stands for the decision of the inlined `check` in the
+/// first copy. `topk`, if given, stands in for the second copy (see `crate::topk::overfetch`).
 /// The planner turns `(select few from g)` into a one-time filter in each copy, plans each for
 /// itself and merges their ordered rows, reading only as many as its caller does.
 pub unsafe fn duplicate(
     query: *mut pg_sys::Query,
-    few: *mut pg_sys::Node,
-    member: *mut pg_sys::Node,
+    Gate { few, member, exact }: Gate,
+    check: *mut pg_sys::Node,
     topk: Option<*mut pg_sys::Query>,
 ) {
     let columns = UnionColumns::new(query);
@@ -596,11 +609,48 @@ pub unsafe fn duplicate(
         pg_sys::makeBoolExpr(pg_sys::BoolExprType::NOT_EXPR, args.into_pg(), -1)
             .cast::<pg_sys::Node>()
     };
+    let c_columns = (1..=columns.outputs.len())
+        .map(|column| format!("c{column}"))
+        .join(", ");
     for (rte, drive) in branches.into_iter().zip([true, false]) {
-        let copy = match topk {
-            Some(topk) if !drive => topk,
+        // With exact candidates, the first copy keeps the check's conditions on its rows, not its
+        // decision; those that hold or not for all rows go around it with the gate, off the scan.
+        let exact_check = (drive && exact && is_node(check, NodeTag::T_BoolExpr))
+            .then(|| check.cast::<pg_sys::BoolExpr>());
+        let mut around = vec![];
+        let copy = match (exact_check, topk) {
+            (Some(check), _) => {
+                let conditions = (*check).args;
+                let mut all: Vec<_> = PgList::<pg_sys::Node>::from_pg(conditions)
+                    .iter_ptr()
+                    .collect();
+                all.pop();
+                let (on_rows, once): (Vec<_>, Vec<_>) = all
+                    .into_iter()
+                    .partition(|&condition| pg_sys::contain_var_clause(condition));
+                (*check).args = on_rows
+                    .into_iter()
+                    .chain([pg_sys::makeBoolConst(true, false)])
+                    .fold(null_mut(), |list, condition| {
+                        pg_sys::lappend(list, condition.cast())
+                    });
+                let copy = columns.copy(query);
+                (*check).args = conditions;
+                around = once
+                    .into_iter()
+                    .map(|condition| {
+                        let condition = pg_sys::copyObjectImpl(condition.cast()).cast();
+                        pg_sys::IncrementVarSublevelsUp(condition, 2, 0);
+                        condition
+                    })
+                    .collect();
+                copy
+            }
+            (None, Some(topk)) if !drive => topk,
             _ => columns.copy(query),
         };
+        // The copy sits this many levels below where `query` was.
+        let level = if exact_check.is_some() { 3 } else { 2 };
         let jointree = (*copy).jointree;
         let quals = (*jointree).quals.cast::<pg_sys::Node>();
         let conditions = quals.as_ref().map(|_| quals).into_iter();
@@ -610,21 +660,39 @@ pub unsafe fn duplicate(
         }
         // Both hold the inlined check's subqueries.
         (*copy).hasSubLinks = true;
-        // The copy sits two levels below where `query` was.
-        pg_sys::IncrementVarSublevelsUp(copy.cast(), 2, 1);
+        pg_sys::IncrementVarSublevelsUp(copy.cast(), level, 1);
         if drive {
-            lazy_candidates(member, pg_sys::copyObjectImpl(g_few.cast()).cast());
+            let few = pg_sys::copyObjectImpl(g_few.cast()).cast();
+            pg_sys::IncrementVarSublevelsUp(few, level - 2, 0);
+            lazy_candidates(member, few);
         }
+        let gated = if exact_check.is_some() {
+            let gated = crate::rewrite::parse_query(
+                &format!("SELECT {c_columns} FROM (SELECT {branch}) rows"),
+                &[],
+            );
+            (*PgList::<pg_sys::RangeTblEntry>::from_pg((*gated).rtable)
+                .get_ptr(0)
+                .expect("the copy"))
+            .subquery = copy;
+            (*gated).hasSubLinks = true;
+            gated
+        } else {
+            copy
+        };
+        let jointree = (*gated).jointree;
         let quals = (*jointree).quals.cast::<pg_sys::Node>();
         let gate = pg_sys::copyObjectImpl(g_few.cast()).cast();
-        (*jointree).quals =
-            crate::rewrite::make_and(quals.as_ref().map(|_| quals).into_iter().chain([if drive {
-                gate
-            } else {
-                not(gate)
-            }]))
-            .cast();
-        (*rte).subquery = copy;
+        (*jointree).quals = crate::rewrite::make_and(
+            quals
+                .as_ref()
+                .map(|_| quals)
+                .into_iter()
+                .chain(around)
+                .chain([if drive { gate } else { not(gate) }]),
+        )
+        .cast();
+        (*rte).subquery = gated;
     }
     (*new).canSetTag = (*query).canSetTag;
     (*new).queryId = (*query).queryId;

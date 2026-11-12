@@ -5,6 +5,7 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
+use crate::candidates::Gate;
 use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
 use itertools::Itertools;
@@ -140,9 +141,9 @@ struct Rewrite {
     copyable: bool,
     /// The FROM subqueries of this query.
     from_subqueries: Vec<*mut pg_sys::Node>,
-    /// Conditions for copies of this query to replace it by once it is rewritten (see
-    /// `candidates::duplicate`).
-    gate: Option<(*mut pg_sys::Node, *mut pg_sys::Node)>,
+    /// Conditions for copies of this query to replace it by once it is rewritten, and the inlined
+    /// call they are for (see `candidates::duplicate`).
+    gate: Option<(Gate, *mut pg_sys::Node)>,
     /// Whether to check the best rows first where this query is a top-k (see `topk::overfetch`).
     topk: bool,
     /// The inlined top-level call, if it is the only one and lists no candidates.
@@ -189,7 +190,7 @@ unsafe fn rewrite_query(
         .check
         .and_then(|check| crate::topk::overfetch(query, check, rewrite.gate.is_some()));
     match (rewrite.gate, topk) {
-        (Some((few, member)), topk) => crate::candidates::duplicate(query, few, member, topk),
+        (Some((gate, check)), topk) => crate::candidates::duplicate(query, gate, check, topk),
         (None, Some(topk)) => *query = *topk,
         (None, None) => {}
     }
@@ -219,14 +220,18 @@ unsafe extern "C-unwind" fn mutate(
             let top_level =
                 rewrite.copyable && rewrite.gate.is_none() && rewrite.top_level.contains(&node);
             let mut listed = false;
+            let mut gate = None;
             rewrite_enforce(
                 node.cast(),
                 &rewrite.queries,
                 top_level,
-                &mut rewrite.gate,
+                &mut gate,
                 &mut listed,
             )
             .inspect(|&check| {
+                if let Some(gate) = gate {
+                    rewrite.gate = Some((gate, check));
+                }
                 if rewrite.topk && rewrite.copyable && rewrite.top_level == [node] && !listed {
                     rewrite.check = Some(check);
                 }
@@ -424,7 +429,7 @@ unsafe fn rewrite_enforce(
     call: *mut pg_sys::FuncExpr,
     queries: &[*mut pg_sys::Query],
     top_level: bool,
-    gate: &mut Option<(*mut pg_sys::Node, *mut pg_sys::Node)>,
+    gate: &mut Option<Gate>,
     listed: &mut bool,
 ) -> Option<*mut pg_sys::Node> {
     let Inlinable {
@@ -459,8 +464,8 @@ unsafe fn rewrite_enforce(
                 *listed = true;
                 (Some(condition), exact)
             }
-            Some(crate::candidates::Listing::Gate { few, member }) => {
-                *gate = Some((few, member));
+            Some(crate::candidates::Listing::Gate(listing)) => {
+                *gate = Some(listing);
                 (None, false)
             }
             None => (None, false),
