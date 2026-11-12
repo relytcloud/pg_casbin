@@ -14,7 +14,6 @@ use pgrx::prelude::*;
 
 #[cfg(feature = "pg_bench")]
 mod bench;
-mod candidates;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential_test;
@@ -23,7 +22,6 @@ mod model;
 mod pg;
 mod rewrite;
 mod roles;
-mod topk;
 mod upgrade;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -34,12 +32,9 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     model::register_gucs();
-    candidates::register_gucs();
-    topk::register_gucs();
     roles::register_gucs();
     model::register_relcache_callback();
-    rewrite::register_syscache_callback();
-    rewrite::register_planner_hook();
+    rewrite::init();
 }
 
 /// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.

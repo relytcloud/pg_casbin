@@ -4,9 +4,9 @@
 //! them are allowed. An index that ranks only directly under a LIMIT, such as a BM25 index, then
 //! ranks and reads those rows alone.
 
-use crate::candidates::{UnionColumns, is_plain_select, typed_null};
+use super::copies::{UnionColumns, is_plain_select, typed_null};
+use super::{make_and, parse_query};
 use crate::pg::is_node;
-use crate::rewrite::{make_and, parse_query};
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PgList};
@@ -19,7 +19,7 @@ static OVERFETCH: GucSetting<i32> = GucSetting::<i32>::new(10);
 /// Rounds before falling back to the query as written.
 const ROUNDS: u32 = 2;
 
-pub fn register_gucs() {
+pub(super) fn register_gucs() {
     GucRegistry::define_int_guc(
         c"pgcasbin.overfetch",
         c"Best rows a top-k query checks first, as a multiple of its LIMIT.",
@@ -32,12 +32,12 @@ pub fn register_gucs() {
     );
 }
 
-pub fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     OVERFETCH.get() > 0
 }
 
 /// Whether `plan` sorts more rows than the last round would check, to return the first few.
-pub unsafe fn sorts_all_for_limit(plan: *mut pg_sys::Plan) -> bool {
+pub(super) unsafe fn sorts_all_for_limit(plan: *mut pg_sys::Plan) -> bool {
     let Some(node) = plan.as_ref() else {
         return false;
     };
@@ -183,7 +183,7 @@ unsafe extern "C-unwind" fn read_columns(
 /// A round with k + o allowed rows holds the first k + o of all, as it read the best rows; only
 /// the first round to have them, or else `query`, returns rows. `as_branch` also returns the
 /// hidden sort keys, as a copy of `duplicate` does. None if `query` is not of that shape.
-pub unsafe fn overfetch(
+pub(super) unsafe fn overfetch(
     query: *mut pg_sys::Query,
     check: *mut pg_sys::Node,
     as_branch: bool,

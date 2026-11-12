@@ -8,9 +8,7 @@ use crate::roles::ClosureRows;
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
-use pgrx::{FromDatum, Internal, JsonB, PgList};
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
-use std::borrow::Cow;
 use std::fmt;
 use std::hash::Hash;
 use std::ops::{BitAnd, BitOr, Not};
@@ -69,110 +67,6 @@ fn enforce(
         })?;
         c.enforce(enforce_context, &fields)
     })
-}
-
-/// ```sql
-/// pgcasbin._candidates(
-///   model text, context text[], field int, request jsonb, valid_for text, estimate bigint
-/// ) returns setof text
-/// ```
-///
-/// The values that request field `field` (from 0) may take to be allowed in enforce context
-/// `context` (`[context, r, p, e, m]` as enforce takes them), listed from the rules (see
-/// `compile_candidates_query`), given the other fields in `request`: a string for a value, an array
-/// for one of a few values. With `valid_for` other than 'text', only those a value of that type
-/// is written as.
-/// Inlined enforce reads it when pgcasbin.candidate_form is 'srf'. The planner expects `estimate`
-/// rows, the count when the query was planned.
-#[pg_extern(stable, parallel_safe, name = "_candidates", support = candidates_support)]
-fn candidates(
-    model: &str,
-    context: Vec<String>,
-    field: i32,
-    request: JsonB,
-    valid_for: &str,
-    estimate: i64,
-) -> Result<SetOfIterator<'static, String>, crate::Error> {
-    let _ = estimate;
-    let known = crate::candidates::request_from_json(request);
-    let values = crate::pg::privileged(|| {
-        let c =
-            Model::cached(model)?.ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        let names: Vec<&str> = context.iter().map(String::as_str).collect();
-        let [context, r, p, e, m] = names[..] else {
-            panic!("context lists context, r, p, e and m");
-        };
-        let enforce_context = c.context(context, [r, p, e, m])?;
-        let field = usize::try_from(field).expect("a field index");
-        let queries = crate::candidates::candidate_queries(&c, enforce_context, field, &known)
-            .expect("enforce lists only fields it can list");
-        let candidates_query = queries.list_query.as_str();
-        let candidates_query = if valid_for == "text" {
-            Cow::Borrowed(candidates_query)
-        } else {
-            Cow::Owned(format!(
-                "SELECT v FROM ({key_candidates_query}) candidates",
-                key_candidates_query =
-                    crate::candidates::key_candidates_query(candidates_query, valid_for)
-            ))
-        };
-        Spi::connect(|client| {
-            let args: Vec<DatumWithOid> = known
-                .iter()
-                .map(|k| match k {
-                    Some(crate::candidates::Known::Value(v)) => Some(v.as_str()).into(),
-                    _ => None::<&str>.into(),
-                })
-                .collect();
-            client
-                .select(&*candidates_query, None, &args)?
-                .map(|row| row.get::<String>(1))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(crate::Error::from)
-    })?;
-    Ok(SetOfIterator::new(values.into_iter().flatten()))
-}
-
-/// Planner support for pgcasbin._candidates: its rows are its constant `estimate` argument.
-#[pg_extern(immutable, parallel_safe, name = "_candidates_support")]
-fn candidates_support(request: Internal) -> Internal {
-    // SAFETY: Postgres passes a planner support request node.
-    let handled = unsafe {
-        request
-            .unwrap()
-            .and_then(|d| set_candidate_rows(d.cast_mut_ptr()))
-    };
-    // A null pointer, not SQL NULL, tells Postgres the request is not handled.
-    Internal::from(Some(pg_sys::Datum::from(
-        handled.unwrap_or(std::ptr::null_mut()),
-    )))
-}
-
-/// The arguments of pgcasbin._candidates(), by position.
-#[derive(Clone, Copy)]
-enum CandidatesArg {
-    Estimate = 5,
-}
-
-/// Sets the rows of a SupportRequestRows for a pgcasbin._candidates call to its constant
-/// `estimate` argument; returns the request if it did.
-unsafe fn set_candidate_rows(node: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
-    if (*node).type_ != pg_sys::NodeTag::T_SupportRequestRows {
-        return None;
-    }
-    let request = node.cast::<pg_sys::SupportRequestRows>();
-    let call = (*request).node;
-    if (*call).type_ != pg_sys::NodeTag::T_FuncExpr {
-        return None;
-    }
-    let args = PgList::<pg_sys::Node>::from_pg((*call.cast::<pg_sys::FuncExpr>()).args);
-    let estimate = args
-        .get_ptr(CandidatesArg::Estimate as usize)
-        .filter(|a| (**a).type_ == pg_sys::NodeTag::T_Const)?
-        .cast::<pg_sys::Const>();
-    (*request).rows = i64::from_datum((*estimate).constvalue, (*estimate).constisnull)? as f64;
-    Some(node)
 }
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
