@@ -6,7 +6,7 @@
 //!     cargo pgrx bench --group-name memory --postgresql-conf shared_buffers=4GB
 //!     cargo pgrx bench --group-name disk --postgresql-conf shared_buffers=8MB
 //!
-//! The `bm25_` benches need pg_search preloaded:
+//! The `bm25_` benches need pg_search preloaded, and the `vector_` ones pgvector installed:
 //!
 //!     cargo pgrx bench pg17 topk --postgresql-conf shared_preload_libraries=pg_search
 

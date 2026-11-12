@@ -4,6 +4,8 @@
 //! `known_set` asks for items u01 or u1 may read, and `generic` runs a generic plan taking the user
 //! as a parameter. `bm25_` rank by a ParadeDB (pg_search) BM25 score, which pg_search computes inside
 //! its index only when LIMIT sits right above its scan; they need pg_search installed.
+//! `vector_` rank by distance to a vector with a pgvector HNSW index, which reads rows in distance
+//! order; pgvecto.rs returns no rows after 255 index scans in a transaction, so it is not benched.
 
 use pgrx::prelude::*;
 
@@ -213,6 +215,90 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
 
         fn bm25_topk_generic_01pct_10k_items(b) {
             bm25_topk(b, "u01", true);
+        }
+    }
+
+    /// `items` with a random vector each and a pgvector HNSW index, which keeps reading until the
+    /// query has its rows.
+    fn vector_items() {
+        Spi::run(&format!(
+            "create extension if not exists vector;
+             set local hnsw.iterative_scan = relaxed_order;
+             select pgcasbin.create_model($m${MODEL}$m$, 'topk');
+             select setseed(0.5);
+             create table item (id text primary key, folder int, emb public.vector(8));
+             insert into item select 'i' || i, i % 100,
+               array(select random() from generate_series(1, 8) where i > 0)::real[]::public.vector
+             from generate_series(1, 10000) i;
+             create index on item using hnsw (emb public.vector_l2_ops);
+             insert into pgcasbin.rule_topk__g2 (member, role) select id, 'f' || folder from item;
+             insert into pgcasbin.rule_topk__p (sub, obj, act)
+               select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
+               select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
+               select 'u1', 'f7', 'read' union all
+               select 'o' || u, 'f' || (u * 7 + j * 13) % 100, 'read'
+               from generate_series(1, 2000) u, generate_series(1, 5) j union all
+               select 'u01', 'i' || i, 'read' from generate_series(1001, 1010) i;
+             analyze item;
+             analyze pgcasbin.rule_topk__p, pgcasbin.rule_topk__g2;
+             analyze pgcasbin._role_closure_topk__g, pgcasbin._role_closure_topk__g2;"
+        ))
+        .unwrap();
+    }
+
+    /// The 10 items nearest to a vector that `user` may read; a generic plan takes the user as a
+    /// parameter.
+    fn vector_topk(b: &mut Bencher, user: &str, generic: bool) {
+        vector_items();
+        let (sub, types, args) = if generic {
+            Spi::run("set plan_cache_mode = force_generic_plan").unwrap();
+            (
+                "$1".to_owned(),
+                vec![PgOid::from(pg_sys::TEXTOID)],
+                vec![user.into()],
+            )
+        } else {
+            (format!("'{user}'"), vec![], vec![])
+        };
+        let stmt = prepare(
+            &format!(
+                "select id from item \
+                 where pgcasbin.enforce(array[{sub}, item.id, 'read'], 'topk') \
+                 order by emb operator(public.<->) \
+                   '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::public.vector \
+                 limit 10"
+            ),
+            &types,
+        );
+        b.iter(move || {
+            let n = Spi::connect(|client| client.select(&stmt, None, &args).map(|t| t.len()));
+            assert_eq!(n.unwrap(), 10);
+        });
+    }
+
+    bench! {
+        fn vector_topk_50pct_10k_items(b) {
+            vector_topk(b, "u50", false);
+        }
+
+        fn vector_topk_10pct_10k_items(b) {
+            vector_topk(b, "u10", false);
+        }
+
+        fn vector_topk_1pct_10k_items(b) {
+            vector_topk(b, "u1", false);
+        }
+
+        fn vector_topk_01pct_10k_items(b) {
+            vector_topk(b, "u01", false);
+        }
+
+        fn vector_topk_generic_50pct_10k_items(b) {
+            vector_topk(b, "u50", true);
+        }
+
+        fn vector_topk_generic_01pct_10k_items(b) {
+            vector_topk(b, "u01", true);
         }
     }
 }
