@@ -10,7 +10,7 @@ use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 
 /// How to bring a role definition's derived rows up to date after a statement.
-pub enum IvmMode {
+pub(super) enum IvmMode {
     /// Recompute the rows the changed links can affect.
     Update,
     /// Recompute all rows.
@@ -22,12 +22,12 @@ const NODE_LOCK_LIMIT: i64 = 10_000;
 
 impl Model {
     /// `pgcasbin._role_node_{name}__{gtype}`, the lockable nodes of one role definition.
-    pub fn node_table(&self, gtype: Key<'g'>) -> super::DerivedTable<'_> {
+    pub(super) fn node_table(&self, gtype: Key<'g'>) -> super::DerivedTable<'_> {
         super::DerivedTable::Node(self, gtype)
     }
 
     /// Creates the node table of role definition `gtype`.
-    pub fn create_node_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_node_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
         let dom_def = if self.has_domain(gtype) {
             "dom text NOT NULL,"
         } else {
@@ -151,7 +151,7 @@ impl Model {
 /// only concurrent updates of the same nodes in the same domain run in turn; returns whether to
 /// update or rebuild. Large or whole-definition changes lock the closure table instead, and with a
 /// fixed snapshot a busy lock raises a serialization failure, as waiting would not help.
-pub fn lock_update(
+pub(super) fn lock_update(
     client: &mut SpiClient,
     model: &Model,
     gtype: Key<'g'>,

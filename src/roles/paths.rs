@@ -21,7 +21,7 @@ impl Model {
     }
 
     /// Creates the path table of tree `gtype`. A path holding its node twice is a cycle.
-    pub fn create_path_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_path_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
         let (dom_def, key) = if self.has_domain(gtype) {
             ("dom text NOT NULL,", "member, dom")
         } else {
@@ -45,7 +45,7 @@ impl Model {
     /// Updates the paths of tree `gtype` after a statement changed links (`new_rows` those it
     /// added): the changed nodes and those below them are walked top-down from their roles' paths.
     /// A link closing a cycle gives its member a path holding it twice, which the table rejects.
-    pub fn path_update_stmt(
+    fn path_update_stmt(
         &self,
         gtype: Key<'g'>,
         transition_tables: &[&str],
@@ -124,7 +124,7 @@ impl Model {
     /// Adds the rows of the values `values_query` selects, in domain '', unless they have one;
     /// existing ones are locked against a concurrent delete, in value order, as the delete locks
     /// them (see `Model::closure_reflexive_insert_stmt`).
-    pub fn path_reflexive_insert_stmt(&self, gtype: Key<'g'>, values_query: &str) -> String {
+    pub(super) fn path_reflexive_insert_stmt(&self, gtype: Key<'g'>, values_query: &str) -> String {
         let (columns, values) = self.path_row(gtype, "v", "''", "ARRAY[v]");
         format!(
             "INSERT INTO {table} AS r ({columns})
@@ -138,7 +138,11 @@ impl Model {
     /// Statements that lock and then drop the rows in domain '' of the values `values_query`
     /// selects that no rule holds in a reflexive column any more and that are no nodes there (see
     /// `Model::closure_reflexive_delete_stmts`).
-    pub fn path_reflexive_delete_stmts(&self, gtype: Key<'g'>, values_query: &str) -> [String; 2] {
+    pub(super) fn path_reflexive_delete_stmts(
+        &self,
+        gtype: Key<'g'>,
+        values_query: &str,
+    ) -> [String; 2] {
         let table = self.path_table(gtype);
         let rows_where_clause = format!(
             "{dom} = '' AND r.member <> '' AND r.member IN ({values_query})",
@@ -158,7 +162,7 @@ impl Model {
 
     /// Statements that recompute every path of tree `gtype`, from its roots down, and the rows of
     /// the values of its reflexive columns.
-    pub fn path_rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
+    pub(super) fn path_rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
         let table = self.path_table(gtype);
         let links = self.rule_table(gtype);
         let link_dom = self.dom_column(gtype, "l");
@@ -263,7 +267,7 @@ impl Model {
     /// The `changed_links`, `changed` and `affected` CTEs of a path update, the latter two as
     /// (member, dom): the members of the links a statement changed, their roles that get their
     /// first row or lose their last one, and the nodes below them, whose paths hold them.
-    pub fn path_affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
+    pub(super) fn path_affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
         let table = self.path_table(gtype);
         let path_dom = self.dom_column(gtype, "p");
         // The links below a node find the nodes below it by role, with leafy those that have a
@@ -309,7 +313,7 @@ impl Model {
 
     /// Whether member $1 reaches role $2 through tree `gtype` in domain $3 or $4, by at least one
     /// link: in its own path, or with leafy, through its link to a role, in that role's path.
-    pub fn path_has_link_query(&self, gtype: Key<'g'>) -> String {
+    pub(super) fn path_has_link_query(&self, gtype: Key<'g'>) -> String {
         let table = self.path_table(gtype);
         let path_dom = self.dom_column(gtype, "p");
         let own = format!(
@@ -334,7 +338,7 @@ impl Model {
     /// `closure_rows` of deep tree `gtype`, from the paths `alias`: a role of a member is in its
     /// path, or with leafy, in the path of an anchor `{alias}_a` of it, within the hierarchy limit.
     /// A value is its own role in every domain, as the closure's depth-0 rows.
-    pub fn path_rows(
+    pub(super) fn path_rows(
         &self,
         gtype: Key<'g'>,
         alias: &str,
@@ -374,7 +378,7 @@ impl Model {
             format!("{alias}.path")
         };
         ClosureRows {
-            from: if leafy {
+            from_clause: if leafy {
                 format!(
                     "{anchors} {anchor}, {paths} {alias}",
                     anchors = self.anchor_subquery(gtype)
@@ -382,7 +386,7 @@ impl Model {
             } else {
                 format!("{paths} {alias}")
             },
-            conditions: if conditions.is_empty() {
+            where_clause: if conditions.is_empty() {
                 "true".to_owned()
             } else {
                 format!("({conditions})", conditions = conditions.join(" and "))
@@ -398,16 +402,14 @@ impl Model {
 }
 
 /// Updates the paths of deep tree `gtype` for the links a statement changed.
-pub fn update(
+pub(super) fn update(
     client: &mut SpiClient,
     model: &Model,
     gtype: Key<'g'>,
     changes: Changes,
 ) -> Result<(), Error> {
     let tables = changes.tables;
-    let update = model.ivm_plan(client, IvmStmt::Update, gtype, tables, &[], || {
+    model.run_ivm_stmt(client, IvmStmt::Update, gtype, tables, || {
         model.path_update_stmt(gtype, tables, changes.new_rows)
-    })?;
-    client.update(&*update, None, &[])?;
-    Ok(())
+    })
 }

@@ -18,11 +18,12 @@ use pgrx::prelude::*;
     note = "remove in 1.0.0 with upgrades from before 0.4.0"
 )]
 fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
-    let c = Model::cached(model)?.ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
+    let compiled =
+        Model::cached(model)?.ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
     Spi::connect_mut(|client| -> Result<(), crate::Error> {
-        for ptype in c.ptypes() {
-            let rule_table = c.rule_table(ptype).to_string();
-            let field_columns = c.field_columns(ptype);
+        for ptype in compiled.ptypes() {
+            let rule_table = compiled.rule_table(ptype).to_string();
+            let field_columns = compiled.field_columns(ptype);
             client.update(
                 &format!("ALTER TABLE {EXTSCHEMA}.rule_{model} DETACH PARTITION {rule_table}"),
                 None,
@@ -64,7 +65,7 @@ fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
                 .into_iter()
                 .try_for_each(|stmt| client.update(stmt, None, &[]).map(drop))?;
             rebuilt
-                .chain(c.create_trigger_stmt_iter(ptype))
+                .chain(compiled.create_trigger_stmt_iter(ptype))
                 .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
             // Indexes left after the constraints, all suggested by 0.3.0.
             let drop_index_stmt = client
@@ -90,7 +91,7 @@ fn migrate_rule_tables_0_3_to_0_4(model: &str) -> Result<(), crate::Error> {
                     &raw mut pg_sys::CurrentExtensionObject,
                 ),
                 (false, pg_sys::InvalidOid),
-                || client.update(&c.create_view_stmt(), None, &[]),
+                || client.update(&compiled.create_view_stmt(), None, &[]),
             )
         }?;
         Ok(())

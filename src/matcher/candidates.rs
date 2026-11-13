@@ -1,0 +1,244 @@
+//! Candidates of a request field, listed from the rules by a matcher's disjunctive normal form:
+//! each disjunct names the values it allows the field, or allows any.
+
+use super::{Bound, Deparse, Error, Operand, equality, parse};
+use crate::model::{Effect, Field, Key, Matcher, Model};
+use itertools::Itertools;
+use rhai::Expr;
+
+/// The most disjuncts a matcher's candidates are listed from.
+const MAX_DISJUNCTS: usize = 16;
+
+/// What `Model::compile_candidates_query` lists.
+#[derive(Clone)]
+pub struct CandidateQueries {
+    /// `select v from ...`: the candidates, a superset of the values allowed unless
+    /// `open_condition`.
+    pub list_query: String,
+    /// A condition that holds when values not in `list_query` may be allowed.
+    pub open_condition: Option<String>,
+    /// Whether `list_query` lists the values allowed and no others.
+    pub exact: bool,
+}
+
+/// A disjunct of a matcher's disjunctive normal form, as conditions on a rule row `p`.
+#[derive(Clone, Default)]
+struct Disjunct {
+    /// The value it allows the listed field, if it names one; otherwise any.
+    value: Option<Value>,
+    terms: Vec<String>,
+    /// Whether it may hold where the matcher does not.
+    lossy: bool,
+}
+
+/// A value of the listed field: `sql` over `p` and the closure rows of `from_clause`, if any,
+/// which `where_clause` selects.
+#[derive(Clone)]
+struct Value {
+    sql: String,
+    from_clause: Option<String>,
+    where_clause: Option<String>,
+}
+
+impl Disjunct {
+    /// Both `self` and `other`: the value of either, as the other only narrows it.
+    fn and(&self, other: &Disjunct) -> Disjunct {
+        Disjunct {
+            value: self.value.clone().or_else(|| other.value.clone()),
+            terms: self.terms.iter().chain(&other.terms).cloned().collect(),
+            lossy: self.lossy || other.lossy || (self.value.is_some() && other.value.is_some()),
+        }
+    }
+}
+
+impl Bound<'_> {
+    /// The disjunctive normal form of `e` for a rule row `p`: each disjunct names the values of
+    /// request field `field` it allows, or allows any. Terms reading the field in other ways are
+    /// taken as true, so a disjunct may be lossy. None if there are more than MAX_DISJUNCTS.
+    fn disjuncts(&self, e: &Expr, field: usize) -> Result<Option<Vec<Disjunct>>, Error> {
+        if !self.reads(e, field) {
+            return Ok(Some(vec![Disjunct {
+                terms: vec![e.deparse(self)?.into_bool()?],
+                ..Disjunct::default()
+            }]));
+        }
+        // Each step gives up (None) once there are too many, skipping the remaining terms.
+        let step = |acc: Option<Vec<Disjunct>>,
+                    x: &Expr,
+                    combine: fn(Vec<Disjunct>, Vec<Disjunct>) -> Vec<Disjunct>| {
+            let Some(acc) = acc else {
+                return Ok(None);
+            };
+            let disjuncts = self.disjuncts(x, field)?.map(|next| combine(acc, next));
+            Ok::<_, Error>(disjuncts.filter(|disjuncts| disjuncts.len() <= MAX_DISJUNCTS))
+        };
+        let disjuncts = match e {
+            Expr::And(terms, _) => {
+                terms
+                    .iter()
+                    .try_fold(Some(vec![Disjunct::default()]), |acc, x| {
+                        step(acc, x, |acc, next| {
+                            acc.iter()
+                                .cartesian_product(&next)
+                                .map(|(a, b)| a.and(b))
+                                .collect()
+                        })
+                    })?
+            }
+            Expr::Or(terms, _) => terms.iter().try_fold(Some(vec![]), |acc, x| {
+                step(acc, x, |acc, next| acc.into_iter().chain(next).collect())
+            })?,
+            _ => Some(self.atom_disjuncts(e, field)?),
+        };
+        Ok(disjuncts.filter(|disjuncts| disjuncts.len() <= MAX_DISJUNCTS))
+    }
+
+    /// `disjuncts` of an atom, a term that is no `&&` or `||`, reading request field `field`.
+    fn atom_disjuncts(&self, e: &Expr, field: usize) -> Result<Vec<Disjunct>, Error> {
+        let listed =
+            |sql: String, from_clause: Option<String>, where_clause: Option<String>| Disjunct {
+                value: Some(Value {
+                    sql,
+                    from_clause,
+                    where_clause,
+                }),
+                ..Disjunct::default()
+            };
+        if let Some((call, g, i, j)) = self.role_join(e)
+            && i == field
+        {
+            // Its other arguments must not read the field, which is NULL here.
+            let arg = usize::from(self.resolve(&call.args[0]) != Some(Operand::R(field)));
+            if !call
+                .args
+                .iter()
+                .enumerate()
+                .any(|(k, a)| k != arg && self.reads(a, field))
+            {
+                let rows = self.closure_rows(call, g, "c", Some(arg))?;
+                let value = if arg == 0 { rows.member } else { rows.role };
+                // The closure holds reflexive rows for the rule fields of top-level calls only.
+                let reflexive = self
+                    .p
+                    .is_some_and(|p| self.model.reflexive_columns(g).contains(&(p, j)));
+                let through_closure =
+                    listed(value, Some(rows.from_clause), Some(rows.where_clause));
+                let itself = (!reflexive).then(|| listed(format!("p.v{j}"), None, None));
+                return Ok(std::iter::once(through_closure).chain(itself).collect());
+            }
+        } else if let Some((left, right)) = equality(e)
+            && let (Some(Operand::R(i)), Some(o @ Operand::P(_)))
+            | (Some(o @ Operand::P(_)), Some(Operand::R(i))) =
+                (self.resolve(left), self.resolve(right))
+            && i == field
+        {
+            return Ok(vec![listed(o.deparse(self)?.sql, None, None)]);
+        } else if let Expr::FnCall(call, _) = e
+            && call.name == "keyMatch"
+            && call.op_token.is_none()
+            && let [key, pattern] = &call.args[..]
+            && self.resolve(key) == Some(Operand::R(field))
+            && let Some(o @ Operand::P(_)) = self.resolve(pattern)
+        {
+            // A pattern without `*` names its key; one with may match any.
+            let pattern_sql = o.deparse(self)?.sql;
+            let (exact, wildcard) = (
+                format!("strpos({pattern_sql}, '*') = 0"),
+                format!("strpos({pattern_sql}, '*') > 0"),
+            );
+            return Ok(vec![
+                listed(pattern_sql, None, Some(exact)),
+                Disjunct {
+                    terms: vec![wildcard],
+                    ..Disjunct::default()
+                },
+            ]);
+        }
+        Ok(vec![Disjunct {
+            lossy: true,
+            ..Disjunct::default()
+        }])
+    }
+}
+
+impl Model {
+    /// The values of request field `field` that matcher `m` with `effect` may allow over the rules
+    /// of policy definition `rules`, given the other request fields as $1..$n: a superset of those
+    /// `compile_decision_query` allows unless `open_condition` holds. None if the rules cannot name
+    /// them.
+    pub(crate) fn compile_candidates_query(
+        &self,
+        m: &Matcher,
+        effect: Effect,
+        rules: Option<Key<'p'>>,
+        field: usize,
+    ) -> Result<Option<CandidateQueries>, Error> {
+        let Some(p) = rules.filter(|_| effect != Effect::DenyOverride) else {
+            return Ok(None);
+        };
+        let bound = Bound {
+            model: self,
+            r: m.r,
+            p: m.p,
+        };
+        let Some(disjuncts) = bound.disjuncts(&*parse(&m.expr)?, field)? else {
+            return Ok(None);
+        };
+        let (listed, open): (Vec<Disjunct>, Vec<Disjunct>) =
+            disjuncts.into_iter().partition(|a| a.value.is_some());
+        if listed.is_empty() || open.iter().any(|a| a.terms.is_empty()) {
+            return Ok(None);
+        }
+        let allow_condition = self.policies[p]
+            .iter()
+            .position(|f| matches!(f, Field::Eft))
+            .map_or_else(String::new, |eft| format!("p.v{eft} = 'allow' and "));
+        let from = self.rules_from_item(rules);
+        fn where_clause(mut terms: impl Iterator<Item = impl std::fmt::Display>) -> String {
+            let conditions = terms.join(" and ");
+            if conditions.is_empty() {
+                "true".into()
+            } else {
+                conditions
+            }
+        }
+        // The list is read when it is short, or up to a limit to learn whether it is: closure
+        // rows are looked up per rule, which OFFSET 0 keeps the planner to, rather than joined.
+        let list_query = listed
+            .iter()
+            .map(|a| {
+                let v = a.value.as_ref().expect("a listed disjunct");
+                match &v.from_clause {
+                    Some(closure_rows) => format!(
+                        "select listed.v from {from} cross join lateral (select {value} as v \
+                         from {closure_rows} where {closure_conditions} offset 0) listed \
+                         where {allow_condition}{conditions}",
+                        value = v.sql,
+                        closure_conditions = where_clause(v.where_clause.iter()),
+                        conditions = where_clause(a.terms.iter())
+                    ),
+                    None => format!(
+                        "select {value} from {from} where {allow_condition}{conditions}",
+                        value = v.sql,
+                        conditions = where_clause(v.where_clause.iter().chain(&a.terms))
+                    ),
+                }
+            })
+            .join(" union all ");
+        let open_condition = (!open.is_empty()).then(|| {
+            format!(
+                "exists (select 1 from {from} where {allow_condition}({disjuncts}))",
+                disjuncts = open
+                    .iter()
+                    .map(|a| format!("({conditions})", conditions = where_clause(a.terms.iter())))
+                    .join(" or ")
+            )
+        });
+        let exact = effect == Effect::Allow && open.is_empty() && !listed.iter().any(|a| a.lossy);
+        Ok(Some(CandidateQueries {
+            list_query,
+            open_condition,
+            exact,
+        }))
+    }
+}

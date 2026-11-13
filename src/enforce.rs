@@ -16,7 +16,7 @@ mod inline;
 use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
 use crate::model::{Context, Model};
-use crate::pg::is_node;
+use crate::pg::{any_node, is_node};
 use candidates::PlanTime;
 use inline::Check;
 use pgrx::PgList;
@@ -70,16 +70,16 @@ fn enforce(
     };
     let fields: Vec<&str> = values.iter().map(String::as_str).collect();
     crate::pg::privileged(|| {
-        let c =
+        let compiled =
             Model::cached(model)?.ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        let enforce_context = c.context(context, [r, p, e, m])?;
-        let expected = c.requests[enforce_context.r].len();
+        let enforce_context = compiled.context(context, [r, p, e, m])?;
+        let expected = compiled.requests[enforce_context.r].len();
         (fields.len() == expected).ok_or_else(|| crate::Error::RequestFields {
             model: model.to_owned(),
             expected,
             got: fields.len(),
         })?;
-        c.enforce(enforce_context, &fields)
+        compiled.enforce(enforce_context, &fields)
     })
 }
 
@@ -133,7 +133,7 @@ unsafe extern "C-unwind" fn planner_hook(
         Some(prev) => prev(parse, query_string, cursor_options, bound_params),
         None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
     };
-    if !should_rewrite(parse.cast(), null_mut()) {
+    if !any_node(parse.cast(), |node| is_enforce(node)) {
         return plan(parse);
     }
     let plan_time = PlanTime::new(bound_params);
@@ -142,8 +142,8 @@ unsafe extern "C-unwind" fn planner_hook(
         if rewritten && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
             let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
             debug1!(
-                "{EXTSCHEMA} rewrote the query as:\n{}",
-                sql.to_string_lossy()
+                "{EXTSCHEMA} rewrote the query as:\n{sql}",
+                sql = sql.to_string_lossy()
             );
         }
         plan(parse)
@@ -201,17 +201,6 @@ unsafe fn enforce_oid() -> Oid {
     oid
 }
 
-/// Whether the query tree contains a call that may be rewritten.
-unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, context: *mut c_void) -> bool {
-    node.as_ref().is_some_and(|n| match n.type_ {
-        NodeTag::T_FuncExpr if is_enforce(node.cast()) => true,
-        NodeTag::T_Query => {
-            pg_sys::query_tree_walker_impl(node.cast(), Some(should_rewrite), context, 0)
-        }
-        _ => pg_sys::expression_tree_walker_impl(node, Some(should_rewrite), context),
-    })
-}
-
 struct Rewrite<'statement> {
     /// This query and those enclosing it, innermost last.
     queries: Vec<*mut pg_sys::Query>,
@@ -221,7 +210,8 @@ struct Rewrite<'statement> {
     top_level: Vec<*mut pg_sys::Node>,
     /// The FROM subqueries of this query.
     from_subqueries: Vec<*mut pg_sys::Node>,
-    /// Whether the alternatives of a top-k include post-filtering.
+    /// Whether the alternatives of a top-k, in this query or its subqueries, include
+    /// post-filtering.
     post_filter: bool,
     plan_time: &'statement PlanTime,
     /// The top-level check that this query's alternatives are for, and what it was inlined as.
@@ -230,6 +220,14 @@ struct Rewrite<'statement> {
     sublinks: bool,
     /// Set when a call was replaced at this level or in its subqueries.
     rewritten: bool,
+}
+
+impl Rewrite<'_> {
+    /// Whether this query's alternatives include post-filtering: it checks the best rows of the
+    /// rest of the query, which has no other call.
+    fn post_filters(&self) -> bool {
+        self.post_filter && self.top_level.len() == 1
+    }
 }
 
 /// Rewrites `query`, given the queries enclosing it (innermost last): each call becomes its
@@ -247,7 +245,7 @@ unsafe fn rewrite_query(
     let top_level = if replaceable && alternatives::is_plain_select(query) {
         inline::conjuncts((*(*query).jointree).quals, None)
             .into_iter()
-            .filter(|&qual| is_node(qual, NodeTag::T_FuncExpr) && is_enforce(qual.cast()))
+            .filter(|&qual| is_enforce(qual))
             .collect()
     } else {
         vec![]
@@ -274,9 +272,7 @@ unsafe fn rewrite_query(
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
     if let Some((expr, check)) = &rewrite.with_alternatives {
-        // Post-filtering checks the best rows of the rest of the query, which has no other call.
-        let post_filter = post_filter && rewrite.top_level.len() == 1;
-        alternatives::replace(query, *expr, check, post_filter);
+        alternatives::replace(query, *expr, check, rewrite.post_filters());
     }
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
@@ -305,7 +301,7 @@ unsafe extern "C-unwind" fn mutate(
             );
             Some(node)
         }
-        NodeTag::T_FuncExpr if is_enforce(node.cast()) => {
+        NodeTag::T_FuncExpr if is_enforce(node) => {
             let at_run_time =
                 rewrite.with_alternatives.is_none() && rewrite.top_level.contains(&node);
             let check = inline::check(
@@ -319,7 +315,7 @@ unsafe extern "C-unwind" fn mutate(
                 // Candidates counted while planning leave nothing for the executor to tell.
                 let with_alternatives = match &check.candidates {
                     Some(candidates) => candidates.gating_qual.is_some(),
-                    None => at_run_time && rewrite.post_filter && rewrite.top_level.len() == 1,
+                    None => at_run_time && rewrite.post_filters(),
                 };
                 if with_alternatives {
                     rewrite.with_alternatives = Some((expr, check));
@@ -334,6 +330,7 @@ unsafe extern "C-unwind" fn mutate(
     new.unwrap_or_else(|| pg_sys::expression_tree_mutator_impl(node, Some(mutate), context))
 }
 
-unsafe fn is_enforce(call: *mut pg_sys::FuncExpr) -> bool {
-    (*call).funcid == enforce_oid()
+/// Whether `node` is a call of pgcasbin.enforce().
+unsafe fn is_enforce(node: *mut pg_sys::Node) -> bool {
+    is_node(node, NodeTag::T_FuncExpr) && (*node.cast::<pg_sys::FuncExpr>()).funcid == enforce_oid()
 }

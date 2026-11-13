@@ -5,11 +5,11 @@ use pgrx::pg_sys::{self, NodeTag};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::{FromDatum, PgList};
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::fmt::Display;
 
 /// Raises `e` as a Postgres ERROR, as pgrx does for a `#[pg_extern]` returning `Err`.
-pub fn raise(e: impl Display) -> ! {
+fn raise(e: impl Display) -> ! {
     ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_EXCEPTION, e.to_string());
 }
 
@@ -49,11 +49,11 @@ pub trait Quote {
 
 impl Quote for str {
     fn quote_literal(&self) -> String {
-        format!("'{}'", self.replace('\'', "''"))
+        format!("'{escaped}'", escaped = self.replace('\'', "''"))
     }
 
     fn quote_ident(&self) -> String {
-        format!("\"{}\"", self.replace('"', "\"\""))
+        format!("\"{escaped}\"", escaped = self.replace('"', "\"\""))
     }
 }
 
@@ -93,6 +93,32 @@ pub fn is_column_list(columns: &str) -> bool {
 
 pub unsafe fn is_node(node: *mut pg_sys::Node, tag: NodeTag) -> bool {
     node.as_ref().is_some_and(|node| node.type_ == tag)
+}
+
+/// Whether `found` holds for a node of the expression or query tree `node`, subqueries included.
+/// Nodes below one it holds for are not visited.
+pub unsafe fn any_node<F: FnMut(*mut pg_sys::Node) -> bool>(
+    node: *mut pg_sys::Node,
+    mut found: F,
+) -> bool {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk<F: FnMut(*mut pg_sys::Node) -> bool>(
+        node: *mut pg_sys::Node,
+        found: *mut c_void,
+    ) -> bool {
+        let Some(n) = node.as_ref() else {
+            return false;
+        };
+        (*found.cast::<F>())(node)
+            || match n.type_ {
+                NodeTag::T_Query => {
+                    pg_sys::query_tree_walker_impl(node.cast(), Some(walk::<F>), found, 0)
+                }
+                _ => pg_sys::expression_tree_walker_impl(node, Some(walk::<F>), found),
+            }
+    }
+
+    walk::<F>(node, (&raw mut found).cast())
 }
 
 /// The value of a non-NULL text constant.

@@ -29,7 +29,7 @@ use super::inline::{Check, conjuncts, make_and, parse_query};
 use crate::pg::is_node;
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
-use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PgList};
+use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PgBox, PgList};
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
 
@@ -498,22 +498,20 @@ unsafe fn gate_candidates(qual: *mut pg_sys::Node, few: *mut pg_sys::Node) {
         pg_sys::exprType(candidates),
         pg_sys::exprCollation(candidates),
     );
-    let when = pg_sys::palloc0(size_of::<pg_sys::CaseWhen>()).cast::<pg_sys::CaseWhen>();
-    (*when).xpr.type_ = NodeTag::T_CaseWhen;
-    (*when).expr = few.cast();
-    (*when).result = candidates.cast();
-    (*when).location = -1;
-    let case = pg_sys::palloc0(size_of::<pg_sys::CaseExpr>()).cast::<pg_sys::CaseExpr>();
-    (*case).xpr.type_ = NodeTag::T_CaseExpr;
-    (*case).casetype = type_oid;
-    (*case).casecollid = collation;
+    let mut when = PgBox::<pg_sys::CaseWhen>::alloc_node(NodeTag::T_CaseWhen);
+    when.expr = few.cast();
+    when.result = candidates.cast();
+    when.location = -1;
+    let mut case = PgBox::<pg_sys::CaseExpr>::alloc_node(NodeTag::T_CaseExpr);
+    case.casetype = type_oid;
+    case.casecollid = collation;
     let mut whens = PgList::<pg_sys::CaseWhen>::new();
-    whens.push(when);
-    (*case).args = whens.into_pg();
-    (*case).defresult = pg_sys::makeNullConst(type_oid, -1, collation).cast();
-    (*case).location = -1;
+    whens.push(when.into_pg());
+    case.args = whens.into_pg();
+    case.defresult = pg_sys::makeNullConst(type_oid, -1, collation).cast();
+    case.location = -1;
     args.pop();
-    args.push(case.cast());
+    args.push(case.into_pg().cast());
     (*op).args = args.into_pg();
 }
 

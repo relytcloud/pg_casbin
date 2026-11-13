@@ -8,7 +8,7 @@ use super::inline::inline_expr;
 use crate::EXTSCHEMA;
 use crate::matcher::CandidateQueries;
 use crate::model::{Context, Model};
-use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
+use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag};
@@ -16,8 +16,7 @@ use pgrx::prelude::*;
 use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, Internal, JsonB, PgList};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::ffi::{CStr, c_void};
-use std::ptr::null_mut;
+use std::ffi::CStr;
 use std::rc::Rc;
 
 /// `pgcasbin.candidate_limit`: the most candidate values an inlined check lists.
@@ -179,20 +178,70 @@ fn key_candidates_query(candidates_query: &str, type_name: &str) -> String {
     )
 }
 
-/// `{key} = ANY (ARRAY(<candidates>))`, with the candidates as `key_type`.
-unsafe fn any_candidate_condition(
-    key: &str,
-    candidates_query: &str,
-    key_type: pg_sys::Oid,
-) -> String {
-    if key_type == pg_sys::TEXTOID {
+/// `{key} = ANY (ARRAY(<candidates>))`, with the candidates as the key's type.
+fn any_candidate_condition(key: &str, candidates_query: &str, key_type_name: &str) -> String {
+    if key_type_name == "text" {
         return format!("{key} = ANY (ARRAY({candidates_query}))");
     }
-    let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
     format!(
         "{key} = ANY (ARRAY(SELECT key FROM ({key_candidates_query}) candidates))",
-        key_candidates_query = key_candidates_query(candidates_query, &key_type_name)
+        key_candidates_query = key_candidates_query(candidates_query, key_type_name)
     )
+}
+
+/// `{key} IN (SELECT .. FROM pgcasbin._candidates(..))`: the candidates of request field `field`
+/// given the `known` others, of which the planner expects `count` rows.
+fn srf_candidate_condition(
+    key: &str,
+    key_type_name: &str,
+    model: &Model,
+    enforce_context: Context,
+    field: usize,
+    known: &[Option<Known>],
+    count: i64,
+) -> String {
+    let Context { r, p, e, m } = enforce_context;
+    let context = [r.to_string(), p.to_string(), e.to_string(), m.to_string()]
+        .into_iter()
+        .map(|k| k.quote_literal())
+        .join(", ");
+    format!(
+        "{key} IN (SELECT v::{key_type_name} FROM {EXTSCHEMA}._candidates({model}, ARRAY['', {context}], \
+         {field}, {request}::jsonb, {type_name}, {count}) candidates(v))",
+        model = model.name.quote_literal(),
+        request = request_json(known).quote_literal(),
+        type_name = key_type_name.quote_literal()
+    )
+}
+
+/// The one field of request `fields` to list candidates of: the only one that reads a column and
+/// is not `known`, of this query level if any does, else of an enclosing one.
+unsafe fn listed_field(fields: &[*mut pg_sys::Node], known: &[Option<Known>]) -> Option<usize> {
+    let unknown = known.iter().positions(Option::is_none).collect_vec();
+    let here = unknown
+        .iter()
+        .copied()
+        .filter(|&i| pg_sys::contain_var_clause(fields[i]))
+        .collect_vec();
+    let listed = if here.is_empty() {
+        let reads_column =
+            |node: *mut pg_sys::Node| matches!((*node).type_, NodeTag::T_Var | NodeTag::T_Query);
+        unknown
+            .into_iter()
+            .filter(|&i| any_node(fields[i], reads_column))
+            .collect_vec()
+    } else {
+        here
+    };
+    listed.into_iter().exactly_one().ok()
+}
+
+/// The arguments of a candidates query: each field's known value, NULL for the others.
+fn query_args(known: &[Option<Known>]) -> impl Iterator<Item = Option<&str>> {
+    known.iter().map(|k| match k {
+        Some(Known::Value(v)) => Some(v.as_str()),
+        _ => None,
+    })
 }
 
 /// `sql` with each parameter $k outside quotes replaced by `replace(k)`, where that is given.
@@ -272,22 +321,7 @@ impl Candidates {
             .iter()
             .map(|&e| known_value(e, queries, plan_time, limit))
             .collect();
-        let unknown = |varies: &dyn Fn(*mut pg_sys::Node) -> bool| -> Vec<usize> {
-            known
-                .iter()
-                .zip(fields)
-                .positions(|(k, &e)| k.is_none() && varies(e))
-                .collect()
-        };
-        let here = unknown(&|e| pg_sys::contain_var_clause(e));
-        let listed = if here.is_empty() {
-            unknown(&|e| has_var(e, null_mut()))
-        } else {
-            here
-        };
-        let [field] = listed[..] else {
-            return None;
-        };
+        let field = listed_field(fields, &known)?;
         // Whether values outside the candidates may be allowed is decided when the query runs.
         let open = model
             .candidates(enforce_context, field)?
@@ -305,46 +339,29 @@ impl Candidates {
         let queries = candidate_queries(model, enforce_context, field, &known)?;
         let candidates_query = &queries.list_query;
         let (key, key_type) = typed_key(fields[field]);
+        let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
         let key_param = format!("${n}", n = fields.len() + 1);
         let any_candidate_condition =
-            any_candidate_condition(&key_param, candidates_query, key_type);
+            any_candidate_condition(&key_param, candidates_query, &key_type_name);
         let over_limit = limit + 1;
         let (gating_qual, qual) = if at_plan_time {
-            let values: Vec<Option<&str>> = known
-                .iter()
-                .map(|k| match k {
-                    Some(Known::Value(v)) => Some(v.as_str()),
-                    _ => None,
-                })
-                .collect();
             let count_query =
                 format!("SELECT count(*) FROM ({candidates_query} LIMIT {over_limit}) candidates");
-            let count = count_candidates(plan_time, count_query, &values);
+            let count = count_candidates(plan_time, count_query, &query_args(&known).collect_vec());
             if count > limit {
                 return None;
             }
             let qual = match CANDIDATE_FORM.get() {
                 CandidateForm::Array => any_candidate_condition,
-                CandidateForm::Srf => {
-                    let key_type_name =
-                        CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
-                    let context = [
-                        enforce_context.r.to_string(),
-                        enforce_context.p.to_string(),
-                        enforce_context.e.to_string(),
-                        enforce_context.m.to_string(),
-                    ]
-                    .into_iter()
-                    .map(|k| k.quote_literal())
-                    .join(", ");
-                    format!(
-                        "{key_param} IN (SELECT v::{key_type_name} FROM {EXTSCHEMA}._candidates({model}, ARRAY['', {context}], \
-                         {field}, {request}::jsonb, {type_name}, {count}) candidates(v))",
-                        model = model.name.quote_literal(),
-                        request = request_json(&known).quote_literal(),
-                        type_name = key_type_name.quote_literal()
-                    )
-                }
+                CandidateForm::Srf => srf_candidate_condition(
+                    &key_param,
+                    &key_type_name,
+                    model,
+                    enforce_context,
+                    field,
+                    &known,
+                    count,
+                ),
             };
             (None, qual)
         } else {
@@ -502,14 +519,6 @@ unsafe fn column_values(
         .map(|values| values.into_iter().flatten().collect())
 }
 
-/// Whether `node` reads a column of any query level.
-unsafe extern "C-unwind" fn has_var(node: *mut pg_sys::Node, context: *mut c_void) -> bool {
-    node.as_ref().is_some_and(|n| match n.type_ {
-        NodeTag::T_Var | NodeTag::T_Query => true,
-        _ => pg_sys::expression_tree_walker_impl(node, Some(has_var), context),
-    })
-}
-
 /// The value of request field `e` when known at planning: a text constant, or one of `params`
 /// bound as a constant for this plan.
 unsafe fn known_text(e: *mut pg_sys::Node, params: pg_sys::ParamListInfo) -> Option<String> {
@@ -572,15 +581,15 @@ fn candidates(
     let _ = estimate;
     let known = request_from_json(request);
     let values = crate::pg::privileged(|| {
-        let c =
+        let compiled =
             Model::cached(model)?.ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         let names: Vec<&str> = context.iter().map(String::as_str).collect();
         let [context, r, p, e, m] = names[..] else {
             panic!("context lists context, r, p, e and m");
         };
-        let enforce_context = c.context(context, [r, p, e, m])?;
+        let enforce_context = compiled.context(context, [r, p, e, m])?;
         let field = usize::try_from(field).expect("a field index");
-        let queries = candidate_queries(&c, enforce_context, field, &known)
+        let queries = candidate_queries(&compiled, enforce_context, field, &known)
             .expect("enforce lists only fields it can list");
         let candidates_query = queries.list_query.as_str();
         let candidates_query = if valid_for == "text" {
@@ -592,13 +601,7 @@ fn candidates(
             ))
         };
         Spi::connect(|client| {
-            let args: Vec<DatumWithOid> = known
-                .iter()
-                .map(|k| match k {
-                    Some(Known::Value(v)) => Some(v.as_str()).into(),
-                    _ => None::<&str>.into(),
-                })
-                .collect();
+            let args: Vec<DatumWithOid> = query_args(&known).map(Into::into).collect();
             client
                 .select(&*candidates_query, None, &args)?
                 .map(|row| row.get::<String>(1))

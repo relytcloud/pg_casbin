@@ -17,7 +17,6 @@ use std::fmt;
 use std::num::NonZeroU8;
 use std::ops::Index;
 use std::rc::Rc;
-use std::slice::SliceIndex;
 use strum::IntoEnumIterator;
 
 /// Fields per rule at most, as Casbin's SQL adapters and the pgcasbin.rule view have columns
@@ -142,7 +141,7 @@ pub struct Model {
     /// `{p: "product text not null"}` adds column product to `pgcasbin.rule_{name}__p`.
     pub extra_columns: HashMap<PType, String>,
     /// The constraints and hints of role definitions that have any (see [`parse_directives`]).
-    pub role_flags: BTreeMap<Key<'g'>, RoleFlags>,
+    role_flags: BTreeMap<Key<'g'>, RoleFlags>,
 
     // Per-backend state, not stored in pgcasbin.model.
     /// The decision query of each [`Context`], prepared on its first enforce().
@@ -188,30 +187,6 @@ impl<T, const SECTION: char> Index<Key<SECTION>> for Vec<T> {
 
     fn index(&self, key: Key<SECTION>) -> &T {
         &self[key.offset()]
-    }
-}
-
-/// `Vec::get()` by key as well: `policies.get(p2)` is `p2`'s definition, if any. Being found
-/// before the slice's `get()`, it forwards the other indexes to it.
-pub trait Get<I> {
-    type Output: ?Sized;
-
-    fn get(&self, index: I) -> Option<&Self::Output>;
-}
-
-impl<T, I: SliceIndex<[T]>> Get<I> for Vec<T> {
-    type Output = I::Output;
-
-    fn get(&self, index: I) -> Option<&I::Output> {
-        <[T]>::get(self, index)
-    }
-}
-
-impl<T, const SECTION: char> Get<Key<SECTION>> for Vec<T> {
-    type Output = T;
-
-    fn get(&self, key: Key<SECTION>) -> Option<&T> {
-        <[T]>::get(self, key.offset())
     }
 }
 
@@ -463,7 +438,7 @@ pub struct Matcher {
     /// The policy definition whose fields it reads, which an enforce context must name.
     pub p: Option<Key<'p'>>,
     /// [`Model::compile_decision_query`] by effect, the policy definition whose rules it reads (see
-    /// [`Matcher::rules`]) and the request fields varying per row, compiled on first use; enforce()
+    /// [`Matcher::rules`]) and the correlated request fields, compiled on first use; enforce()
     /// runs them and the planner hook inlines them.
     decision_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
     /// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads
@@ -472,7 +447,7 @@ pub struct Matcher {
 }
 
 /// Per-backend values computed on first use, by key.
-pub struct Memo<K, V>(RefCell<HashMap<K, V>>);
+struct Memo<K, V>(RefCell<HashMap<K, V>>);
 
 impl<K, V> Default for Memo<K, V> {
     fn default() -> Self {
@@ -783,7 +758,7 @@ impl Model {
             reflexive_columns: OnceCell::new(),
         };
         if let Some(ptype) = model.extra_columns.keys().find(|&&t| match t {
-            PType::P(p) => model.policies.get(p).is_none(),
+            PType::P(p) => model.policies.get(p.offset()).is_none(),
             PType::G(g) => model.role(g).is_none(),
         }) {
             return Err(Error::DirectiveOfUnloadedDefinition(
@@ -812,16 +787,18 @@ impl Model {
             .zip(&model.matchers)
             .map(|(k, matcher)| {
                 let (rs, ps) = model.definitions_read(&*matcher::parse(&matcher.expr)?);
-                let unbindable = |first: &dyn fmt::Display, second: &dyn fmt::Display| {
-                    Error::UnbindableMatcher {
-                        matcher: k.to_string(),
-                        first: first.to_string(),
-                        second: second.to_string(),
-                    }
+                let unbindable = |first: String, second: String| Error::UnbindableMatcher {
+                    matcher: k.to_string(),
+                    first,
+                    second,
                 };
                 match (&rs[..], &ps[..]) {
-                    ([first, second, ..], _) => Err(unbindable(first, second)),
-                    (_, [first, second, ..]) => Err(unbindable(first, second)),
+                    ([first, second, ..], _) => {
+                        Err(unbindable(first.to_string(), second.to_string()))
+                    }
+                    (_, [first, second, ..]) => {
+                        Err(unbindable(first.to_string(), second.to_string()))
+                    }
                     _ => Ok((rs.first().copied(), ps.first().copied())),
                 }
             })
@@ -843,21 +820,21 @@ impl Model {
         Ok(model)
     }
 
-    /// The decision query of `matcher` with `effect` over the rules of policy definition `rules`, for
-    /// the request fields in `varying` varying per row, compiled on first use.
+    /// The decision query of `matcher` with `effect` over the rules of policy definition `rules`,
+    /// correlated by the request fields in `correlated`, compiled on first use.
     fn compiled_decision_query(
         &self,
         matcher: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        varying: FieldSet,
+        correlated: FieldSet,
     ) -> Result<Rc<str>, Error> {
         matcher.decision_queries.get_or_try_insert_with(
-            (effect, rules, varying),
+            (effect, rules, correlated),
             |_| false,
             || {
                 Ok(self
-                    .compile_decision_query(matcher, effect, rules, varying)?
+                    .compile_decision_query(matcher, effect, rules, correlated)?
                     .into())
             },
         )
@@ -881,13 +858,17 @@ impl Model {
     pub fn token(&self, variable: &str) -> Option<Token> {
         let (key, field) = variable.split_once('_')?;
         if let Ok(r) = key.parse::<Key<'r'>>() {
-            let j = self.requests.get(r)?.iter().position(|f| f == field)?;
+            let j = self
+                .requests
+                .get(r.offset())?
+                .iter()
+                .position(|f| f == field)?;
             Some(Token::R(r, j.try_into().ok()?))
         } else {
             let p = key.parse::<Key<'p'>>().ok()?;
             let j = self
                 .policies
-                .get(p)?
+                .get(p.offset())?
                 .iter()
                 .position(|f| f.as_ref() == field)?;
             Some(Token::P(p, j.try_into().ok()?))
@@ -944,15 +925,15 @@ impl Model {
         Ok(enforce_context)
     }
 
-    /// The decision query of `enforce_context`, which [`Model::context`] returned, for request fields
-    /// varying per row in `varying`.
-    pub fn decision_query(&self, enforce_context: Context, varying: FieldSet) -> Rc<str> {
+    /// The decision query of `enforce_context`, which [`Model::context`] returned, correlated by
+    /// the request fields in `correlated`.
+    pub fn decision_query(&self, enforce_context: Context, correlated: FieldSet) -> Rc<str> {
         let m = &self.matchers[enforce_context.m];
         self.compiled_decision_query(
             m,
             self.effects[enforce_context.e],
             m.rules(enforce_context.p),
-            varying,
+            correlated,
         )
         .expect("a matcher compiles with every effect and rules")
     }
@@ -1036,11 +1017,11 @@ impl Model {
     }
 
     pub fn role(&self, g: Key<'g'>) -> Option<RoleDefinition> {
-        self.roles.get(g).copied()
+        self.roles.get(g.offset()).copied()
     }
 
     /// Keys of the policy definitions.
-    pub fn policy_keys(&self) -> impl Iterator<Item = Key<'p'>> {
+    fn policy_keys(&self) -> impl Iterator<Item = Key<'p'>> {
         Key::<'p'>::all().take(self.policies.len())
     }
 
@@ -1094,7 +1075,13 @@ impl Model {
     /// `p = sub, obj, act` and `["member", "role", "dom"]` for `g = _, _, _`.
     pub fn field_names(&self, ptype: impl Into<PType>) -> Option<Vec<&str>> {
         match ptype.into() {
-            PType::P(p) => Some(self.policies.get(p)?.iter().map(Field::as_ref).collect()),
+            PType::P(p) => Some(
+                self.policies
+                    .get(p.offset())?
+                    .iter()
+                    .map(Field::as_ref)
+                    .collect(),
+            ),
             PType::G(g) => Some(self.role(g)?.fields().to_vec()),
         }
     }
@@ -1112,7 +1099,7 @@ impl Model {
     }
 
     /// The constraints and hints of role definition `g`.
-    pub fn role_flags(&self, g: Key<'g'>) -> RoleFlags {
+    fn role_flags(&self, g: Key<'g'>) -> RoleFlags {
         self.role_flags.get(&g).copied().unwrap_or_default()
     }
 
@@ -1134,11 +1121,11 @@ impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "[request_definition]")?;
         for (r, fields) in Key::<'r'>::all().zip(&self.requests) {
-            writeln!(f, "{r} = {}", fields.join(", "))?;
+            writeln!(f, "{r} = {fields}", fields = fields.join(", "))?;
         }
         writeln!(f, "\n[policy_definition]")?;
         for (p, fields) in Key::<'p'>::all().zip(&self.policies) {
-            writeln!(f, "{p} = {}", fields.iter().join(", "))?;
+            writeln!(f, "{p} = {fields}", fields = fields.iter().format(", "))?;
         }
         if !self.roles.is_empty() {
             writeln!(f, "\n[role_definition]")?;
@@ -1152,7 +1139,7 @@ impl fmt::Display for Model {
         }
         writeln!(f, "\n[matchers]")?;
         for (k, m) in Key::<'m'>::all().zip(&self.matchers) {
-            writeln!(f, "{k} = {}", m.expr.to_unescaped())?;
+            writeln!(f, "{k} = {matcher}", matcher = m.expr.to_unescaped())?;
         }
         Ok(())
     }
@@ -1317,13 +1304,13 @@ fn create_model(
     role_domain_wildcard: default!(Option<&str>, "NULL"),
 ) -> Result<(), crate::Error> {
     check_name(model)?;
-    let c = Model::try_new(model, conf, max_hierarchy_level, role_domain_wildcard).map_err(
+    let compiled = Model::try_new(model, conf, max_hierarchy_level, role_domain_wildcard).map_err(
         |source| crate::Error::Config {
             name: model.to_owned(),
             source,
         },
     )?;
-    for (ptype, columns) in &c.extra_columns {
+    for (ptype, columns) in &compiled.extra_columns {
         crate::pg::is_column_list(columns).ok_or_else(|| crate::Error::InvalidExtraColumns {
             ptype: ptype.to_string(),
             columns: columns.clone(),
@@ -1349,7 +1336,7 @@ fn create_model(
             )?
             .len();
         (inserted > 0).ok_or_else(|| crate::Error::ModelExists(model.to_owned()))?;
-        create_model_relations(client, &c, true)
+        create_model_relations(client, &compiled, true)
     })?;
     invalidate_model_relcache();
     Ok(())
@@ -1445,8 +1432,9 @@ fn model_changed<'a>(
     };
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         if let Some(new) = trigger.new() {
-            let c = stored_model(client, &name(new), "")?.expect("the inserted model is stored");
-            create_model_relations(client, &c, false)
+            let compiled =
+                stored_model(client, &name(new), "")?.expect("the inserted model is stored");
+            create_model_relations(client, &compiled, false)
         } else if let Some(old) = trigger.old() {
             drop_model_relations(client, &name(old))
         } else {
@@ -1556,11 +1544,15 @@ fn model_tables(model: &str) -> Result<SetOfIterator<'static, pg_sys::Oid>, crat
 fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        let c = stored_model(client, model, "FOR UPDATE")?
+        let compiled = stored_model(client, model, "FOR UPDATE")?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         MODELS.with(|cache| cache.borrow_mut().remove(model));
         let drop_stmt = client
-            .select(c.drop_suggested_indexes_query().as_str(), Some(1), &[])?
+            .select(
+                compiled.drop_suggested_indexes_query().as_str(),
+                Some(1),
+                &[],
+            )?
             .first()
             .get_one::<&str>()?;
         // A model's tables are its own, not members of the extension, also when an upgrade script
@@ -1575,7 +1567,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                 (false, pg_sys::InvalidOid),
                 || {
                     // Adds those an older pg_casbin did not create.
-                    let (tables, create_stmts): (Vec<_>, Vec<_>) = c
+                    let (tables, create_stmts): (Vec<_>, Vec<_>) = compiled
                         .derived_table_iter()
                         .map(|table| (table.to_string(), table.create_stmt().to_string()))
                         .unzip();
@@ -1593,9 +1585,10 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                         .into_iter()
                         .flatten()
                         .try_for_each(|stmt| client.update(stmt, None, &[]).map(drop))?;
-                    c.create_suggested_index_stmt_iter()
+                    compiled
+                        .create_suggested_index_stmt_iter()
                         .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
-                    client.update(&c.create_view_stmt(), None, &[])?;
+                    client.update(&compiled.create_view_stmt(), None, &[])?;
                     create_rule_view(client)?;
                     record_dependencies_on_model(client, model)
                 },
@@ -1717,8 +1710,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         let obj = keys.candidates(Context::default(), 2).unwrap();
         assert!(
             obj.list_query.contains("strpos(p.v2, '*') = 0"),
-            "{}",
-            obj.list_query
+            "{list_query}",
+            list_query = obj.list_query
         );
         assert!(
             obj.open_condition
@@ -1745,8 +1738,8 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert!(
             obj.list_query.starts_with("select p.v2 from")
                 && obj.list_query.contains(" union all select listed.v from"),
-            "{}",
-            obj.list_query
+            "{list_query}",
+            list_query = obj.list_query
         );
         let open = obj.open_condition.as_deref().unwrap();
         assert!(
@@ -2072,7 +2065,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         assert_eq!(
             err(RBAC.replace(
                 "p = sub, obj, act",
-                &format!("{}\np256 = sub, obj, act", policies(255))
+                &format!("{policies}\np256 = sub, obj, act", policies = policies(255))
             )),
             "section p has more than 255 definitions"
         );
@@ -2267,15 +2260,16 @@ m4 = r.sub == \"p3_admin\"
                 .map(|m| {
                     let mut decision_queries: Vec<_> =
                         m.decision_queries.0.borrow().keys().copied().collect();
-                    decision_queries
-                        .sort_by_key(|(e, rules, varying)| (format!("{e:?}"), *rules, *varying));
+                    decision_queries.sort_by_key(|&(e, rules, correlated)| {
+                        (format!("{e:?}"), rules, correlated)
+                    });
                     (m.r, m.p, decision_queries)
                 })
                 .collect::<Vec<_>>()
         };
         use Effect::{Allow, DenyOverride};
-        // Creating the model compiles two decision queries per matcher, which validates it: with every
-        // request field fixed, and with every one varying per row.
+        // Creating the model compiles two decision queries per matcher, which validates it: with no
+        // request field correlated, and with every one.
         let (fixed, all) = (FieldSet::default(), FieldSet::ALL);
         let (r, r2) = (Key::new(1), Key::new(2));
         let (p, p2, p3) = (Key::new(1), Key::new(2), Key::new(3));

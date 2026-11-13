@@ -6,11 +6,11 @@ use super::candidates::{Candidates, PlanTime};
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Context, Model};
-use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
+use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
-use pgrx::{FromDatum, IntoDatum, PgList};
+use pgrx::{FromDatum, IntoDatum, PgBox, PgList};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -101,53 +101,11 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     let request = args
         .get_ptr(EnforceArg::Request as usize)
         .expect("enforce takes a request");
-    let (fields, guard): (Vec<*mut pg_sys::Node>, _) = if is_node(request, NodeTag::T_ArrayExpr)
-        && !(*request.cast::<pg_sys::ArrayExpr>()).multidims
-    {
-        let elements =
-            PgList::<pg_sys::Node>::from_pg((*request.cast::<pg_sys::ArrayExpr>()).elements);
-        (elements.iter_ptr().collect(), None)
-    } else if is_node(request, NodeTag::T_Const) && !(*request.cast::<pg_sys::Const>()).constisnull
-    {
-        let values =
-            Vec::<Option<String>>::from_datum((*request.cast::<pg_sys::Const>()).constvalue, false)
-                .expect("a text[] constant");
-        let fields = values
-            .iter()
-            .map(|v| make_text_const(v.as_deref()))
-            .collect();
-        (fields, None)
-    } else {
-        // Any other text[] expression E: its n elements, from whatever lower bound. The guard
-        // passes other shapes and NULL to pgcasbin.enforce(E) itself, which raises their error or
-        // returns false; cheaper conditions may already deny such a request first.
-        if pg_sys::contain_volatile_functions(request) {
-            return Err(NotInlined::VolatileRequest);
-        }
-        let fields = (0..arity)
-            .map(|k| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]"))
-            .join(", ");
-        let call_args = [model.name.as_str(), context, r, p, e, m]
+    let (fields, guard) = request_fields(request, arity, || {
+        [model.name.as_str(), context, r, p, e, m]
             .map(Quote::quote_literal)
-            .join(", ");
-        let sql = format!(
-            "SELECT {fields}, CASE
-                WHEN pg_catalog.array_ndims($1) OPERATOR(pg_catalog.=) 1
-                AND pg_catalog.cardinality($1) OPERATOR(pg_catalog.=) {arity}
-                THEN true
-                ELSE {EXTSCHEMA}.enforce($1, {call_args})
-            END"
-        );
-        let request = [request];
-        let mut substitution = Substitution::new(&request);
-        let substitution_context = (&raw mut substitution).cast();
-        let mut exprs: Vec<*mut pg_sys::Node> = parse_select(&sql, &[pg_sys::TEXTARRAYOID])
-            .into_iter()
-            .map(|expr| substitute(expr, substitution_context))
-            .collect();
-        let guard = exprs.pop();
-        (exprs, guard)
-    };
+            .join(", ")
+    })?;
     if fields.len() != arity {
         return Err(NotInlined::RequestFields {
             model: name,
@@ -167,6 +125,58 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         fields,
         guard,
     })
+}
+
+/// An expression per field of `request`, a text[] expression of a model with `arity` request
+/// fields, and its guard (see `Inlinable`), which calls pgcasbin.enforce() with the request and
+/// `enforce_args`, the other arguments as literals.
+unsafe fn request_fields(
+    request: *mut pg_sys::Node,
+    arity: usize,
+    enforce_args: impl FnOnce() -> String,
+) -> Result<(Vec<*mut pg_sys::Node>, Option<*mut pg_sys::Node>), NotInlined> {
+    if is_node(request, NodeTag::T_ArrayExpr) && !(*request.cast::<pg_sys::ArrayExpr>()).multidims {
+        let elements =
+            PgList::<pg_sys::Node>::from_pg((*request.cast::<pg_sys::ArrayExpr>()).elements);
+        return Ok((elements.iter_ptr().collect(), None));
+    }
+    if is_node(request, NodeTag::T_Const) && !(*request.cast::<pg_sys::Const>()).constisnull {
+        let values =
+            Vec::<Option<String>>::from_datum((*request.cast::<pg_sys::Const>()).constvalue, false)
+                .expect("a text[] constant");
+        let fields = values
+            .iter()
+            .map(|v| make_text_const(v.as_deref()))
+            .collect();
+        return Ok((fields, None));
+    }
+    // Any other text[] expression E: its n elements, from whatever lower bound. The guard passes
+    // other shapes and NULL to pgcasbin.enforce(E) itself, which raises their error or returns
+    // false; cheaper conditions may already deny such a request first.
+    if pg_sys::contain_volatile_functions(request) {
+        return Err(NotInlined::VolatileRequest);
+    }
+    let fields = (0..arity)
+        .map(|k| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]"))
+        .join(", ");
+    let sql = format!(
+        "SELECT {fields}, CASE
+            WHEN pg_catalog.array_ndims($1) OPERATOR(pg_catalog.=) 1
+            AND pg_catalog.cardinality($1) OPERATOR(pg_catalog.=) {arity}
+            THEN true
+            ELSE {EXTSCHEMA}.enforce($1, {enforce_args})
+        END",
+        enforce_args = enforce_args()
+    );
+    let request = [request];
+    let mut substitution = Substitution::new(&request);
+    let substitution_context = (&raw mut substitution).cast();
+    let mut exprs: Vec<*mut pg_sys::Node> = parse_select(&sql, &[pg_sys::TEXTARRAYOID])
+        .into_iter()
+        .map(|expr| substitute(expr, substitution_context))
+        .collect();
+    let guard = exprs.pop();
+    Ok((exprs, guard))
 }
 
 /// An inlined pgcasbin.enforce() call: what it returns, as quals over the request fields that the
@@ -232,13 +242,13 @@ pub(super) unsafe fn check(
         })
         .ok()?;
     let types = vec![pg_sys::TEXTOID; fields.len()];
-    // Fields reading columns of this query level vary per row.
-    let varying = fields
+    // Fields reading columns of this query level correlate the decision with it.
+    let correlated = fields
         .iter()
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
     let decision = inline_expr(
-        &model.decision_query(enforce_context, varying),
+        &model.decision_query(enforce_context, correlated),
         &types,
         &fields,
     );
@@ -255,12 +265,11 @@ pub(super) unsafe fn check(
         .iter()
         .filter(|&&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
         .map(|&e| {
-            let test = pg_sys::palloc0(size_of::<pg_sys::NullTest>()).cast::<pg_sys::NullTest>();
-            (*test).xpr.type_ = NodeTag::T_NullTest;
-            (*test).arg = pg_sys::copyObjectImpl(e.cast()).cast();
-            (*test).nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;
-            (*test).location = -1;
-            test.cast()
+            let mut test = PgBox::<pg_sys::NullTest>::alloc_node(NodeTag::T_NullTest);
+            test.arg = pg_sys::copyObjectImpl(e.cast()).cast();
+            test.nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;
+            test.location = -1;
+            test.into_pg().cast()
         });
     Some(Check {
         quals: guard.into_iter().chain(not_null).collect(),
@@ -277,27 +286,26 @@ pub(super) unsafe fn inline_expr(
     elements: &[*mut pg_sys::Node],
 ) -> *mut pg_sys::Node {
     let expr = parse_select(select_query, types)[0];
-    let (_, mut owner) = crate::model::model_relid_and_owner();
-    check_as_owner(expr, (&raw mut owner).cast());
+    check_as_owner(expr);
     let mut substitution = Substitution::new(elements);
     substitute(expr, (&raw mut substitution).cast())
 }
 
 /// Rule tables read by the inserted subqueries are checked as the extension owner, as
 /// pgcasbin.enforce() itself reads them.
-unsafe extern "C-unwind" fn check_as_owner(node: *mut pg_sys::Node, owner: *mut c_void) -> bool {
-    node.as_ref().is_some_and(|n| match n.type_ {
-        NodeTag::T_Query => {
+unsafe fn check_as_owner(expr: *mut pg_sys::Node) {
+    let (_, owner) = crate::model::model_relid_and_owner();
+    any_node(expr, |node| {
+        if is_node(node, NodeTag::T_Query) {
             let query = node.cast::<pg_sys::Query>();
             for info in
                 PgList::<pg_sys::RTEPermissionInfo>::from_pg((*query).rteperminfos).iter_ptr()
             {
-                (*info).checkAsUser = *owner.cast::<Oid>();
+                (*info).checkAsUser = owner;
             }
-            pg_sys::query_tree_walker_impl(query, Some(check_as_owner), owner, 0)
         }
-        _ => pg_sys::expression_tree_walker_impl(node, Some(check_as_owner), owner),
-    })
+        false
+    });
 }
 
 struct Substitution<'request> {

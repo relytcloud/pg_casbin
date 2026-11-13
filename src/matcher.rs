@@ -1,16 +1,16 @@
 //! casbin-rs's matcher syntax tree (a rhai expression) translated into SQL over
 //! one rule row `p`, combined over the p rules by the policy effect.
 
+mod candidates;
+
 use crate::EXTSCHEMA;
 use crate::model::{Effect, Field, Key, Matcher, Model, Token};
 use crate::pg::Quote;
 use crate::roles::ClosureRows;
+pub use candidates::CandidateQueries;
 use itertools::Itertools;
 use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
-use std::fmt;
-use std::hash::Hash;
-use std::ops::{BitAnd, BitOr, Not};
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
 /// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
@@ -171,112 +171,38 @@ trait Deparse {
     fn deparse(&self, bound: &Bound) -> Result<Sql, Error>;
 }
 
-/// Integers a `FieldSet` keeps its fields in, one bit each.
-pub trait Bits:
-    Copy
-    + Default
-    + Eq
-    + Ord
-    + Hash
-    + fmt::Debug
-    + BitAnd<Output = Self>
-    + BitOr<Output = Self>
-    + Not<Output = Self>
-{
-    const BITS: u32;
-    const MAX: Self;
-    /// Bit `i` alone, or no bits if `i` is out of range.
-    fn bit(i: usize) -> Self;
-}
-
-macro_rules! impl_bits {
-    ($($t:ty),*) => {$(
-        impl Bits for $t {
-            const BITS: u32 = <$t>::BITS;
-            const MAX: Self = <$t>::MAX;
-            fn bit(i: usize) -> Self {
-                u32::try_from(i).ok().and_then(|i| (1 as $t).checked_shl(i)).unwrap_or(0)
-            }
-        }
-    )*};
-}
-
-impl_bits!(u8, u64);
-
-/// Fields by position, of the first `T::BITS`; others are never in it.
+/// Fields by position, of the first 64; others are never in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FieldSet<T = u64>(T);
+pub struct FieldSet(u64);
 
-impl<T: Bits> FieldSet<T> {
-    pub const ALL: Self = Self(T::MAX);
+impl FieldSet {
+    pub const ALL: Self = Self(u64::MAX);
 
     pub fn iter(self) -> impl Iterator<Item = usize> {
-        (0..T::BITS as usize).filter(move |&i| self.contains(i))
+        (0..u64::BITS as usize).filter(move |&i| self.contains(i))
     }
 
     /// The set without field `i`.
     pub fn remove(self, i: usize) -> Self {
-        Self(self.0 & !T::bit(i))
+        Self(self.0 & !Self::bit(i))
     }
 
     pub fn contains(self, i: usize) -> bool {
-        self.0 & T::bit(i) != T::default()
+        self.0 & Self::bit(i) != 0
+    }
+
+    /// Field `i` alone, or no field if `i` is out of range.
+    fn bit(i: usize) -> u64 {
+        u32::try_from(i)
+            .ok()
+            .and_then(|i| 1u64.checked_shl(i))
+            .unwrap_or(0)
     }
 }
 
-impl<T: Bits> FromIterator<usize> for FieldSet<T> {
+impl FromIterator<usize> for FieldSet {
     fn from_iter<I: IntoIterator<Item = usize>>(fields: I) -> Self {
-        Self(
-            fields
-                .into_iter()
-                .map(T::bit)
-                .fold(T::default(), |bits, bit| bits | bit),
-        )
-    }
-}
-
-/// The most alternatives a matcher's candidates are listed from (see `Bound::arms`).
-const MAX_ARMS: usize = 16;
-
-/// What `Model::compile_candidates_query` lists.
-#[derive(Clone)]
-pub struct CandidateQueries {
-    /// `select v from ...`: the candidates, a superset of the values allowed unless
-    /// `open_condition`.
-    pub list_query: String,
-    /// A condition that holds when values not in `list_query` may be allowed.
-    pub open_condition: Option<String>,
-    /// Whether `list_query` lists the values allowed and no others.
-    pub exact: bool,
-}
-
-/// An alternative under which a matcher may hold, as conditions on a rule row `p`.
-#[derive(Clone, Default)]
-struct Arm {
-    /// The value it allows the listed field, if it names one; otherwise any.
-    value: Option<Value>,
-    terms: Vec<String>,
-    /// Whether it may hold where the matcher does not.
-    loose: bool,
-}
-
-/// A value of the listed field: `sql` over `p` and the closure rows `from_clause` adds, which
-/// `where_clause` selects.
-#[derive(Clone)]
-struct Value {
-    sql: String,
-    from_clause: String,
-    where_clause: Option<String>,
-}
-
-impl Arm {
-    /// Both `self` and `other`: the value of either, as the other only narrows it.
-    fn and(&self, other: &Arm) -> Arm {
-        Arm {
-            value: self.value.clone().or_else(|| other.value.clone()),
-            terms: self.terms.iter().chain(&other.terms).cloned().collect(),
-            loose: self.loose || other.loose || (self.value.is_some() && other.value.is_some()),
-        }
+        Self(fields.into_iter().fold(0, |bits, i| bits | Self::bit(i)))
     }
 }
 
@@ -303,16 +229,16 @@ impl Bound<'_> {
 
     /// Recognizes a group of `||` conditions that can be transformed to `= any(...)`. For example,
     /// `p.x == a || p.x == b || c == p.x` can be transformed to `p.x = any(array[a, b, c])` when
-    /// every alternative compares the same rule field with a request field or string literal.
+    /// every disjunct compares the same rule field with a request field or string literal.
     /// Returns the rule field and the values.
     pub(crate) fn any_of<'expr>(
         &self,
-        alternatives: &'expr [Expr],
+        disjuncts: &'expr [Expr],
     ) -> Option<(Operand<'expr>, impl Iterator<Item = Operand<'expr>>)> {
-        let pairs = alternatives
+        let pairs = disjuncts
             .iter()
-            .map(|alternative| {
-                let (l, r) = equality(alternative)?;
+            .map(|disjunct| {
+                let (l, r) = equality(disjunct)?;
                 match (self.resolve(l)?, self.resolve(r)?) {
                     (p @ Operand::P(_), v @ (Operand::R(_) | Operand::Literal(_)))
                     | (v @ (Operand::R(_) | Operand::Literal(_)), p @ Operand::P(_)) => {
@@ -366,115 +292,6 @@ impl Bound<'_> {
         Ok(self
             .model
             .closure_rows(g, alias, member.as_deref(), role.as_deref(), dom.as_deref()))
-    }
-
-    /// The alternatives under which `e` may hold for a rule row `p`, as conditions on it: each
-    /// names the values of request field `field` it allows, or allows any. Terms reading the field
-    /// in other ways are taken as true, so the alternatives may allow more than `e`. None if there
-    /// are more than MAX_ARMS of them.
-    fn arms(&self, e: &Expr, field: usize) -> Result<Option<Vec<Arm>>, Error> {
-        if !self.reads(e, field) {
-            return Ok(Some(vec![Arm {
-                terms: vec![e.deparse(self)?.into_bool()?],
-                ..Arm::default()
-            }]));
-        }
-        // Each step gives up (None) once there are too many, skipping the remaining terms.
-        let step =
-            |acc: Option<Vec<Arm>>, x: &Expr, combine: fn(Vec<Arm>, Vec<Arm>) -> Vec<Arm>| {
-                let Some(acc) = acc else {
-                    return Ok(None);
-                };
-                let arms = self.arms(x, field)?.map(|next| combine(acc, next));
-                Ok::<_, Error>(arms.filter(|arms| arms.len() <= MAX_ARMS))
-            };
-        let arms = match e {
-            Expr::And(terms, _) => {
-                terms
-                    .iter()
-                    .try_fold(Some(vec![Arm::default()]), |acc, x| {
-                        step(acc, x, |acc, next| {
-                            acc.iter()
-                                .cartesian_product(&next)
-                                .map(|(a, b)| a.and(b))
-                                .collect()
-                        })
-                    })?
-            }
-            Expr::Or(terms, _) => terms.iter().try_fold(Some(vec![]), |acc, x| {
-                step(acc, x, |acc, next| acc.into_iter().chain(next).collect())
-            })?,
-            _ => Some(self.leaf_arms(e, field)?),
-        };
-        Ok(arms.filter(|arms| arms.len() <= MAX_ARMS))
-    }
-
-    /// `arms` of a term reading request field `field` that is no `&&` or `||`.
-    fn leaf_arms(&self, e: &Expr, field: usize) -> Result<Vec<Arm>, Error> {
-        let listed = |sql: String, from_clause: String, where_clause: Option<String>| Arm {
-            value: Some(Value {
-                sql,
-                from_clause,
-                where_clause,
-            }),
-            ..Arm::default()
-        };
-        if let Some((call, g, i, j)) = self.role_join(e)
-            && i == field
-        {
-            // Its other arguments must not read the field, which is NULL here.
-            let arg = usize::from(self.resolve(&call.args[0]) != Some(Operand::R(field)));
-            if !call
-                .args
-                .iter()
-                .enumerate()
-                .any(|(k, a)| k != arg && self.reads(a, field))
-            {
-                let rows = self.closure_rows(call, g, "c", Some(arg))?;
-                let value = if arg == 0 { rows.member } else { rows.role };
-                let from_clause = format!(", {from}", from = rows.from);
-                let mut arms = vec![listed(value, from_clause, Some(rows.conditions))];
-                // The closure holds reflexive rows for the rule fields of top-level calls only.
-                if !self
-                    .p
-                    .is_some_and(|p| self.model.reflexive_columns(g).contains(&(p, j)))
-                {
-                    arms.push(listed(format!("p.v{j}"), String::new(), None));
-                }
-                return Ok(arms);
-            }
-        } else if let Some((left, right)) = equality(e)
-            && let (Some(Operand::R(i)), Some(o @ Operand::P(_)))
-            | (Some(o @ Operand::P(_)), Some(Operand::R(i))) =
-                (self.resolve(left), self.resolve(right))
-            && i == field
-        {
-            return Ok(vec![listed(o.deparse(self)?.sql, String::new(), None)]);
-        } else if let Expr::FnCall(call, _) = e
-            && call.name == "keyMatch"
-            && call.op_token.is_none()
-            && let [key, pattern] = &call.args[..]
-            && self.resolve(key) == Some(Operand::R(field))
-            && let Some(o @ Operand::P(_)) = self.resolve(pattern)
-        {
-            // A pattern without `*` names its key; one with may match any.
-            let pattern_sql = o.deparse(self)?.sql;
-            let (exact, wildcard) = (
-                format!("strpos({pattern_sql}, '*') = 0"),
-                format!("strpos({pattern_sql}, '*') > 0"),
-            );
-            return Ok(vec![
-                listed(pattern_sql, String::new(), Some(exact)),
-                Arm {
-                    terms: vec![wildcard],
-                    ..Arm::default()
-                },
-            ]);
-        }
-        Ok(vec![Arm {
-            loose: true,
-            ..Arm::default()
-        }])
     }
 
     /// Whether `e` reads request field `R(i)`.
@@ -599,8 +416,8 @@ impl Deparse for FnCallExpr {
                     format!(
                         "({role} = any (array(select {member} union all select {roles} from {from} where {conditions})))",
                         roles = rows.role,
-                        from = rows.from,
-                        conditions = rows.conditions
+                        from = rows.from_clause,
+                        conditions = rows.where_clause
                     )
                 }
                 (true, false) => {
@@ -608,16 +425,16 @@ impl Deparse for FnCallExpr {
                     format!(
                         "({member} = any (array(select {role} union all select {members} from {from} where {conditions})))",
                         members = rows.member,
-                        from = rows.from,
-                        conditions = rows.conditions
+                        from = rows.from_clause,
+                        conditions = rows.where_clause
                     )
                 }
                 _ => {
                     let rows = bound.closure_rows(self, g, "c", None)?;
                     format!(
                         "({member} = {role} or exists (select 1 from {from} where {conditions}))",
-                        from = rows.from,
-                        conditions = rows.conditions
+                        from = rows.from_clause,
+                        conditions = rows.where_clause
                     )
                 }
             };
@@ -769,112 +586,35 @@ impl Model {
         )
     }
 
-    /// The values of request field `field` that matcher `m` with `effect` may allow over the rules
-    /// of policy definition `rules`, given the other request fields as $1..$n: a superset of those
-    /// `compile_decision_query` allows unless `open_condition` holds. None if the rules cannot name
-    /// them.
-    pub(crate) fn compile_candidates_query(
-        &self,
-        m: &Matcher,
-        effect: Effect,
-        rules: Option<Key<'p'>>,
-        field: usize,
-    ) -> Result<Option<CandidateQueries>, Error> {
-        let Some(p) = rules.filter(|_| effect != Effect::DenyOverride) else {
-            return Ok(None);
-        };
-        let bound = Bound {
-            model: self,
-            r: m.r,
-            p: m.p,
-        };
-        let Some(arms) = bound.arms(&*parse(&m.expr)?, field)? else {
-            return Ok(None);
-        };
-        let (listed, open): (Vec<Arm>, Vec<Arm>) =
-            arms.into_iter().partition(|a| a.value.is_some());
-        if listed.is_empty() || open.iter().any(|a| a.terms.is_empty()) {
-            return Ok(None);
-        }
-        let allow_condition = self.policies[p]
-            .iter()
-            .position(|f| matches!(f, Field::Eft))
-            .map_or_else(String::new, |eft| format!("p.v{eft} = 'allow' and "));
-        let from = self.rules_from_item(rules);
-        fn where_clause<'a>(mut terms: impl Iterator<Item = &'a String>) -> String {
-            let conditions = terms.join(" and ");
-            if conditions.is_empty() {
-                "true".into()
-            } else {
-                conditions
-            }
-        }
-        // The list is read when it is short, or up to a limit to learn whether it is: closure
-        // rows are looked up per rule, which OFFSET 0 keeps the planner to, rather than joined.
-        let list_query = listed
-            .iter()
-            .map(|a| {
-                let v = a.value.as_ref().expect("a listed arm");
-                match v.from_clause.strip_prefix(", ") {
-                    Some(closure_rows) => format!(
-                        "select listed.v from {from} cross join lateral (select {value} as v \
-                         from {closure_rows} where {closure_conditions} offset 0) listed \
-                         where {allow_condition}{conditions}",
-                        value = v.sql,
-                        closure_conditions = where_clause(v.where_clause.iter()),
-                        conditions = where_clause(a.terms.iter())
-                    ),
-                    None => format!(
-                        "select {value} from {from} where {allow_condition}{conditions}",
-                        value = v.sql,
-                        conditions = where_clause(v.where_clause.iter().chain(&a.terms))
-                    ),
-                }
-            })
-            .join(" union all ");
-        let open_condition = (!open.is_empty()).then(|| {
-            format!(
-                "exists (select 1 from {from} where {allow_condition}({arms}))",
-                arms = open
-                    .iter()
-                    .map(|a| format!("({conditions})", conditions = where_clause(a.terms.iter())))
-                    .join(" or ")
-            )
-        });
-        let exact = effect == Effect::Allow && open.is_empty() && !listed.iter().any(|a| a.loose);
-        Ok(Some(CandidateQueries {
-            list_query,
-            open_condition,
-            exact,
-        }))
-    }
-
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
-    /// the planner hook inlines in its place, for the request fields in `varying` varying per row
-    /// of the enclosing query.
+    /// the planner hook inlines in its place as a subquery correlated with the enclosing query by
+    /// the request fields in `correlated`, those reading its columns.
     pub(crate) fn compile_decision_query(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        varying: FieldSet,
+        correlated: FieldSet,
     ) -> Result<String, Error> {
         let bound = Bound {
             model: self,
             r: m.r,
             p: m.p,
         };
-        // A top-level role call on a varying request field joins its closure, reflexive rows
+        // A top-level role call on a correlated request field joins its closure, reflexive rows
         // included, so that the planner can unnest the decision into a join with the rules.
         let root = parse(&m.expr)?;
         let mut aliases = (1..).map(|n| format!("c{n}"));
         let (joins, terms): (Vec<_>, Vec<_>) = conjuncts(&root)
             .map(|term| match bound.role_join(term) {
-                Some((call, g, i, _)) if varying.contains(i) => {
+                Some((call, g, i, _)) if correlated.contains(i) => {
                     let alias = aliases.next().expect("endless aliases");
                     let rows = bound.closure_rows(call, g, &alias, None)?;
-                    Ok::<_, Error>((Some(format!(", {from}", from = rows.from)), rows.conditions))
+                    Ok::<_, Error>((
+                        Some(format!(", {from}", from = rows.from_clause)),
+                        rows.where_clause,
+                    ))
                 }
                 _ => Ok((None, term.deparse(&bound)?.into_bool()?)),
             })

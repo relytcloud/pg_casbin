@@ -14,7 +14,7 @@ impl Model {
     }
 
     /// Creates the subject level table.
-    pub fn create_subject_level_table_stmt(&self) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_subject_level_table_stmt(&self) -> impl std::fmt::Display + '_ {
         let has_domain = self.has_domain(Key::default());
         let (dom_def, level_key) = if has_domain {
             ("dom text NOT NULL,", "dom, name")
@@ -38,7 +38,7 @@ impl Model {
     /// Recomputes the subject levels the way casbin-go orders subjects: BFS levels from the roots
     /// of g per literal domain; with several paths the deepest wins; members never reached from a
     /// root (cycles) get level 1. Only rows whose level changed are written.
-    pub fn subject_levels_stmt(&self) -> String {
+    pub(super) fn subject_levels_stmt(&self) -> String {
         let subject_levels = self.subject_level_table();
         let role_table = self.rule_table(Key::<'g'>::default());
         let link_dom = self.dom_column(Key::default(), "l");

@@ -300,7 +300,7 @@ impl Model {
 impl Bound<'_> {
     /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
     /// the rule side of a role call whose other side is a request field or literal.
-    fn bound_columns(&self, root: &Expr) -> FieldSet<u8> {
+    fn bound_columns(&self, root: &Expr) -> FieldSet {
         let is_request = |o: Option<Operand>| matches!(o, Some(Operand::R(_)));
         let fixed = |o: Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Literal(_)));
         matcher::walk(root)
@@ -353,14 +353,11 @@ impl Bound<'_> {
     }
 }
 
-// Bound columns are kept in a `FieldSet<u8>`.
-const _: () = assert!(MAX_RULE_COLUMNS <= u8::BITS as usize);
-
 /// An optional object that makes enforcement fast, named `<table>_casbin<n>`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Suggested {
     /// On policy `p`'s rules, over the field columns its matchers compare with the request.
-    Bound(Key<'p'>, FieldSet<u8>, BoundKind),
+    Bound(Key<'p'>, FieldSet, BoundKind),
     /// On the closure of `g`.
     Closure(Key<'g'>, ClosureKind),
     /// An index on the links of leafy or deep `g`, by role.

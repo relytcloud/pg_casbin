@@ -23,7 +23,7 @@ impl Model {
     }
 
     /// Creates the closure table of role definition `gtype`.
-    pub fn create_closure_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_closure_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
         // Reflexive rows (depth 0) hold in every domain; they are stored in domain ''.
         std::fmt::from_fn(move |f| {
             write!(
@@ -57,7 +57,11 @@ impl Model {
     /// match it. They hold in every domain, so they are stored in domain ''. Existing ones are
     /// locked against a concurrent delete (see `closure_reflexive_delete_stmts`); all in value
     /// order, as the delete locks them.
-    pub fn closure_reflexive_insert_stmt(&self, gtype: Key<'g'>, values_query: &str) -> String {
+    pub(super) fn closure_reflexive_insert_stmt(
+        &self,
+        gtype: Key<'g'>,
+        values_query: &str,
+    ) -> String {
         let (insert_columns, insert_values) = self.closure_insert_row(gtype, "v, v, 0", "''");
         format!(
             "INSERT INTO {closure_table} ({insert_columns})
@@ -72,7 +76,7 @@ impl Model {
     /// `values_query` selects that no rule holds in a reflexive column any more: one
     /// locking the rows in value order, and one deleting them, which in READ COMMITTED sees the
     /// rules a concurrent insert committed while it waited for the lock. '' stays.
-    pub fn closure_reflexive_delete_stmts(
+    pub(super) fn closure_reflexive_delete_stmts(
         &self,
         gtype: Key<'g'>,
         values_query: &str,
@@ -344,7 +348,10 @@ impl Model {
     }
 
     /// Statements that recompute the whole closure of role definition `gtype`.
-    pub fn closure_rebuild_stmt_iter(&self, gtype: Key<'g'>) -> impl Iterator<Item = String> {
+    pub(super) fn closure_rebuild_stmt_iter(
+        &self,
+        gtype: Key<'g'>,
+    ) -> impl Iterator<Item = String> {
         gen move {
             let closure_table = self.closure_table(gtype);
             let paths = self.closure_paths_cte(gtype);
@@ -367,7 +374,7 @@ impl Model {
 
     /// The key of role definition `gtype`'s closure table: `member, dom, role`, without dom if it
     /// has no domain.
-    pub fn closure_key_columns(&self, gtype: Key<'g'>) -> &'static str {
+    fn closure_key_columns(&self, gtype: Key<'g'>) -> &'static str {
         if self.has_domain(gtype) {
             "member, dom, role"
         } else {
@@ -394,7 +401,7 @@ impl Model {
     /// (member, dom): the members of the links a statement changed in their links' domains (''
     /// without one), and in each domain those members with every member that reaches one of them
     /// there or through wildcard links.
-    pub fn affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
+    pub(super) fn affected_ctes(&self, gtype: Key<'g'>, transition_tables: &[&str]) -> String {
         let closure_table = self.closure_table(gtype);
         let reaching_dom_filter = match self.wildcard(gtype) {
             Some(wildcard) => format!(
@@ -467,7 +474,7 @@ impl Model {
     }
 
     /// `has_link_query` of role definition `gtype`'s closure.
-    pub fn closure_has_link_query(&self, gtype: Key<'g'>) -> String {
+    pub(super) fn closure_has_link_query(&self, gtype: Key<'g'>) -> String {
         let closure_table = self.closure_table(gtype);
         let closure_dom = self.dom_column(gtype, "c");
         if !self.is_leafy(gtype) {
@@ -496,7 +503,7 @@ impl Model {
     /// `closure_rows` of role definition `gtype`'s closure `alias`, whose reflexive rows (depth 0)
     /// hold in every domain. A leafy definition's members reach the rows of roles through their
     /// anchors `{alias}_a`, one link deeper.
-    pub fn closure_table_rows(
+    pub(super) fn closure_table_rows(
         &self,
         gtype: Key<'g'>,
         alias: &str,
@@ -526,8 +533,8 @@ impl Model {
             .flatten()
             .join(" and ");
             return ClosureRows {
-                from: format!("{closure_table} {alias}"),
-                conditions: format!("({conditions})"),
+                from_clause: format!("{closure_table} {alias}"),
+                where_clause: format!("({conditions})"),
                 member: format!("{alias}.member"),
                 role: format!("{alias}.role"),
             };
@@ -548,11 +555,11 @@ impl Model {
         .flatten()
         .join(" and ");
         ClosureRows {
-            from: format!(
+            from_clause: format!(
                 "{anchors} {anchor}, {closure_table} {alias}",
                 anchors = self.anchor_subquery(gtype)
             ),
-            conditions: format!("({conditions})"),
+            where_clause: format!("({conditions})"),
             member: format!("{anchor}.member"),
             role: format!("{alias}.role"),
         }
@@ -560,7 +567,7 @@ impl Model {
 }
 
 /// Updates the closure of role definition `gtype` for the links a statement changed.
-pub fn update(
+pub(super) fn update(
     client: &mut SpiClient,
     model: &Model,
     gtype: Key<'g'>,
@@ -572,10 +579,9 @@ pub fn update(
     }
     if !(model.is_tree(gtype) && update_tree_link(client, model, gtype, changes)?) {
         let inserted_only = changes.old_rows.is_none();
-        let update = model.ivm_plan(client, IvmStmt::Update, gtype, tables, &[], || {
+        model.run_ivm_stmt(client, IvmStmt::Update, gtype, tables, || {
             model.closure_update_stmt(gtype, tables, inserted_only)
         })?;
-        client.update(&*update, None, &[])?;
     }
     if model.is_leafy(gtype) {
         drop_old_roles(client, model, gtype, changes)?;
@@ -604,12 +610,9 @@ fn update_tree_link(
         .into_iter()
         .filter_map(|(rows, mode)| Some((rows?, mode)))
         .try_for_each(|(rows, mode)| {
-            let plan =
-                model.ivm_plan(client, IvmStmt::TreeLink(mode), gtype, &[rows], &[], || {
-                    model.update_tree_link_stmt(gtype, rows, mode)
-                })?;
-            client.update(&*plan, None, &[])?;
-            Ok::<_, Error>(())
+            model.run_ivm_stmt(client, IvmStmt::TreeLink(mode), gtype, &[rows], || {
+                model.update_tree_link_stmt(gtype, rows, mode)
+            })
         })?;
     Ok(true)
 }
@@ -627,11 +630,9 @@ fn add_new_roles(
     let Some(new_rows) = changes.new_rows else {
         return Ok(());
     };
-    let rows = model.ivm_plan(client, IvmStmt::NewRoles, gtype, &[new_rows], &[], || {
+    model.run_ivm_stmt(client, IvmStmt::NewRoles, gtype, &[new_rows], || {
         model.new_role_rows_stmt(gtype, new_rows)
-    })?;
-    client.update(&*rows, None, &[])?;
-    Ok(())
+    })
 }
 
 /// Drops the rows of the roles that lost their last member in leafy `gtype`, after the closure
@@ -657,11 +658,9 @@ fn drop_old_roles(
     // As for reflexive rows (see `refresh`); the lock of the depth-0 rows deletes the deeper ones.
     let fixed_snapshot = crate::pg::fixed_snapshot();
     if fixed_snapshot {
-        let plan = model.ivm_plan(client, IvmStmt::OldRoles, gtype, &[old_rows], &[], || {
+        return model.run_ivm_stmt(client, IvmStmt::OldRoles, gtype, &[old_rows], || {
             delete_role_rows_stmt
-        })?;
-        client.update(&*plan, None, &[])?;
-        return Ok(());
+        });
     }
     let [lock, delete] =
         model.closure_reflexive_delete_stmts(gtype, &format!("SELECT t.role FROM {old_rows} t"));
@@ -671,10 +670,5 @@ fn drop_old_roles(
         (IvmStmt::OldRolesSelf, delete),
     ]
     .into_iter()
-    .try_for_each(|(stmt, sql)| {
-        let plan = model.ivm_plan(client, stmt, gtype, &[old_rows], &[], || sql)?;
-        client.update(&*plan, None, &[])?;
-        Ok::<_, Error>(())
-    })?;
-    Ok(())
+    .try_for_each(|(stmt, sql)| model.run_ivm_stmt(client, stmt, gtype, &[old_rows], || sql))
 }
