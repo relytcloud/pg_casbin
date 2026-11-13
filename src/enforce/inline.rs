@@ -1,8 +1,8 @@
-//! Inlining a pgcasbin.enforce() call: the decision of its model and context as conditions over
-//! the request fields, which the planner can join with the rest of the query.
+//! Inlining a pgcasbin.enforce() call, as Postgres inlines a SQL function: the decision of its
+//! model and context as quals over the request fields, which the planner can join with the rest of
+//! the query.
 
-use super::candidates::Candidates;
-use super::rewrite::{make_and, parse_query};
+use super::candidates::{Candidates, PlanTime};
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Context, Model};
@@ -11,7 +11,8 @@ use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, PgList};
-use std::ffi::{c_int, c_void};
+use std::ffi::{CString, c_int, c_void};
+use std::ptr::null_mut;
 use std::rc::Rc;
 
 /// The arguments of pgcasbin.enforce(), by position.
@@ -168,34 +169,34 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     })
 }
 
-/// An inlined pgcasbin.enforce() call: what it returns, as conditions over the request fields that
-/// the planner can join with the rest of the query.
+/// An inlined pgcasbin.enforce() call: what it returns, as quals over the request fields that the
+/// planner can join with the rest of the query.
 pub(super) struct Check {
     /// Without these the call is false whatever the rules: no request field is NULL, and the
     /// request has the shape the model expects.
-    pub conditions: Vec<*mut pg_sys::Node>,
+    pub(super) quals: Vec<*mut pg_sys::Node>,
     /// The decision of the context's rules.
-    pub decision: *mut pg_sys::Node,
-    pub candidates: Option<Candidates>,
+    decision: *mut pg_sys::Node,
+    pub(super) candidates: Option<Candidates>,
 }
 
 impl Check {
     /// The expression to replace the call by. Candidates counted while planning come before the
     /// decision, or stand for it if they are exact.
     pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {
-        let (member, decided) = match self.candidates {
+        let (candidates_qual, decided) = match self.candidates {
             Some(Candidates {
-                member,
-                few: None,
+                qual,
+                gating_qual: None,
                 exact,
-            }) => (Some(member), exact),
+            }) => (Some(qual), exact),
             _ => (None, false),
         };
         make_and(
-            self.conditions
+            self.quals
                 .iter()
                 .copied()
-                .chain(member)
+                .chain(candidates_qual)
                 .chain((!decided).then_some(self.decision)),
         )
     }
@@ -204,10 +205,11 @@ impl Check {
 /// The check that pgcasbin.enforce(request, 'model', ...) inlines as. A call that cannot be
 /// inlined is left to run as a function call per row, with a NOTICE saying why. `queries` are the
 /// call's query and those enclosing it, innermost last; `at_run_time` allows candidates that only
-/// the running query can tell to be few.
+/// the executor can tell to be few.
 pub(super) unsafe fn check(
     call: *mut pg_sys::FuncExpr,
     queries: &[*mut pg_sys::Query],
+    plan_time: &PlanTime,
     at_run_time: bool,
 ) -> Option<Check> {
     let Inlinable {
@@ -236,7 +238,14 @@ pub(super) unsafe fn check(
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
     let decision = inline_expr(&model.check(enforce_context, varying), &types, &fields);
-    let candidates = Candidates::new(&model, enforce_context, &fields, queries, at_run_time);
+    let candidates = Candidates::new(
+        &model,
+        enforce_context,
+        &fields,
+        queries,
+        plan_time,
+        at_run_time,
+    );
     // enforce() is false, never NULL, when a request field is NULL.
     let not_null = fields
         .iter()
@@ -250,7 +259,7 @@ pub(super) unsafe fn check(
             test.cast()
         });
     Some(Check {
-        conditions: guard.into_iter().chain(not_null).collect(),
+        quals: guard.into_iter().chain(not_null).collect(),
         decision,
         candidates,
     })
@@ -364,4 +373,41 @@ unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
         false,
     )
     .cast()
+}
+
+/// The analyzed `sql`, a single statement with parameters of `types`.
+pub(super) unsafe fn parse_query(sql: &str, types: &[Oid]) -> *mut pg_sys::Query {
+    let sql = pg_sys::pstrdup(CString::new(sql).expect("no NUL in SQL").as_ptr());
+    let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql))
+        .get_ptr(0)
+        .expect("one statement");
+    pg_sys::parse_analyze_fixedparams(raw, sql, types.as_ptr(), types.len() as c_int, null_mut())
+}
+
+/// The AND of `quals`, which are not empty.
+pub(super) unsafe fn make_and(
+    quals: impl IntoIterator<Item = *mut pg_sys::Node>,
+) -> *mut pg_sys::Node {
+    let quals = quals
+        .into_iter()
+        .fold(null_mut(), |list, qual| pg_sys::lappend(list, qual.cast()));
+    pg_sys::make_ands_explicit(quals).cast()
+}
+
+/// The quals that `quals` is the AND of, not looking into `leaf`.
+pub(super) unsafe fn conjuncts(
+    quals: *mut pg_sys::Node,
+    leaf: Option<*mut pg_sys::Node>,
+) -> Vec<*mut pg_sys::Node> {
+    if Some(quals) != leaf
+        && is_node(quals, NodeTag::T_BoolExpr)
+        && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR
+    {
+        PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args)
+            .iter_ptr()
+            .flat_map(|arg| conjuncts(arg, leaf))
+            .collect()
+    } else {
+        vec![quals]
+    }
 }

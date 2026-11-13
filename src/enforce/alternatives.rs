@@ -1,31 +1,31 @@
-//! Alternatives of a plain SELECT whose WHERE has an inlined check as a top-level condition:
-//! versions of it with the same result where they apply, which only the running query can tell.
-//! They replace the query, each taking its turn when those before it do not apply, and the query
-//! as written the last:
+//! Alternatives of a plain SELECT whose WHERE has an inlined check as a top-level qual: versions
+//! of it with the same result, of which only the executor can tell the best. They replace the
+//! query as a choose-plan operator would, each under a gating qual that holds when none before it
+//! does, and the query as written the last:
 //!
 //! ```sql
 //! with g as materialized (select <few> as few),
 //!   best100 as materialized (<round>), best1000 as materialized (<round>)
 //! select .. from (
-//!   select * from (<q and member>) rows where (select few from g)
+//!   select * from (<q and candidates>) rows where (select few from g)
 //!   union all (select * from best100 where <not few, best100 has k + o rows>
 //!              order by .. limit k offset o)
 //!   union all (select * from best1000 where <.., best1000 has> order by .. limit k offset o)
-//!   union all select * from (<q>) rows where <none applies>
+//!   union all select * from (<q>) rows where <no gating qual holds>
 //! ) u order by ..
 //! ```
 //!
 //! - With few candidates (see `Candidates`), the query starts from the rows they match.
-//! - A top-k, `ORDER BY .. LIMIT k OFFSET o`, checks the best rows of the rest of the query, a
-//!   bounded number per round: a round with k + o allowed rows holds the first k + o of all. An
-//!   index that ranks only directly under a LIMIT, such as a BM25 index, then ranks and reads
-//!   those rows alone.
+//! - A top-k, `ORDER BY .. LIMIT k OFFSET o`, is post-filtered: it checks the best rows of the
+//!   rest of the query, a bounded number per round, and a round with k + o allowed rows holds the
+//!   first k + o of all. An index that ranks only directly under a LIMIT, such as a BM25 index,
+//!   then ranks and reads those rows alone.
 //!
-//! One alternative returns rows, so the union is the query's result. The planner turns each turn
-//! into a one-time filter, plans each alternative for itself and merges their ordered rows.
+//! One branch returns rows, so the union is the query's result. The planner turns each gating
+//! qual into a one-time filter, plans each alternative for itself and merges their ordered rows.
 
-use super::inline::Check;
-use super::rewrite::{make_and, parse_query};
+use super::candidates::Candidates;
+use super::inline::{Check, conjuncts, make_and, parse_query};
 use crate::pg::is_node;
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
@@ -36,7 +36,7 @@ use std::ptr::null_mut;
 /// `pgcasbin.overfetch`: the rows a round checks, as a multiple of those the previous one did.
 static OVERFETCH: GucSetting<i32> = GucSetting::<i32>::new(10);
 
-/// Rounds before falling back to the query as written.
+/// Rounds of post-filtering before falling back to the query as written.
 const ROUNDS: u32 = 2;
 
 pub(super) fn register_gucs() {
@@ -52,7 +52,7 @@ pub(super) fn register_gucs() {
     );
 }
 
-pub(super) fn rounds_enabled() -> bool {
+pub(super) fn post_filter_enabled() -> bool {
     OVERFETCH.get() > 0
 }
 
@@ -177,21 +177,6 @@ unsafe fn make_int8_const(value: i64) -> *mut pg_sys::Node {
     .cast()
 }
 
-/// The conjuncts of `quals`, of which `expr` is one.
-unsafe fn conjuncts(quals: *mut pg_sys::Node, expr: *mut pg_sys::Node) -> Vec<*mut pg_sys::Node> {
-    if quals != expr
-        && is_node(quals, NodeTag::T_BoolExpr)
-        && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR
-    {
-        PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args)
-            .iter_ptr()
-            .flat_map(|arg| conjuncts(arg, expr))
-            .collect()
-    } else {
-        vec![quals]
-    }
-}
-
 /// The first item in FROM of `query`, a subquery.
 unsafe fn from_subquery(query: *mut pg_sys::Query) -> *mut pg_sys::RangeTblEntry {
     PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable)
@@ -202,6 +187,7 @@ unsafe fn from_subquery(query: *mut pg_sys::Query) -> *mut pg_sys::RangeTblEntry
 /// The columns that the alternatives of plain SELECT `query` return to be unioned: the selected
 /// columns, then the hidden sort keys, as c1..cn.
 struct Columns {
+    query: *mut pg_sys::Query,
     outputs: Vec<*mut pg_sys::TargetEntry>,
     /// `c1, ..`
     names: String,
@@ -244,6 +230,7 @@ impl Columns {
             })
             .join(", ");
         Columns {
+            query,
             outputs,
             names,
             placeholder,
@@ -251,9 +238,17 @@ impl Columns {
         }
     }
 
-    /// ` ORDER BY ..` as `query` sorts, over the columns of `alias`; empty if it does not sort.
-    unsafe fn order_by_clause(&self, query: *mut pg_sys::Query, alias: &str) -> String {
-        let order = PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
+    /// The placeholder of a copy of the query, as an item in FROM.
+    fn placeholder_from_clause(&self) -> String {
+        format!(
+            "(SELECT {placeholder}) rows",
+            placeholder = self.placeholder
+        )
+    }
+
+    /// ` ORDER BY ..` as the query sorts, over the columns of `alias`; empty if it does not sort.
+    unsafe fn order_by_clause(&self, alias: &str) -> String {
+        let order = PgList::<pg_sys::SortGroupClause>::from_pg((*self.query).sortClause)
             .iter_ptr()
             .map(|sort_clause| {
                 let (i, e) = self
@@ -281,23 +276,22 @@ impl Columns {
         }
     }
 
-    /// A copy of `query` returning these columns, with `conditions` in place of its top-level
-    /// WHERE condition `expr`.
+    /// A copy of the query returning these columns, with `quals` in place of its top-level qual
+    /// `expr`.
     unsafe fn copy(
         &self,
-        query: *mut pg_sys::Query,
         expr: *mut pg_sys::Node,
-        conditions: &[*mut pg_sys::Node],
+        quals: &[*mut pg_sys::Node],
     ) -> *mut pg_sys::Query {
-        let jointree = (*query).jointree;
-        let quals = (*jointree).quals.cast::<pg_sys::Node>();
-        let replaced = conjuncts(quals, expr)
+        let jointree = (*self.query).jointree;
+        let written = (*jointree).quals.cast::<pg_sys::Node>();
+        let replaced = conjuncts(written, Some(expr))
             .into_iter()
-            .flat_map(|condition| {
-                if condition == expr {
-                    conditions.to_vec()
+            .flat_map(|qual| {
+                if qual == expr {
+                    quals.to_vec()
                 } else {
-                    vec![condition]
+                    vec![qual]
                 }
             })
             .collect_vec();
@@ -306,8 +300,8 @@ impl Columns {
         } else {
             make_and(replaced).cast()
         };
-        let copy = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
-        (*jointree).quals = quals.cast();
+        let copy = pg_sys::copyObjectImpl(self.query.cast()).cast::<pg_sys::Query>();
+        (*jointree).quals = written.cast();
         for e in PgList::<pg_sys::TargetEntry>::from_pg((*copy).targetList).iter_ptr() {
             if (*e).ressortgroupref != 0 {
                 (*e).resjunk = false;
@@ -316,14 +310,211 @@ impl Columns {
         copy
     }
 
-    /// Puts `copy` in FROM of `alternative`, three levels below where the query was, in place of
-    /// the placeholder.
-    unsafe fn place(copy: *mut pg_sys::Query, alternative: *mut pg_sys::Query) {
+    /// Puts `copy` in FROM of `branch`, three levels below where the query was, in place of the
+    /// placeholder.
+    unsafe fn place(copy: *mut pg_sys::Query, branch: *mut pg_sys::Query) {
         // It holds the inlined check's subqueries.
         (*copy).hasSubLinks = true;
         pg_sys::IncrementVarSublevelsUp(copy.cast(), 3, 1);
-        (*from_subquery(alternative)).subquery = copy;
+        (*from_subquery(branch)).subquery = copy;
     }
+}
+
+/// An alternative as the SQL it is parsed from, before the query's parts are put in place.
+struct Alternative {
+    /// `<name> AS MATERIALIZED (..)`: what its gating qual reads.
+    cte: String,
+    /// Whether it returns the query's rows.
+    gating_qual: String,
+    /// What it selects the query's columns from.
+    from_clause: String,
+    /// ` ORDER BY .. LIMIT ..`, where its rows are not the query's as they come.
+    limit_clause: String,
+}
+
+/// `WITH <ctes> SELECT .. FROM (<branch> UNION ALL ..) u ORDER BY ..`: a branch per alternative,
+/// then the query as written, each returning rows when no gating qual before it holds.
+unsafe fn union_stmt(columns: &Columns, alternatives: &[Alternative]) -> String {
+    let names = &columns.names;
+    let none_before = |branch: usize| {
+        alternatives[..branch]
+            .iter()
+            .map(|earlier| format!("NOT {gating_qual} AND ", gating_qual = earlier.gating_qual))
+            .join("")
+    };
+    let union = alternatives
+        .iter()
+        .enumerate()
+        .map(|(branch, alternative)| {
+            format!(
+                "(SELECT {names} FROM {from_clause} WHERE {none_before}{gating_qual}{limit_clause})",
+                from_clause = alternative.from_clause,
+                none_before = none_before(branch),
+                gating_qual = alternative.gating_qual,
+                limit_clause = alternative.limit_clause
+            )
+        })
+        .chain([format!(
+            "(SELECT {names} FROM {from_clause} WHERE {none_before}true)",
+            from_clause = columns.placeholder_from_clause(),
+            none_before = none_before(alternatives.len())
+        )])
+        .join(" UNION ALL ");
+    format!(
+        "WITH {ctes} SELECT {select} FROM ({union}) u{order_by}",
+        ctes = alternatives.iter().map(|a| &a.cte).join(", "),
+        select = columns.select,
+        order_by = columns.order_by_clause("u"),
+    )
+}
+
+/// Replaces plain SELECT `query`, whose WHERE has `check`, inlined as `expr`, as a top-level qual,
+/// by its alternatives (see the module): one starting from the check's candidates if only the
+/// executor can tell whether they are few, and with `post_filter`, the rounds of a top-k. `query`
+/// stays as it is when it has neither.
+pub(super) unsafe fn replace(
+    query: *mut pg_sys::Query,
+    expr: *mut pg_sys::Node,
+    check: &Check,
+    post_filter: bool,
+) {
+    let candidates = check
+        .candidates
+        .as_ref()
+        .and_then(|candidates| Some((candidates, candidates.gating_qual?)));
+    let top_k = post_filter.then(|| top_k(query)).flatten();
+    if candidates.is_none() && top_k.is_none() {
+        return;
+    }
+    let columns = Columns::new(query);
+    let post_filter = top_k.map(|top_k| PostFilter::new(top_k, &columns, expr));
+    let alternatives = candidates
+        .map(|_| candidates_alternative(&columns))
+        .into_iter()
+        .chain(post_filter.iter().flat_map(|p| p.alternatives(&columns)))
+        .collect_vec();
+    let new = parse_query(&union_stmt(&columns, &alternatives), &[]);
+    let ctes = PgList::<pg_sys::CommonTableExpr>::from_pg((*new).cteList);
+    let mut ctes = ctes.iter_ptr();
+    let union = (*from_subquery(new)).subquery;
+    let branches = PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable);
+    let mut branches = branches.iter_ptr().map(|rte| (*rte).subquery);
+
+    if let Some((candidates, gating_qual)) = candidates {
+        let (cte, branch) = (
+            ctes.next().expect("g"),
+            branches.next().expect("its branch"),
+        );
+        place_candidates(&columns, expr, check, candidates, gating_qual, cte, branch);
+    }
+    if let Some(post_filter) = &post_filter {
+        post_filter.place_rounds(&columns, expr, check, ctes);
+    }
+    let as_written = branches.last().expect("the query as written");
+    Columns::place(columns.copy(expr, &[expr]), as_written);
+
+    (*new).canSetTag = (*query).canSetTag;
+    (*new).queryId = (*query).queryId;
+    (*new).stmt_location = (*query).stmt_location;
+    (*new).stmt_len = (*query).stmt_len;
+    *query = *new;
+}
+
+/// The alternative starting from candidates: the query with their qual, when CTE g finds them few.
+fn candidates_alternative(columns: &Columns) -> Alternative {
+    Alternative {
+        cte: "g AS MATERIALIZED (SELECT NULL::boolean AS few)".to_owned(),
+        gating_qual: "(SELECT few FROM g)".to_owned(),
+        from_clause: columns.placeholder_from_clause(),
+        limit_clause: String::new(),
+    }
+}
+
+/// Puts the parts of `candidates_alternative` in place: `gating_qual` in `cte`, and in `branch` a
+/// copy of the query with the qual of `candidates`.
+unsafe fn place_candidates(
+    columns: &Columns,
+    expr: *mut pg_sys::Node,
+    check: &Check,
+    candidates: &Candidates,
+    gating_qual: *mut pg_sys::Node,
+    cte: *mut pg_sys::CommonTableExpr,
+    branch: *mut pg_sys::Query,
+) {
+    let g = (*cte).ctequery.cast::<pg_sys::Query>();
+    // The gating qual moves one level down, into g.
+    pg_sys::IncrementVarSublevelsUp(gating_qual, 1, 0);
+    (*PgList::<pg_sys::TargetEntry>::from_pg((*g).targetList)
+        .get_ptr(0)
+        .expect("few"))
+    .expr = gating_qual.cast();
+    (*g).hasSubLinks = true;
+    // With exact candidates, the copy keeps the check's quals on its rows, not its decision;
+    // the pseudoconstant ones go around it, off the scan.
+    let (row_quals, pseudoconstant_quals): (Vec<_>, Vec<_>) = if candidates.exact {
+        check
+            .quals
+            .iter()
+            .copied()
+            .partition(|&qual| pg_sys::contain_var_clause(qual))
+    } else {
+        (vec![expr], vec![])
+    };
+    let copy = columns.copy(expr, &row_quals);
+    let jointree = (*copy).jointree;
+    let quals = (*jointree).quals.cast::<pg_sys::Node>();
+    (*jointree).quals = make_and(
+        quals
+            .as_ref()
+            .map(|_| quals)
+            .into_iter()
+            .chain([candidates.qual]),
+    )
+    .cast();
+    Columns::place(copy, branch);
+    // (SELECT few FROM g), at the level of the copy.
+    let jointree = (*branch).jointree;
+    let few = (*jointree).quals.cast::<pg_sys::Node>();
+    let few_in_copy = pg_sys::copyObjectImpl(few.cast()).cast();
+    pg_sys::IncrementVarSublevelsUp(few_in_copy, 1, 0);
+    (*cte).cterefcount += 1;
+    gate_candidates(candidates.qual, few_in_copy);
+    let pseudoconstant_quals = pseudoconstant_quals.into_iter().map(|qual| {
+        let qual = pg_sys::copyObjectImpl(qual.cast()).cast();
+        pg_sys::IncrementVarSublevelsUp(qual, 2, 0);
+        qual
+    });
+    (*jointree).quals = make_and(pseudoconstant_quals.chain([few])).cast();
+}
+
+/// Makes the candidates of `qual`, `<field> = any(<candidates>)`, `case when <few> then
+/// <candidates> end`: an index scan evaluates its key array when the copy is rescanned for g,
+/// also when `few` turns the copy off.
+unsafe fn gate_candidates(qual: *mut pg_sys::Node, few: *mut pg_sys::Node) {
+    let op = qual.cast::<pg_sys::ScalarArrayOpExpr>();
+    let mut args = PgList::<pg_sys::Node>::from_pg((*op).args);
+    let candidates = args.get_ptr(1).expect("the candidates");
+    let (type_oid, collation) = (
+        pg_sys::exprType(candidates),
+        pg_sys::exprCollation(candidates),
+    );
+    let when = pg_sys::palloc0(size_of::<pg_sys::CaseWhen>()).cast::<pg_sys::CaseWhen>();
+    (*when).xpr.type_ = NodeTag::T_CaseWhen;
+    (*when).expr = few.cast();
+    (*when).result = candidates.cast();
+    (*when).location = -1;
+    let case = pg_sys::palloc0(size_of::<pg_sys::CaseExpr>()).cast::<pg_sys::CaseExpr>();
+    (*case).xpr.type_ = NodeTag::T_CaseExpr;
+    (*case).casetype = type_oid;
+    (*case).casecollid = collation;
+    let mut whens = PgList::<pg_sys::CaseWhen>::new();
+    whens.push(when);
+    (*case).args = whens.into_pg();
+    (*case).defresult = pg_sys::makeNullConst(type_oid, -1, collation).cast();
+    (*case).location = -1;
+    args.pop();
+    args.push(case.cast());
+    (*op).args = args.into_pg();
 }
 
 /// A top-k, `ORDER BY .. LIMIT k OFFSET o` with constant k and o.
@@ -425,200 +616,95 @@ unsafe extern "C-unwind" fn read_columns(
     }
 }
 
-/// An alternative as the SQL it is parsed from, before the query's parts are put in place.
-struct Alternative {
-    /// `<name> AS MATERIALIZED (..)`: what tells whether it applies.
-    cte: String,
-    /// Whether it applies.
-    applies: String,
-    /// What it selects the query's columns from.
-    from_clause: String,
-    /// ` ORDER BY .. LIMIT ..`, where its rows are not the query's as they come.
-    limit_clause: String,
+/// Post-filtering of a top-k: a round checks the best rows of the rest of the query, a multiple
+/// of those the round before did.
+struct PostFilter {
+    top_k: TopK,
+    /// The check, over the columns a round's best rows return.
+    qual: *mut pg_sys::Node,
+    /// The columns the check reads, which the best rows return after the query's.
+    read: Vec<*mut pg_sys::Var>,
 }
 
-/// Replaces plain SELECT `query`, whose WHERE has `check`, inlined as `expr`, as a top-level
-/// condition, by its alternatives (see the module): one starting from the check's candidates if
-/// only the running query can tell whether they are few, and with `rounds`, those of a top-k.
-/// `query` stays as it is when it has neither.
-pub(super) unsafe fn replace(
-    query: *mut pg_sys::Query,
-    expr: *mut pg_sys::Node,
-    check: &Check,
-    rounds: bool,
-) {
-    let candidates = check
-        .candidates
-        .as_ref()
-        .and_then(|candidates| Some((candidates, candidates.few?)));
-    let top_k = rounds.then(|| top_k(query)).flatten();
-    if candidates.is_none() && top_k.is_none() {
-        return;
+impl PostFilter {
+    unsafe fn new(top_k: TopK, columns: &Columns, expr: *mut pg_sys::Node) -> Self {
+        let mut read = ReadColumns {
+            vars: vec![],
+            first: columns.outputs.len(),
+            depth: 0,
+        };
+        let qual = read_columns(expr, (&raw mut read).cast());
+        PostFilter {
+            top_k,
+            qual,
+            read: read.vars,
+        }
     }
-    let columns = Columns::new(query);
-    let Columns {
-        names,
-        placeholder,
-        select,
-        ..
-    } = &columns;
-    let mut read = ReadColumns {
-        vars: vec![],
-        first: columns.outputs.len(),
-        depth: 0,
-    };
-    // The check of a round, over the columns its best rows return.
-    let round_check = top_k
-        .as_ref()
-        .map(|_| read_columns(expr, (&raw mut read).cast()));
-    let read_placeholder = read
-        .vars
-        .iter()
-        .enumerate()
-        .map(|(i, &var)| format!(", {}", typed_null(var.cast(), &format!("x{i}"))))
-        .join("");
 
-    let copy_from_clause = format!("(SELECT {placeholder}) rows");
-    let few = candidates.map(|_| Alternative {
-        cte: "g AS MATERIALIZED (SELECT NULL::boolean AS few)".to_owned(),
-        applies: "(SELECT few FROM g)".to_owned(),
-        from_clause: copy_from_clause.clone(),
-        limit_clause: String::new(),
-    });
-    let (columns, read_placeholder) = (&columns, &read_placeholder);
-    let best = top_k.iter().flat_map(|top_k| {
-        top_k.fetched.iter().map(move |fetched| Alternative {
+    /// An alternative per round: CTE best<n>, the allowed among the best n rows, when it has the
+    /// rows the query returns.
+    unsafe fn alternatives(&self, columns: &Columns) -> impl Iterator<Item = Alternative> {
+        let Columns {
+            names, placeholder, ..
+        } = columns;
+        let TopK { limit, offset, .. } = self.top_k;
+        let returned = self.top_k.returned();
+        let read_placeholder = self
+            .read
+            .iter()
+            .enumerate()
+            .map(|(i, &var)| {
+                format!(
+                    ", {typed_null}",
+                    typed_null = typed_null(var.cast(), &format!("x{i}"))
+                )
+            })
+            .join("");
+        self.top_k.fetched.iter().map(move |fetched| Alternative {
             cte: format!(
                 "best{fetched} AS MATERIALIZED (SELECT {names} \
                  FROM (SELECT {placeholder}{read_placeholder}) a WHERE true{order_by} \
                  LIMIT {returned})",
-                order_by = columns.order_by_clause(query, "a"),
-                returned = top_k.returned()
+                order_by = columns.order_by_clause("a")
             ),
-            applies: format!(
-                "(SELECT pg_catalog.count(*) FROM best{fetched}) OPERATOR(pg_catalog.>=) {returned}",
-                returned = top_k.returned()
+            gating_qual: format!(
+                "(SELECT pg_catalog.count(*) FROM best{fetched}) OPERATOR(pg_catalog.>=) {returned}"
             ),
             from_clause: format!("best{fetched}"),
             limit_clause: format!(
                 "{order_by} LIMIT {limit} OFFSET {offset}",
-                order_by = columns.order_by_clause(query, &format!("best{fetched}")),
-                limit = top_k.limit,
-                offset = top_k.offset
+                order_by = columns.order_by_clause(&format!("best{fetched}"))
             ),
         })
-    });
-    let alternatives = few.into_iter().chain(best).collect_vec();
-    // An alternative, or the query as written after the last, takes its turn when none before
-    // it applies.
-    let none_before = |turn: usize| {
-        alternatives[..turn]
-            .iter()
-            .map(|earlier| format!("NOT {applies} AND ", applies = earlier.applies))
-            .join("")
-    };
-    let union = alternatives
-        .iter()
-        .enumerate()
-        .map(|(turn, alternative)| {
-            format!(
-                "(SELECT {names} FROM {from_clause} WHERE {none_before}{applies}{limit_clause})",
-                from_clause = alternative.from_clause,
-                none_before = none_before(turn),
-                applies = alternative.applies,
-                limit_clause = alternative.limit_clause
-            )
-        })
-        .chain([format!(
-            "(SELECT {names} FROM {copy_from_clause} WHERE {none_before}true)",
-            none_before = none_before(alternatives.len())
-        )])
-        .join(" UNION ALL ");
-    let new = parse_query(
-        &format!(
-            "WITH {ctes} SELECT {select} FROM ({union}) u{order_by}",
-            ctes = alternatives.iter().map(|a| &a.cte).join(", "),
-            order_by = columns.order_by_clause(query, "u"),
-        ),
-        &[],
-    );
-    let ctes = PgList::<pg_sys::CommonTableExpr>::from_pg((*new).cteList);
-    let mut ctes = ctes.iter_ptr();
-    let union = (*from_subquery(new)).subquery;
-    let turns = PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable);
-    let mut turns = turns.iter_ptr().map(|rte| (*rte).subquery);
-
-    if let Some((candidates, few)) = candidates {
-        let (cte, alternative) = (ctes.next().expect("g"), turns.next().expect("its turn"));
-        let g = (*cte).ctequery.cast::<pg_sys::Query>();
-        // `few` moves one level down, into g.
-        pg_sys::IncrementVarSublevelsUp(few, 1, 0);
-        (*PgList::<pg_sys::TargetEntry>::from_pg((*g).targetList)
-            .get_ptr(0)
-            .expect("few"))
-        .expr = few.cast();
-        (*g).hasSubLinks = true;
-        // With exact candidates, the copy keeps the check's conditions on its rows, not its
-        // decision; those that hold or not for all rows go around it, off the scan.
-        let (on_rows, once): (Vec<_>, Vec<_>) = if candidates.exact {
-            check
-                .conditions
-                .iter()
-                .copied()
-                .partition(|&condition| pg_sys::contain_var_clause(condition))
-        } else {
-            (vec![expr], vec![])
-        };
-        let copy = columns.copy(query, expr, &on_rows);
-        let jointree = (*copy).jointree;
-        let quals = (*jointree).quals.cast::<pg_sys::Node>();
-        (*jointree).quals = make_and(
-            quals
-                .as_ref()
-                .map(|_| quals)
-                .into_iter()
-                .chain([candidates.member]),
-        )
-        .cast();
-        Columns::place(copy, alternative);
-        // (SELECT few FROM g), at the level of the copy.
-        let jointree = (*alternative).jointree;
-        let applies = (*jointree).quals.cast::<pg_sys::Node>();
-        let few = pg_sys::copyObjectImpl(applies.cast()).cast();
-        pg_sys::IncrementVarSublevelsUp(few, 1, 0);
-        (*cte).cterefcount += 1;
-        lazy_candidates(candidates.member, few);
-        let once = once.into_iter().map(|condition| {
-            let condition = pg_sys::copyObjectImpl(condition.cast()).cast();
-            pg_sys::IncrementVarSublevelsUp(condition, 2, 0);
-            condition
-        });
-        (*jointree).quals = make_and(once.chain([applies])).cast();
     }
 
-    if let (Some(top_k), Some(round_check)) = (&top_k, round_check) {
+    /// Puts the parts of each round's CTE in place: the rest of the query, returning its best rows
+    /// and the columns the check reads, under the check.
+    unsafe fn place_rounds(
+        &self,
+        columns: &Columns,
+        expr: *mut pg_sys::Node,
+        check: &Check,
+        ctes: impl Iterator<Item = *mut pg_sys::CommonTableExpr>,
+    ) {
         // The rest keeps the check's NULL tests of columns, as an index may score rows by its
-        // conditions.
+        // quals.
         let null_tests = check
-            .conditions
+            .quals
             .iter()
             .copied()
-            .filter(|&condition| {
-                is_node(condition, NodeTag::T_NullTest) && pg_sys::contain_var_clause(condition)
-            })
+            .filter(|&qual| is_node(qual, NodeTag::T_NullTest) && pg_sys::contain_var_clause(qual))
             .collect_vec();
-        for (&fetched, cte) in top_k.fetched.iter().zip(&mut ctes) {
-            // The rest of `query`, returning its best `fetched` rows and the columns the check
-            // reads.
-            let best = columns.copy(query, expr, &null_tests);
-            let all = PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList);
+        for (&fetched, cte) in self.top_k.fetched.iter().zip(ctes) {
+            let best = columns.copy(expr, &null_tests);
+            let all = PgList::<pg_sys::TargetEntry>::from_pg((*columns.query).targetList);
             let copied = PgList::<pg_sys::TargetEntry>::from_pg((*best).targetList);
             let entries = all
                 .iter_ptr()
                 .zip(copied.iter_ptr())
                 .filter(|(e, _)| columns.outputs.contains(e))
                 .map(|(_, copied)| copied);
-            let read_entries = read.vars.iter().map(|&var| {
+            let read_entries = self.read.iter().map(|&var| {
                 let var = pg_sys::copyObjectImpl(var.cast()).cast::<pg_sys::Var>();
                 (*var).varlevelsup = 0;
                 pg_sys::makeTargetEntry(var.cast(), 0, null_mut(), false)
@@ -633,51 +719,12 @@ pub(super) unsafe fn replace(
                     });
             (*best).limitCount = make_int8_const(fetched);
             (*best).limitOffset = null_mut();
-            // It sits two levels below where `query` was.
+            // It sits two levels below where the query was.
             pg_sys::IncrementVarSublevelsUp(best.cast(), 2, 1);
             let round = (*cte).ctequery.cast::<pg_sys::Query>();
             (*from_subquery(round)).subquery = best;
-            (*(*round).jointree).quals = pg_sys::copyObjectImpl(round_check.cast()).cast();
+            (*(*round).jointree).quals = pg_sys::copyObjectImpl(self.qual.cast()).cast();
             (*round).hasSubLinks = true;
         }
     }
-
-    let as_written = turns.last().expect("the query as written");
-    Columns::place(columns.copy(query, expr, &[expr]), as_written);
-
-    (*new).canSetTag = (*query).canSetTag;
-    (*new).queryId = (*query).queryId;
-    (*new).stmt_location = (*query).stmt_location;
-    (*new).stmt_len = (*query).stmt_len;
-    *query = *new;
-}
-
-/// Makes the candidates of `member`, `<field> = any(<candidates>)`, `case when <few> then
-/// <candidates> end`: an index scan evaluates its key array when the copy is rescanned for g,
-/// also when `few` turns the copy off.
-unsafe fn lazy_candidates(member: *mut pg_sys::Node, few: *mut pg_sys::Node) {
-    let op = member.cast::<pg_sys::ScalarArrayOpExpr>();
-    let mut args = PgList::<pg_sys::Node>::from_pg((*op).args);
-    let candidates = args.get_ptr(1).expect("the candidates");
-    let (type_oid, collation) = (
-        pg_sys::exprType(candidates),
-        pg_sys::exprCollation(candidates),
-    );
-    let when = pg_sys::palloc0(size_of::<pg_sys::CaseWhen>()).cast::<pg_sys::CaseWhen>();
-    (*when).xpr.type_ = NodeTag::T_CaseWhen;
-    (*when).expr = few.cast();
-    (*when).result = candidates.cast();
-    (*when).location = -1;
-    let case = pg_sys::palloc0(size_of::<pg_sys::CaseExpr>()).cast::<pg_sys::CaseExpr>();
-    (*case).xpr.type_ = NodeTag::T_CaseExpr;
-    (*case).casetype = type_oid;
-    (*case).casecollid = collation;
-    let mut whens = PgList::<pg_sys::CaseWhen>::new();
-    whens.push(when);
-    (*case).args = whens.into_pg();
-    (*case).defresult = pg_sys::makeNullConst(type_oid, -1, collation).cast();
-    (*case).location = -1;
-    args.pop();
-    args.push(case.cast());
-    (*op).args = args.into_pg();
 }

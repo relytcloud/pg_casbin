@@ -1,21 +1,21 @@
-//! Candidate values of the request field an inlined check reads per row: when few can be allowed,
-//! the check gets a condition that the field is one of them, listed from the rules when the query
-//! runs, so that the planner can start from the rows they match instead of checking rows until it
-//! finds them. The check still decides, unless the candidates are exactly the values allowed; see
-//! `Model::compile_candidates_query`.
+//! Candidate values of the request field an inlined check reads per row, a semi-join reduction:
+//! when few can be allowed, the check gets a qual that the field is one of them, listed from the
+//! rules when the query runs, so that the planner can start from the rows they match instead of
+//! checking rows until it finds them. The check still decides, unless the candidates are exactly
+//! the values allowed; see `Model::compile_candidates_query`.
 
 use super::inline::inline_expr;
 use crate::EXTSCHEMA;
 use crate::matcher::CandidateQueries;
 use crate::model::{Context, Model};
-use crate::pg::{Quote, UnwrapOrPgError, is_node};
+use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag};
 use pgrx::prelude::*;
 use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, Internal, JsonB, PgList};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::{CStr, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -59,41 +59,38 @@ pub(super) fn register_gucs() {
     );
 }
 
-thread_local! {
-    /// The parameters bound for the plan being made, if any.
-    static BOUND_PARAMS: Cell<pg_sys::ParamListInfo> = const { Cell::new(null_mut()) };
-}
-
 /// A count query, its arguments and its result.
 type Counted = (String, Vec<Option<String>>, i64);
 
-thread_local! {
-    /// The candidates counted for the statement being planned, by count query and arguments.
-    static COUNTS: RefCell<Vec<Counted>> = const { RefCell::new(vec![]) };
+/// What is known while a statement is planned, however often it is rewritten.
+pub(super) struct PlanTime {
+    /// The parameters bound for the plan being made, if any.
+    bound_params: pg_sys::ParamListInfo,
+    /// The candidates counted, by count query and arguments.
+    counts: RefCell<Vec<Counted>>,
 }
 
-/// Starts planning a statement, which counts candidates once however often it is rewritten.
-pub(super) fn forget_counts() {
-    COUNTS.with_borrow_mut(Vec::clear);
-}
-
-/// Runs `f` with `params` as the parameters bound for the plan being made.
-pub(super) fn with_bound_params<R>(params: pg_sys::ParamListInfo, f: impl FnOnce() -> R) -> R {
-    // SAFETY: a thread-local of this backend's thread, valid for the thread's lifetime.
-    unsafe { crate::pg::scope(BOUND_PARAMS.with(Cell::as_ptr), params, f) }
+impl PlanTime {
+    pub(super) fn new(bound_params: pg_sys::ParamListInfo) -> Self {
+        PlanTime {
+            bound_params,
+            counts: RefCell::default(),
+        }
+    }
 }
 
 /// The few values of the one request field read per row that can be allowed: with them, a check
 /// starts from the rows they match (see `candidates`).
 pub(super) struct Candidates {
-    /// Whether the field is one of them.
-    pub member: *mut pg_sys::Node,
-    /// Whether they are few, where only the running query can tell (see `alternatives::replace`);
-    /// None when they were counted while planning, and are.
-    pub few: Option<*mut pg_sys::Node>,
-    /// Whether they are the values allowed and no others, so that `member` can stand for the
+    /// That the field is one of them: `field = any(array(<candidates>))`, or with
+    /// `pgcasbin.candidate_form` srf, `field in (<candidates>)`.
+    pub(super) qual: *mut pg_sys::Node,
+    /// That they are few, a pseudoconstant qual where only the executor can tell (see
+    /// `alternatives::replace`); None when they were counted while planning, and are.
+    pub(super) gating_qual: Option<*mut pg_sys::Node>,
+    /// Whether they are the values allowed and no others, so that `qual` can stand for the
     /// check's decision.
-    pub exact: bool,
+    pub(super) exact: bool,
 }
 
 /// A request field whose value the planner knows: one value, or one of a few.
@@ -224,16 +221,15 @@ fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) -> String {
 }
 
 /// The count of `count_query` for request field values `values`, run once per planned statement.
-fn count_candidates(count_query: String, values: &[Option<&str>]) -> i64 {
-    let counted = COUNTS.with_borrow(|counts| {
-        counts
-            .iter()
-            .find(|(query, args, _)| {
-                *query == count_query
-                    && args.iter().map(Option::as_deref).eq(values.iter().copied())
-            })
-            .map(|&(_, _, count)| count)
-    });
+fn count_candidates(plan_time: &PlanTime, count_query: String, values: &[Option<&str>]) -> i64 {
+    let counted = plan_time
+        .counts
+        .borrow()
+        .iter()
+        .find(|(query, args, _)| {
+            *query == count_query && args.iter().map(Option::as_deref).eq(values.iter().copied())
+        })
+        .map(|&(_, _, count)| count);
     counted.unwrap_or_else(|| {
         let count = crate::pg::privileged(|| {
             Spi::connect(|client| {
@@ -247,7 +243,10 @@ fn count_candidates(count_query: String, values: &[Option<&str>]) -> i64 {
         .unwrap_or_pg_error()
         .unwrap_or_default();
         let args = values.iter().map(|v| v.map(str::to_owned)).collect();
-        COUNTS.with_borrow_mut(|counts| counts.push((count_query, args, count)));
+        plan_time
+            .counts
+            .borrow_mut()
+            .push((count_query, args, count));
         count
     })
 }
@@ -256,12 +255,13 @@ impl Candidates {
     /// The candidates of the one field of request `fields` that varies per row, if at most
     /// `pgcasbin.candidate_limit` of them can be allowed. They are counted while planning when the
     /// other fields are known then; otherwise `at_run_time` allows leaving that to the query, as
-    /// `few`.
+    /// `gating_qual`.
     pub(super) unsafe fn new(
         model: &Model,
         enforce_context: Context,
         fields: &[*mut pg_sys::Node],
         queries: &[*mut pg_sys::Query],
+        plan_time: &PlanTime,
         at_run_time: bool,
     ) -> Option<Self> {
         let limit = i64::from(CANDIDATE_LIMIT.get());
@@ -270,7 +270,7 @@ impl Candidates {
         }
         let known: Vec<Option<Known>> = fields
             .iter()
-            .map(|&e| known_value(e, queries, limit))
+            .map(|&e| known_value(e, queries, plan_time, limit))
             .collect();
         let unknown = |varies: &dyn Fn(*mut pg_sys::Node) -> bool| -> Vec<usize> {
             known
@@ -293,12 +293,12 @@ impl Candidates {
             .candidates(enforce_context, field)?
             .open_condition
             .is_some();
-        let planned = !open
+        let at_plan_time = !open
             && known
                 .iter()
                 .enumerate()
                 .all(|(i, k)| i == field || k.is_some());
-        if !planned && !at_run_time {
+        if !at_plan_time && !at_run_time {
             return None;
         }
         // Values are parameters either way, so only the sets change the queries.
@@ -309,7 +309,7 @@ impl Candidates {
         let any_candidate_condition =
             any_candidate_condition(&key_param, candidates_query, key_type);
         let over_limit = limit + 1;
-        let (few_condition, member_condition) = if planned {
+        let (gating_qual, qual) = if at_plan_time {
             let values: Vec<Option<&str>> = known
                 .iter()
                 .map(|k| match k {
@@ -319,11 +319,11 @@ impl Candidates {
                 .collect();
             let count_query =
                 format!("SELECT count(*) FROM ({candidates_query} LIMIT {over_limit}) candidates");
-            let count = count_candidates(count_query, &values);
+            let count = count_candidates(plan_time, count_query, &values);
             if count > limit {
                 return None;
             }
-            let member_condition = match CANDIDATE_FORM.get() {
+            let qual = match CANDIDATE_FORM.get() {
                 CandidateForm::Array => any_candidate_condition,
                 CandidateForm::Srf => {
                     let key_type_name =
@@ -346,26 +346,25 @@ impl Candidates {
                     )
                 }
             };
-            (None, member_condition)
+            (None, qual)
         } else {
             let few_condition = format!(
                 "(SELECT count(*) <= {limit} FROM ({candidates_query} LIMIT {over_limit}) candidates)"
             );
-            let few_condition = match &queries.open_condition {
+            let gating_qual = match &queries.open_condition {
                 Some(open) => format!("(NOT ({open}) AND {few_condition})"),
                 None => few_condition,
             };
-            (Some(few_condition), any_candidate_condition)
+            (Some(gating_qual), any_candidate_condition)
         };
         let types = std::iter::repeat_n(pg_sys::TEXTOID, fields.len())
             .chain([key_type])
             .collect_vec();
         let elements = fields.iter().copied().chain([key]).collect_vec();
-        let inline_condition =
-            |condition: &str| inline_expr(&format!("SELECT {condition}"), &types, &elements);
+        let inline_qual = |qual: &str| inline_expr(&format!("SELECT {qual}"), &types, &elements);
         Some(Candidates {
-            few: few_condition.as_deref().map(inline_condition),
-            member: inline_condition(&member_condition),
+            gating_qual: gating_qual.as_deref().map(inline_qual),
+            qual: inline_qual(&qual),
             exact: queries.exact && is_deterministic(key),
         })
     }
@@ -422,6 +421,7 @@ fn request_from_json(request: JsonB) -> Vec<Option<Known>> {
 unsafe fn known_value(
     e: *mut pg_sys::Node,
     queries: &[*mut pg_sys::Query],
+    plan_time: &PlanTime,
     limit: i64,
 ) -> Option<Known> {
     match (*e).type_ {
@@ -429,7 +429,7 @@ unsafe fn known_value(
             let values = column_values(e.cast(), queries)?;
             (values.len() as i64 <= limit).then_some(Known::Set(values))
         }
-        _ => known_text(e).map(Known::Value),
+        _ => known_text(e, plan_time.bound_params).map(Known::Value),
     }
 }
 
@@ -497,7 +497,7 @@ unsafe fn column_values(
     };
     consts
         .into_iter()
-        .map(|c| is_node(c, NodeTag::T_Const).then(|| known_text(c)))
+        .map(|c| is_node(c, NodeTag::T_Const).then(|| text_const(c)))
         .collect::<Option<Vec<Option<String>>>>()
         .map(|values| values.into_iter().flatten().collect())
 }
@@ -510,9 +510,9 @@ unsafe extern "C-unwind" fn has_var(node: *mut pg_sys::Node, context: *mut c_voi
     })
 }
 
-/// The value of request field `e` when known at planning: a text constant, or a parameter bound
-/// as a constant for this plan.
-unsafe fn known_text(e: *mut pg_sys::Node) -> Option<String> {
+/// The value of request field `e` when known at planning: a text constant, or one of `params`
+/// bound as a constant for this plan.
+unsafe fn known_text(e: *mut pg_sys::Node, params: pg_sys::ParamListInfo) -> Option<String> {
     let (value, isnull) = match (*e).type_ {
         NodeTag::T_Const => {
             let c = e.cast::<pg_sys::Const>();
@@ -523,7 +523,6 @@ unsafe fn known_text(e: *mut pg_sys::Node) -> Option<String> {
         }
         NodeTag::T_Param => {
             let p = e.cast::<pg_sys::Param>();
-            let params = BOUND_PARAMS.get();
             if (*p).paramkind != pg_sys::ParamKind::PARAM_EXTERN
                 || params.is_null()
                 || !(1..=(*params).numParams).contains(&(*p).paramid)
