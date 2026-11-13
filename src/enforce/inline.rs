@@ -237,7 +237,11 @@ pub(super) unsafe fn check(
         .iter()
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
-    let decision = inline_expr(&model.check(enforce_context, varying), &types, &fields);
+    let decision = inline_expr(
+        &model.decision_query(enforce_context, varying),
+        &types,
+        &fields,
+    );
     let candidates = Candidates::new(
         &model,
         enforce_context,

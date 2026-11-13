@@ -692,7 +692,7 @@ static BUILTINS: phf::Map<&str, &str> = phf::phf_map! {
 
 /// Defines a SQL function per Casbin built-in, evaluated by casbin-rs's function of the same
 /// name. Matchers translate keyMatch to SQL instead, so it can use indexes. Stable rather than
-/// immutable: the planner would otherwise evaluate them on the empty rule of a check, whose ''
+/// immutable: the planner would otherwise evaluate them on the empty rule of a decision query, whose ''
 /// fields some reject, though that rule is only read when there are no rules.
 macro_rules! builtins {
     ($($function:ident),* $(,)?) => {$(
@@ -771,7 +771,7 @@ impl Model {
 
     /// The values of request field `field` that matcher `m` with `effect` may allow over the rules
     /// of policy definition `rules`, given the other request fields as $1..$n: a superset of those
-    /// `compile_check_query` allows unless `open_condition` holds. None if the rules cannot name
+    /// `compile_decision_query` allows unless `open_condition` holds. None if the rules cannot name
     /// them.
     pub(crate) fn compile_candidates_query(
         &self,
@@ -853,7 +853,7 @@ impl Model {
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
     /// the planner hook inlines in its place, for the request fields in `varying` varying per row
     /// of the enclosing query.
-    pub(crate) fn compile_check_query(
+    pub(crate) fn compile_decision_query(
         &self,
         m: &Matcher,
         effect: Effect,
@@ -866,7 +866,7 @@ impl Model {
             p: m.p,
         };
         // A top-level role call on a varying request field joins its closure, reflexive rows
-        // included, so that the planner can unnest the check into a join with the rules.
+        // included, so that the planner can unnest the decision into a join with the rules.
         let root = parse(&m.expr)?;
         let mut aliases = (1..).map(|n| format!("c{n}"));
         let (joins, terms): (Vec<_>, Vec<_>) = conjuncts(&root)

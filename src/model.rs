@@ -145,8 +145,8 @@ pub struct Model {
     pub role_flags: BTreeMap<Key<'g'>, RoleFlags>,
 
     // Per-backend state, not stored in pgcasbin.model.
-    /// The check of each [`Context`], prepared on its first enforce().
-    prepared_checks: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
+    /// The decision query of each [`Context`], prepared on its first enforce().
+    prepared_decisions: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
     /// The has_link query of each role definition, prepared on its first has_link().
     prepared_has_links: Memo<Key<'g'>, Rc<spi::OwnedPreparedStatement>>,
     /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
@@ -462,10 +462,10 @@ pub struct Matcher {
     pub r: Option<Key<'r'>>,
     /// The policy definition whose fields it reads, which an enforce context must name.
     pub p: Option<Key<'p'>>,
-    /// [`Model::compile_check_query`] by effect, the policy definition whose rules it reads (see
+    /// [`Model::compile_decision_query`] by effect, the policy definition whose rules it reads (see
     /// [`Matcher::rules`]) and the request fields varying per row, compiled on first use; enforce()
     /// runs them and the planner hook inlines them.
-    checks: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
+    decision_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
     /// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads
     /// and the request field, compiled on first use; None where the values cannot be listed.
     candidates: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<CandidateQueries>>>,
@@ -755,7 +755,7 @@ impl Model {
                 expr: value.to_owned(),
                 r: None,
                 p: None,
-                checks: Memo::default(),
+                decision_queries: Memo::default(),
                 candidates: Memo::default(),
             })
             .collect();
@@ -777,7 +777,7 @@ impl Model {
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             extra_columns,
             role_flags,
-            prepared_checks: Memo::default(),
+            prepared_decisions: Memo::default(),
             prepared_has_links: Memo::default(),
             ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
@@ -829,30 +829,35 @@ impl Model {
         for (matcher, (r, p)) in model.matchers.iter_mut().zip(reads) {
             (matcher.r, matcher.p) = (r, p);
         }
-        // Validates the matchers: their other checks differ only in effect, rules and which role
+        // Validates the matchers: their other decision queries differ only in effect, rules and which role
         // calls join closures.
         for matcher in &model.matchers {
-            model.compiled_check(matcher, model.effects[0], matcher.p, FieldSet::default())?;
-            model.compiled_check(matcher, model.effects[0], matcher.p, FieldSet::ALL)?;
+            model.compiled_decision_query(
+                matcher,
+                model.effects[0],
+                matcher.p,
+                FieldSet::default(),
+            )?;
+            model.compiled_decision_query(matcher, model.effects[0], matcher.p, FieldSet::ALL)?;
         }
         Ok(model)
     }
 
-    /// The check of `matcher` with `effect` over the rules of policy definition `rules`, for
+    /// The decision query of `matcher` with `effect` over the rules of policy definition `rules`, for
     /// the request fields in `varying` varying per row, compiled on first use.
-    fn compiled_check(
+    fn compiled_decision_query(
         &self,
         matcher: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
         varying: FieldSet,
     ) -> Result<Rc<str>, Error> {
-        matcher.checks.get_or_try_insert_with(
+        matcher.decision_queries.get_or_try_insert_with(
             (effect, rules, varying),
             |_| false,
             || {
                 Ok(self
-                    .compile_check_query(matcher, effect, rules, varying)?
+                    .compile_decision_query(matcher, effect, rules, varying)?
                     .into())
             },
         )
@@ -939,11 +944,11 @@ impl Model {
         Ok(enforce_context)
     }
 
-    /// The check of `enforce_context`, which [`Model::context`] returned, for request fields
+    /// The decision query of `enforce_context`, which [`Model::context`] returned, for request fields
     /// varying per row in `varying`.
-    pub fn check(&self, enforce_context: Context, varying: FieldSet) -> Rc<str> {
+    pub fn decision_query(&self, enforce_context: Context, varying: FieldSet) -> Rc<str> {
         let m = &self.matchers[enforce_context.m];
-        self.compiled_check(
+        self.compiled_decision_query(
             m,
             self.effects[enforce_context.e],
             m.rules(enforce_context.p),
@@ -999,13 +1004,13 @@ impl Model {
         Ok(Some(model))
     }
 
-    /// The check of `enforce_context`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_check<E>(
+    /// The decision query of `enforce_context`, prepared by `prepare` on first use.
+    pub(crate) fn prepared_decision<E>(
         &self,
         enforce_context: Context,
         prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
     ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_checks
+        self.prepared_decisions
             .get_or_try_insert_with(enforce_context, |_| false, prepare)
     }
 
@@ -1659,7 +1664,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             ["p", "g", "g2"]
         );
         assert!(
-            c.check(Context::default(), FieldSet::default())
+            c.decision_query(Context::default(), FieldSet::default())
                 .contains("not exists")
         );
     }
@@ -1783,18 +1788,21 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     fn compiles_tenant_model() {
         let c = compile(TENANT, 10, Some("*")).unwrap();
         assert_eq!(c.effects, [Effect::Priority]);
-        let check_sql = c.check(Context::default(), FieldSet::default());
+        let decision_query = c.decision_query(Context::default(), FieldSet::default());
         assert_eq!(
             c.ptypes().map(|t| t.to_string()).collect::<Vec<_>>(),
             ["p", "g"]
         );
         assert_eq!(c.field_names(ptype("p")).unwrap().len(), 6);
-        assert!(check_sql.contains("c.dom in ($2, '*')"));
+        assert!(decision_query.contains("c.dom in ($2, '*')"));
         assert!(
-            check_sql.contains("(p.v1 = any(array[$2, '*']::text[]))"),
-            "{check_sql}"
+            decision_query.contains("(p.v1 = any(array[$2, '*']::text[]))"),
+            "{decision_query}"
         );
-        assert!(check_sql.contains("pgcasbin.rule_test__p"), "{check_sql}");
+        assert!(
+            decision_query.contains("pgcasbin.rule_test__p"),
+            "{decision_query}"
+        );
         let ddl: Vec<String> = c.create_suggested_index_stmt_iter().collect();
         for stmt in [
             r#"CREATE INDEX rule_test__p_casbin1 ON pgcasbin.rule_test__p ("sub", "tenant", "act")"#,
@@ -2024,14 +2032,14 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             let conf = std::fs::read_to_string(dir.unwrap().path().join("model.conf")).unwrap();
             let m = compile(&conf, 10, None).unwrap();
             let reparsed = compile(&m.to_string(), 10, None).unwrap();
-            let checks = |m: &Model| {
+            let decision_queries = |m: &Model| {
                 m.matchers
                     .iter()
-                    .map(|m| m.checks.0.borrow().clone())
+                    .map(|m| m.decision_queries.0.borrow().clone())
                     .collect::<Vec<_>>()
             };
             assert_eq!(reparsed.to_string(), m.to_string(), "{conf}");
-            assert_eq!(checks(&reparsed), checks(&m), "{conf}");
+            assert_eq!(decision_queries(&reparsed), decision_queries(&m), "{conf}");
         }
     }
 
@@ -2257,14 +2265,16 @@ m4 = r.sub == \"p3_admin\"
             m.matchers
                 .iter()
                 .map(|m| {
-                    let mut checks: Vec<_> = m.checks.0.borrow().keys().copied().collect();
-                    checks.sort_by_key(|(e, rules, varying)| (format!("{e:?}"), *rules, *varying));
-                    (m.r, m.p, checks)
+                    let mut decision_queries: Vec<_> =
+                        m.decision_queries.0.borrow().keys().copied().collect();
+                    decision_queries
+                        .sort_by_key(|(e, rules, varying)| (format!("{e:?}"), *rules, *varying));
+                    (m.r, m.p, decision_queries)
                 })
                 .collect::<Vec<_>>()
         };
         use Effect::{Allow, DenyOverride};
-        // Creating the model compiles two checks per matcher, which validates it: with every
+        // Creating the model compiles two decision queries per matcher, which validates it: with every
         // request field fixed, and with every one varying per row.
         let (fixed, all) = (FieldSet::default(), FieldSet::ALL);
         let (r, r2) = (Key::new(1), Key::new(2));
@@ -2295,24 +2305,25 @@ m4 = r.sub == \"p3_admin\"
                 ),
             ]
         );
-        let check = |enforce_context: &str| {
+        let decision_query = |enforce_context: &str| {
             let enforce_context = m
                 .context(
                     "",
                     ["r", "p", "e", "m"].map(|s| context_part(enforce_context, s)),
                 )
                 .unwrap();
-            m.check(enforce_context, FieldSet::default()).to_string()
+            m.decision_query(enforce_context, FieldSet::default())
+                .to_string()
         };
-        assert_eq!(check("r p2 e m3"), check("r p3 e m3"));
-        assert!(!check("r p e m3").contains("rule_test"));
-        assert!(check("r p3 e m4").contains("pgcasbin.rule_test__p3 "));
-        assert!(!check("r p2 e m4").contains("rule_test"));
-        assert_eq!(check("r p2 e2 m3"), "select true");
-        assert!(check("r2 p2 e m2").contains("pgcasbin.rule_test__p2 "));
-        assert!(check("r2 p2 e m2").contains("($1 = p.v0)"));
+        assert_eq!(decision_query("r p2 e m3"), decision_query("r p3 e m3"));
+        assert!(!decision_query("r p e m3").contains("rule_test"));
+        assert!(decision_query("r p3 e m4").contains("pgcasbin.rule_test__p3 "));
+        assert!(!decision_query("r p2 e m4").contains("rule_test"));
+        assert_eq!(decision_query("r p2 e2 m3"), "select true");
+        assert!(decision_query("r2 p2 e m2").contains("pgcasbin.rule_test__p2 "));
+        assert!(decision_query("r2 p2 e m2").contains("($1 = p.v0)"));
         // The eft field of the context's policy definition decides.
-        assert!(check("r2 p2 e2 m2").contains("p.v2 = 'deny'"));
+        assert!(decision_query("r2 p2 e2 m2").contains("p.v2 = 'deny'"));
         // Others are compiled on first use; contexts differing in an unread p share one.
         let m4 = &compiled()[3].2;
         assert_eq!(

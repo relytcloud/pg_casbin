@@ -84,13 +84,13 @@ fn enforce(
 }
 
 impl Model {
-    /// Decides a request (fields $1..$n, none NULL) with the prepared check of `enforce_context`.
+    /// Decides a request (fields $1..$n, none NULL) with the prepared decision query of `enforce_context`.
     fn enforce(&self, enforce_context: Context, request: &[&str]) -> Result<bool, crate::Error> {
         Spi::connect(|client| {
-            let statement = self.prepared_check(enforce_context, || {
+            let statement = self.prepared_decision(enforce_context, || {
                 let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
                 // Request fields are parameters, the same for the whole statement.
-                let sql = self.check(enforce_context, FieldSet::default());
+                let sql = self.decision_query(enforce_context, FieldSet::default());
                 Ok::<_, pgrx::spi::SpiError>(std::rc::Rc::new(
                     client.prepare(&*sql, &types)?.keep(),
                 ))
@@ -167,22 +167,16 @@ unsafe extern "C-unwind" fn planner_hook(
     }
 }
 
-/// The oids of the functions the planner hook rewrites.
-#[derive(Clone, Copy, Default)]
-struct Functions {
-    enforce: Oid,
-}
-
 thread_local! {
-    /// InvalidOid until looked up, and again once pg_proc changes.
-    static FUNCTIONS: Cell<Functions> = Cell::default();
+    /// The oid of pgcasbin.enforce(): InvalidOid until looked up, and again once pg_proc changes.
+    static ENFORCE_OID: Cell<Oid> = Cell::default();
 }
 
 unsafe extern "C-unwind" fn on_syscache(_arg: pg_sys::Datum, _cacheid: c_int, _hashvalue: u32) {
-    FUNCTIONS.take();
+    ENFORCE_OID.take();
 }
 
-/// Forgets the function oids whenever pg_proc changes, e.g. by (re)creating the extension.
+/// Forgets the function oid whenever pg_proc changes, e.g. by (re)creating the extension.
 fn register_syscache_callback() {
     unsafe {
         pg_sys::CacheRegisterSyscacheCallback(
@@ -193,25 +187,18 @@ fn register_syscache_callback() {
     }
 }
 
-unsafe fn functions() -> Functions {
-    let functions = FUNCTIONS.get();
-    if functions.enforce != pg_sys::InvalidOid {
-        return functions;
+unsafe fn enforce_oid() -> Oid {
+    let cached = ENFORCE_OID.get();
+    if cached != pg_sys::InvalidOid {
+        return cached;
     }
-    let lookup = |function: &str, args: &[Oid]| {
-        let name = CString::new(format!("{EXTSCHEMA}.{function}")).expect("no NUL in a name");
-        let name = pg_sys::stringToQualifiedNameList(name.as_ptr(), null_mut());
-        pg_sys::LookupFuncName(name, args.len() as c_int, args.as_ptr(), true)
-    };
+    let name = CString::new(format!("{EXTSCHEMA}.enforce")).expect("no NUL in a name");
+    let name = pg_sys::stringToQualifiedNameList(name.as_ptr(), null_mut());
     let text = pg_sys::TEXTOID;
-    let functions = Functions {
-        enforce: lookup(
-            "enforce",
-            &[pg_sys::TEXTARRAYOID, text, text, text, text, text, text],
-        ),
-    };
-    FUNCTIONS.set(functions);
-    functions
+    let args = [pg_sys::TEXTARRAYOID, text, text, text, text, text, text];
+    let oid = pg_sys::LookupFuncName(name, args.len() as c_int, args.as_ptr(), true);
+    ENFORCE_OID.set(oid);
+    oid
 }
 
 /// Whether the query tree contains a call that may be rewritten.
@@ -348,5 +335,5 @@ unsafe extern "C-unwind" fn mutate(
 }
 
 unsafe fn is_enforce(call: *mut pg_sys::FuncExpr) -> bool {
-    (*call).funcid == functions().enforce
+    (*call).funcid == enforce_oid()
 }
