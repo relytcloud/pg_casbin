@@ -1,7 +1,7 @@
 //! Replacing a plain SELECT by a union of copies of it, of which conditions known when the query
 //! runs let one return rows.
 
-use super::{make_and, parse_query};
+use super::rewrite::{make_and, parse_query};
 use crate::pg::is_node;
 use itertools::Itertools;
 use pgrx::PgList;

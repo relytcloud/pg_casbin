@@ -3,7 +3,7 @@
 
 use super::candidates::{self, Listing};
 use super::copies::Gate;
-use super::{make_and, parse_query};
+use super::rewrite::{make_and, parse_query};
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Context, Model};

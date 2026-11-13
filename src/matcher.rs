@@ -1,73 +1,16 @@
-//! pgcasbin.enforce: casbin-rs's matcher syntax tree (a rhai expression) translated into SQL over
+//! casbin-rs's matcher syntax tree (a rhai expression) translated into SQL over
 //! one rule row `p`, combined over the p rules by the policy effect.
 
 use crate::EXTSCHEMA;
-use crate::model::{Context, Effect, Field, Key, Matcher, Model, Token};
+use crate::model::{Effect, Field, Key, Matcher, Model, Token};
 use crate::pg::Quote;
 use crate::roles::ClosureRows;
 use itertools::Itertools;
-use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 use std::fmt;
 use std::hash::Hash;
 use std::ops::{BitAnd, BitOr, Not};
-
-/// ```sql
-/// pgcasbin.enforce(
-///   request text[],
-///   model text default 'default',
-///   context text default '',
-///   r text default '', p text default '', e text default '', m text default ''
-/// ) returns bool
-/// ```
-///
-/// Like Casbin's `NewEnforceContext(context)`, the request is checked with definitions
-/// `r{context}`, `p{context}`, `e{context}`, `m{context}`; `r` .. `m` name one of them instead.
-///
-/// Planner hook should rewrite this UDF to inline SQL. But we leave this per-row implementation as fallback.
-#[pg_extern(stable, parallel_safe, cost = 1000)]
-fn enforce(
-    request: Option<Array<&str>>,
-    model: default!(Option<&str>, "'default'"),
-    context: default!(Option<&str>, "''"),
-    r: default!(Option<&str>, "''"),
-    p: default!(Option<&str>, "''"),
-    e: default!(Option<&str>, "''"),
-    m: default!(Option<&str>, "''"),
-) -> Result<bool, crate::Error> {
-    let (Some(request), Some(model), Some(context), Some(r), Some(p), Some(e), Some(m)) =
-        (request, model, context, r, p, e, m)
-    else {
-        return Ok(false);
-    };
-    let array = request.into_array_type();
-    // SAFETY: `array` is the detoasted argument, valid for this call.
-    let (ndim, values) = unsafe {
-        (
-            (*array).ndim,
-            Vec::<Option<String>>::from_datum(pg_sys::Datum::from(array), false),
-        )
-    };
-    (ndim <= 1).ok_or(crate::Error::MultidimensionalRequest)?;
-    let Some(Some(values)) = values.map(|values| values.into_iter().collect::<Option<Vec<_>>>())
-    else {
-        return Ok(false);
-    };
-    let fields: Vec<&str> = values.iter().map(String::as_str).collect();
-    crate::pg::privileged(|| {
-        let c =
-            Model::cached(model)?.ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        let enforce_context = c.context(context, [r, p, e, m])?;
-        let expected = c.requests[enforce_context.r].len();
-        (fields.len() == expected).ok_or_else(|| crate::Error::RequestFields {
-            model: model.to_owned(),
-            expected,
-            got: fields.len(),
-        })?;
-        c.enforce(enforce_context, &fields)
-    })
-}
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
 /// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
@@ -799,26 +742,6 @@ impl Unescape for str {
 }
 
 impl Model {
-    /// Decides a request (fields $1..$n, none NULL) with the prepared check of `enforce_context`.
-    fn enforce(&self, enforce_context: Context, request: &[&str]) -> Result<bool, crate::Error> {
-        Spi::connect(|client| {
-            let statement = self.prepared_check(enforce_context, || {
-                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
-                // Request fields are parameters, the same for the whole statement.
-                let sql = self.check(enforce_context, FieldSet::default());
-                Ok::<_, pgrx::spi::SpiError>(std::rc::Rc::new(
-                    client.prepare(&*sql, &types)?.keep(),
-                ))
-            })?;
-            let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
-            let allowed = client
-                .select(&*statement, Some(1), &args)?
-                .first()
-                .get_one::<bool>()?;
-            Ok(allowed.unwrap_or(false))
-        })
-    }
-
     /// The rules of policy definition `rules` as FROM item `p`(id, v0, v1, ...), its fields by
     /// position. Without rules, casbin-go evaluates the matcher once against an empty rule, as it
     /// does when there are no rules: a single all-empty allow rule.

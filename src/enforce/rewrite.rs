@@ -1,86 +1,14 @@
-//! Planner hook to rewrite pgcasbin functions into plain SQL that the planner can optimize.
-//!
-//! Current rewrite passes:
-//! - `pgcasbin.enforce(request, model, context, r, p, e, m)`: inlined as its decision (`inline`),
-//!   started from the few rows it can allow (`candidates`, `copies`), and in a top-k checked on
-//!   the best rows first (`topk`).
+//! The walk over a query tree that replaces each `pgcasbin.enforce()` call.
 
-mod candidates;
-mod copies;
-mod inline;
-mod topk;
-
+use super::copies::Gate;
+use super::{copies, inline, topk};
 use crate::EXTSCHEMA;
-use copies::Gate;
 use pgrx::PgList;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
-
-static mut PREV_PLANNER_HOOK: pg_sys::planner_hook_type = None;
-
-/// Registers the planner hook and its settings; called once, when the library is loaded.
-pub fn init() {
-    candidates::register_gucs();
-    topk::register_gucs();
-    register_syscache_callback();
-    register_planner_hook();
-}
-
-fn register_planner_hook() {
-    unsafe {
-        PREV_PLANNER_HOOK = pg_sys::planner_hook;
-        pg_sys::planner_hook = Some(planner_hook);
-    }
-}
-
-#[pg_guard]
-unsafe extern "C-unwind" fn planner_hook(
-    parse: *mut pg_sys::Query,
-    query_string: *const c_char,
-    cursor_options: c_int,
-    bound_params: pg_sys::ParamListInfo,
-) -> *mut pg_sys::PlannedStmt {
-    let plan = |parse| match PREV_PLANNER_HOOK {
-        Some(prev) => prev(parse, query_string, cursor_options, bound_params),
-        None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
-    };
-    if !should_rewrite(parse.cast(), null_mut()) {
-        return plan(parse);
-    }
-    candidates::forget_counts();
-    let rewrite = |parse, topk| {
-        let rewritten =
-            candidates::with_bound_params(bound_params, || rewrite_query(parse, &[], true, topk));
-        if rewritten && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
-            let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
-            debug1!(
-                "{EXTSCHEMA} rewrote the query as:\n{}",
-                sql.to_string_lossy()
-            );
-        }
-        plan(parse)
-    };
-    let as_written =
-        topk::enabled().then(|| pg_sys::copyObjectImpl(parse.cast()).cast::<pg_sys::Query>());
-    let planned = rewrite(parse, false);
-    match as_written {
-        Some(as_written) if topk::sorts_all_for_limit((*planned).planTree) => {
-            // The rounds are worth planning for when they cost less than the query as written,
-            // which the plan with them also holds.
-            let topk = rewrite(as_written, true);
-            let cost = |planned: *mut pg_sys::PlannedStmt| (*(*planned).planTree).total_cost;
-            if cost(topk) < 2.0 * cost(planned) {
-                topk
-            } else {
-                planned
-            }
-        }
-        _ => planned,
-    }
-}
 
 /// The oids of the functions the planner hook rewrites.
 #[derive(Clone, Copy, Default)]
@@ -98,7 +26,7 @@ unsafe extern "C-unwind" fn on_syscache(_arg: pg_sys::Datum, _cacheid: c_int, _h
 }
 
 /// Forgets the function oids whenever pg_proc changes, e.g. by (re)creating the extension.
-fn register_syscache_callback() {
+pub(super) fn register_syscache_callback() {
     unsafe {
         pg_sys::CacheRegisterSyscacheCallback(
             pg_sys::SysCacheIdentifier::PROCOID as c_int,
@@ -130,7 +58,10 @@ unsafe fn functions() -> Functions {
 }
 
 /// Whether the query tree contains a call that may be rewritten.
-unsafe extern "C-unwind" fn should_rewrite(node: *mut pg_sys::Node, context: *mut c_void) -> bool {
+pub(super) unsafe extern "C-unwind" fn should_rewrite(
+    node: *mut pg_sys::Node,
+    context: *mut c_void,
+) -> bool {
     node.as_ref().is_some_and(|n| match n.type_ {
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => true,
         NodeTag::T_Query => {
@@ -165,7 +96,7 @@ struct Rewrite {
 
 /// Rewrites `query`, given the queries enclosing it (innermost last); whether it replaced a
 /// call.
-unsafe fn rewrite_query(
+pub(super) unsafe fn rewrite_query(
     query: *mut pg_sys::Query,
     outer_queries: &[*mut pg_sys::Query],
     copyable: bool,
@@ -277,7 +208,7 @@ unsafe fn is_enforce(call: *mut pg_sys::FuncExpr) -> bool {
 }
 
 /// The analyzed `sql`, a single statement with parameters of `types`.
-unsafe fn parse_query(sql: &str, types: &[Oid]) -> *mut pg_sys::Query {
+pub(super) unsafe fn parse_query(sql: &str, types: &[Oid]) -> *mut pg_sys::Query {
     let sql = pg_sys::pstrdup(CString::new(sql).expect("no NUL in SQL").as_ptr());
     let raw = PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(sql))
         .get_ptr(0)
@@ -286,7 +217,9 @@ unsafe fn parse_query(sql: &str, types: &[Oid]) -> *mut pg_sys::Query {
 }
 
 /// The conjunction of `conditions`, which is not empty.
-unsafe fn make_and(conditions: impl IntoIterator<Item = *mut pg_sys::Node>) -> *mut pg_sys::Node {
+pub(super) unsafe fn make_and(
+    conditions: impl IntoIterator<Item = *mut pg_sys::Node>,
+) -> *mut pg_sys::Node {
     let mut conditions = conditions.into_iter();
     let first = conditions.next().expect("a condition");
     let Some(second) = conditions.next() else {

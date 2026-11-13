@@ -17,10 +17,10 @@ mod bench;
 mod ddl;
 #[cfg(any(test, feature = "pg_test"))]
 mod differential_test;
+mod enforce;
 mod matcher;
 mod model;
 mod pg;
-mod rewrite;
 mod roles;
 mod upgrade;
 
@@ -34,7 +34,7 @@ pub extern "C-unwind" fn _PG_init() {
     model::register_gucs();
     roles::register_gucs();
     model::register_relcache_callback();
-    rewrite::init();
+    enforce::init();
 }
 
 /// The extension's schema: `schema` in pg_casbin.control, `@extschema@` in its SQL scripts.

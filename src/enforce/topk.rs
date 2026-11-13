@@ -5,7 +5,7 @@
 //! ranks and reads those rows alone.
 
 use super::copies::{UnionColumns, is_plain_select, typed_null};
-use super::{make_and, parse_query};
+use super::rewrite::{make_and, parse_query};
 use crate::pg::is_node;
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
