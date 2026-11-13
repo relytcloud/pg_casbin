@@ -1,8 +1,7 @@
-//! Inlining a pgcasbin.enforce() call: the decision of its model and context as an expression
-//! over the request fields, which the planner can join with the rest of the query.
+//! Inlining a pgcasbin.enforce() call: the decision of its model and context as conditions over
+//! the request fields, which the planner can join with the rest of the query.
 
-use super::candidates::{self, Listing};
-use super::copies::Gate;
+use super::candidates::Candidates;
 use super::rewrite::{make_and, parse_query};
 use crate::EXTSCHEMA;
 use crate::Error;
@@ -169,17 +168,48 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     })
 }
 
-/// Replaces pgcasbin.enforce(request, 'model', ...) by the context's decision expression, so the planner
-/// can join it with the rest of the query. A call that cannot be inlined is left as is and runs as
-/// a function call per row, with a NOTICE saying why. `queries` are the call's query and those
-/// enclosing it, innermost last.
-pub(super) unsafe fn rewrite_enforce(
+/// An inlined pgcasbin.enforce() call: what it returns, as conditions over the request fields that
+/// the planner can join with the rest of the query.
+pub(super) struct Check {
+    /// Without these the call is false whatever the rules: no request field is NULL, and the
+    /// request has the shape the model expects.
+    pub conditions: Vec<*mut pg_sys::Node>,
+    /// The decision of the context's rules.
+    pub decision: *mut pg_sys::Node,
+    pub candidates: Option<Candidates>,
+}
+
+impl Check {
+    /// The expression to replace the call by. Candidates counted while planning come before the
+    /// decision, or stand for it if they are exact.
+    pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {
+        let (member, decided) = match self.candidates {
+            Some(Candidates {
+                member,
+                few: None,
+                exact,
+            }) => (Some(member), exact),
+            _ => (None, false),
+        };
+        make_and(
+            self.conditions
+                .iter()
+                .copied()
+                .chain(member)
+                .chain((!decided).then_some(self.decision)),
+        )
+    }
+}
+
+/// The check that pgcasbin.enforce(request, 'model', ...) inlines as. A call that cannot be
+/// inlined is left to run as a function call per row, with a NOTICE saying why. `queries` are the
+/// call's query and those enclosing it, innermost last; `at_run_time` allows candidates that only
+/// the running query can tell to be few.
+pub(super) unsafe fn check(
     call: *mut pg_sys::FuncExpr,
     queries: &[*mut pg_sys::Query],
-    top_level: bool,
-    gate: &mut Option<Gate>,
-    listed: &mut bool,
-) -> Option<*mut pg_sys::Node> {
+    at_run_time: bool,
+) -> Option<Check> {
     let Inlinable {
         model,
         enforce_context,
@@ -205,19 +235,8 @@ pub(super) unsafe fn rewrite_enforce(
         .iter()
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
-    let expr = inline_expr(&model.check(enforce_context, varying), &types, &fields);
-    let (candidates, exact) =
-        match candidates::filter(&model, enforce_context, &fields, queries, top_level) {
-            Some(Listing::Filter { condition, exact }) => {
-                *listed = true;
-                (Some(condition), exact)
-            }
-            Some(Listing::Gate(listing)) => {
-                *gate = Some(listing);
-                (None, false)
-            }
-            None => (None, false),
-        };
+    let decision = inline_expr(&model.check(enforce_context, varying), &types, &fields);
+    let candidates = Candidates::new(&model, enforce_context, &fields, queries, at_run_time);
     // enforce() is false, never NULL, when a request field is NULL.
     let not_null = fields
         .iter()
@@ -230,13 +249,11 @@ pub(super) unsafe fn rewrite_enforce(
             (*test).location = -1;
             test.cast()
         });
-    Some(make_and(
-        guard
-            .into_iter()
-            .chain(not_null)
-            .chain(candidates)
-            .chain((!exact).then_some(expr)),
-    ))
+    Some(Check {
+        conditions: guard.into_iter().chain(not_null).collect(),
+        decision,
+        candidates,
+    })
 }
 
 /// The expression `select_query`, a SELECT of one expression with parameters of `types`, reading

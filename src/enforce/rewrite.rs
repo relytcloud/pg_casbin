@@ -1,7 +1,7 @@
 //! The walk over a query tree that replaces each `pgcasbin.enforce()` call.
 
-use super::copies::Gate;
-use super::{copies, inline, topk};
+use super::inline::Check;
+use super::{alternatives, inline};
 use crate::EXTSCHEMA;
 use pgrx::PgList;
 use pgrx::pg_sys::{self, NodeTag, Oid};
@@ -74,36 +74,38 @@ pub(super) unsafe extern "C-unwind" fn should_rewrite(
 struct Rewrite {
     /// This query and those enclosing it, innermost last.
     queries: Vec<*mut pg_sys::Query>,
-    /// The enforce calls that are top-level conditions of this query's WHERE.
+    /// The enforce calls that are top-level conditions of this query's WHERE, if it may be
+    /// replaced by alternatives: a plain SELECT that is the statement itself or a subquery in
+    /// FROM.
     top_level: Vec<*mut pg_sys::Node>,
-    /// Whether this query may be replaced by a union of copies of it: the statement itself, or a
-    /// subquery in FROM.
-    copyable: bool,
     /// The FROM subqueries of this query.
     from_subqueries: Vec<*mut pg_sys::Node>,
-    /// Conditions for copies of this query to replace it by once it is rewritten, and the inlined
-    /// call they are for (see `copies::duplicate`).
-    gate: Option<(Gate, *mut pg_sys::Node)>,
-    /// Whether to check the best rows first where this query is a top-k (see `topk::overfetch`).
-    topk: bool,
-    /// The inlined top-level call, if it is the only one and lists no candidates.
-    check: Option<*mut pg_sys::Node>,
+    /// Whether the alternatives of a top-k include its rounds.
+    rounds: bool,
+    /// The top-level check that this query's alternatives are for, and what it was inlined as.
+    alternated: Option<(*mut pg_sys::Node, Check)>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
     /// Set when a call was replaced at this level or in its subqueries.
     rewritten: bool,
 }
 
-/// Rewrites `query`, given the queries enclosing it (innermost last); whether it replaced a
-/// call.
+/// Rewrites `query`, given the queries enclosing it (innermost last): each call becomes its
+/// check (see `inline::check`), and a query that only knows how best to run when it does becomes
+/// its alternatives (see `alternatives::replace`), if it is `replaceable`: the statement itself or
+/// a subquery in FROM. Returns whether it replaced a call.
 pub(super) unsafe fn rewrite_query(
     query: *mut pg_sys::Query,
     outer_queries: &[*mut pg_sys::Query],
-    copyable: bool,
-    topk: bool,
+    replaceable: bool,
+    rounds: bool,
 ) -> bool {
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
-    let top_level = top_level_calls((*(*query).jointree).quals);
+    let top_level = if replaceable && alternatives::is_plain_select(query) {
+        top_level_calls((*(*query).jointree).quals)
+    } else {
+        vec![]
+    };
     let from_subqueries = rtable
         .iter_ptr()
         .filter(|&rte| (*rte).rtekind == pg_sys::RTEKind::RTE_SUBQUERY)
@@ -112,11 +114,9 @@ pub(super) unsafe fn rewrite_query(
     let mut rewrite = Rewrite {
         queries: outer_queries.iter().copied().chain([query]).collect(),
         top_level,
-        copyable,
         from_subqueries,
-        gate: None,
-        topk,
-        check: None,
+        rounds,
+        alternated: None,
         sublinks: false,
         rewritten: false,
     };
@@ -126,13 +126,10 @@ pub(super) unsafe fn rewrite_query(
         (&raw mut rewrite).cast(),
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
-    let topk = rewrite
-        .check
-        .and_then(|check| topk::overfetch(query, check, rewrite.gate.is_some()));
-    match (rewrite.gate, topk) {
-        (Some((gate, check)), topk) => copies::duplicate(query, gate, check, topk),
-        (None, Some(topk)) => *query = *topk,
-        (None, None) => {}
+    if let Some((expr, check)) = &rewrite.alternated {
+        // Rounds check the best rows of the rest of the query, which has no other call.
+        let rounds = rounds && rewrite.top_level.len() == 1;
+        alternatives::replace(query, *expr, check, rounds);
     }
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
@@ -151,32 +148,26 @@ unsafe extern "C-unwind" fn mutate(
     let rewrite = &mut *context.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
-            let copyable = rewrite.from_subqueries.contains(&node);
+            let replaceable = rewrite.from_subqueries.contains(&node);
             rewrite.rewritten |=
-                rewrite_query(node.cast(), &rewrite.queries, copyable, rewrite.topk);
+                rewrite_query(node.cast(), &rewrite.queries, replaceable, rewrite.rounds);
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node.cast()) => {
-            let top_level =
-                rewrite.copyable && rewrite.gate.is_none() && rewrite.top_level.contains(&node);
-            let mut listed = false;
-            let mut gate = None;
-            inline::rewrite_enforce(
-                node.cast(),
-                &rewrite.queries,
-                top_level,
-                &mut gate,
-                &mut listed,
-            )
-            .inspect(|&check| {
-                if let Some(gate) = gate {
-                    rewrite.gate = Some((gate, check));
-                }
-                if rewrite.topk && rewrite.copyable && rewrite.top_level == [node] && !listed {
-                    rewrite.check = Some(check);
+            let at_run_time = rewrite.alternated.is_none() && rewrite.top_level.contains(&node);
+            inline::check(node.cast(), &rewrite.queries, at_run_time).map(|check| {
+                let expr = check.to_expr();
+                // Candidates counted while planning leave nothing for the running query to tell.
+                let alternated = match &check.candidates {
+                    Some(candidates) => candidates.few.is_some(),
+                    None => at_run_time && rewrite.rounds && rewrite.top_level.len() == 1,
+                };
+                if alternated {
+                    rewrite.alternated = Some((expr, check));
                 }
                 rewrite.sublinks = true;
                 rewrite.rewritten = true;
+                expr
             })
         }
         _ => None,

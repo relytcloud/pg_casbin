@@ -102,7 +102,7 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                                                  InitPlan 4
                                                    ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_5
    ->  Result
-         One-Time Filter: (InitPlan 11).col1
+         One-Time Filter: (InitPlan 13).col1
          InitPlan 7
            ->  CTE Scan on g
          InitPlan 10
@@ -121,17 +121,17 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                              InitPlan 9
                                ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_7
          InitPlan 11
-           ->  CTE Scan on g g_1
-         InitPlan 12
            ->  Append
                  ->  Result
                  ->  Seq Scan on _role_closure_ctx__g c_3
                        Filter: (member = 'alice'::text)
-         InitPlan 13
+         InitPlan 12
            ->  Append
                  ->  Result
                  ->  Seq Scan on _role_closure_ctx__g c_4
                        Filter: (member = 'alice'::text)
+         InitPlan 13
+           ->  CTE Scan on g g_1
          ->  Nested Loop Anti Join
                Join Filter: ((d.path = rule_ctx__p2_1.obj) OR ((strpos(rule_ctx__p2_1.obj, '*'::text) > 0) AND starts_with(d.path, "left"(rule_ctx__p2_1.obj, (strpos(rule_ctx__p2_1.obj, '*'::text) - 1)))))
                ->  Nested Loop Semi Join
@@ -143,32 +143,32 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                      ->  Materialize
                            ->  Append
                                  ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2
-                                       Index Cond: ((sub = ANY ((InitPlan 12).col1)) AND (eft = 'allow'::text))
+                                       Index Cond: ((sub = ANY ((InitPlan 11).col1)) AND (eft = 'allow'::text))
                                  ->  Subquery Scan on "*SELECT* 2"
                                        ->  Result
-                                             One-Time Filter: ((NOT (InitPlan 14).col1) AND (''::text = ANY ((InitPlan 12).col1)))
+                                             One-Time Filter: ((NOT (InitPlan 14).col1) AND (''::text = ANY ((InitPlan 11).col1)))
                                              InitPlan 14
                                                ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_9
                ->  Append
                      ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 rule_ctx__p2_1
-                           Index Cond: ((sub = ANY ((InitPlan 13).col1)) AND (eft = 'deny'::text))
+                           Index Cond: ((sub = ANY ((InitPlan 12).col1)) AND (eft = 'deny'::text))
                      ->  Subquery Scan on "*SELECT* 2_1"
                            ->  Result
                                  One-Time Filter: false
    ->  Result
-         One-Time Filter: (NOT (InitPlan 15).col1)
+         One-Time Filter: (NOT (InitPlan 17).col1)
          InitPlan 15
-           ->  CTE Scan on g g_2
-         InitPlan 16
            ->  Append
                  ->  Result
                  ->  Seq Scan on _role_closure_ctx__g c_5
                        Filter: (member = 'alice'::text)
-         InitPlan 17
+         InitPlan 16
            ->  Append
                  ->  Result
                  ->  Seq Scan on _role_closure_ctx__g c_6
                        Filter: (member = 'alice'::text)
+         InitPlan 17
+           ->  CTE Scan on g g_2
          ->  Nested Loop Anti Join
                Join Filter: ((d_1.path = rule_ctx__p2_3.obj) OR ((strpos(rule_ctx__p2_3.obj, '*'::text) > 0) AND starts_with(d_1.path, "left"(rule_ctx__p2_3.obj, (strpos(rule_ctx__p2_3.obj, '*'::text) - 1)))))
                ->  Nested Loop Semi Join
@@ -177,16 +177,16 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                      ->  Materialize
                            ->  Append
                                  ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 rule_ctx__p2_2
-                                       Index Cond: ((sub = ANY ((InitPlan 16).col1)) AND (eft = 'allow'::text))
+                                       Index Cond: ((sub = ANY ((InitPlan 15).col1)) AND (eft = 'allow'::text))
                                  ->  Subquery Scan on "*SELECT* 2_2"
                                        ->  Result
-                                             One-Time Filter: ((NOT (InitPlan 18).col1) AND (''::text = ANY ((InitPlan 16).col1)))
+                                             One-Time Filter: ((NOT (InitPlan 18).col1) AND (''::text = ANY ((InitPlan 15).col1)))
                                              InitPlan 18
                                                ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_10
                ->  Materialize
                      ->  Append
                            ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 rule_ctx__p2_3
-                                 Index Cond: ((sub = ANY ((InitPlan 17).col1)) AND (eft = 'deny'::text))
+                                 Index Cond: ((sub = ANY ((InitPlan 16).col1)) AND (eft = 'deny'::text))
                            ->  Subquery Scan on "*SELECT* 2_3"
                                  ->  Result
                                        One-Time Filter: false

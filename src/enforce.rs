@@ -1,12 +1,12 @@
 //! `pgcasbin.enforce()`: a planner hook rewrites each call into plain SQL that the planner can
-//! optimize. The call is inlined as its decision (`inline`), started from the few rows it can
-//! allow (`candidates`, `copies`), and in a top-k checked on the best rows first (`topk`).
+//! optimize, in one pass over the query (`rewrite`). A call is inlined as its check (`inline`),
+//! which starts from the few rows it can allow when it knows them (`candidates`). A query that
+//! only knows how best to run when it does is replaced by its `alternatives`.
 
+mod alternatives;
 mod candidates;
-mod copies;
 mod inline;
 mod rewrite;
-mod topk;
 
 use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
@@ -100,7 +100,7 @@ static mut PREV_PLANNER_HOOK: pg_sys::planner_hook_type = None;
 /// Registers the planner hook and its settings; called once, when the library is loaded.
 pub fn init() {
     candidates::register_gucs();
-    topk::register_gucs();
+    alternatives::register_gucs();
     rewrite::register_syscache_callback();
     register_planner_hook();
 }
@@ -127,9 +127,9 @@ unsafe extern "C-unwind" fn planner_hook(
         return plan(parse);
     }
     candidates::forget_counts();
-    let rewrite = |parse, topk| {
+    let rewrite = |parse, rounds| {
         let rewritten = candidates::with_bound_params(bound_params, || {
-            rewrite::rewrite_query(parse, &[], true, topk)
+            rewrite::rewrite_query(parse, &[], true, rounds)
         });
         if rewritten && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
             let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
@@ -140,17 +140,17 @@ unsafe extern "C-unwind" fn planner_hook(
         }
         plan(parse)
     };
-    let as_written =
-        topk::enabled().then(|| pg_sys::copyObjectImpl(parse.cast()).cast::<pg_sys::Query>());
+    let as_written = alternatives::rounds_enabled()
+        .then(|| pg_sys::copyObjectImpl(parse.cast()).cast::<pg_sys::Query>());
     let planned = rewrite(parse, false);
     match as_written {
-        Some(as_written) if topk::sorts_all_for_limit((*planned).planTree) => {
-            // The rounds are worth planning for when they cost less than the query as written,
-            // which the plan with them also holds.
-            let topk = rewrite(as_written, true);
+        Some(as_written) if alternatives::sorts_all_for_limit((*planned).planTree) => {
+            // The rounds of a top-k are worth planning for when they cost less than the query
+            // without them, which the plan with them also holds.
+            let with_rounds = rewrite(as_written, true);
             let cost = |planned: *mut pg_sys::PlannedStmt| (*(*planned).planTree).total_cost;
-            if cost(topk) < 2.0 * cost(planned) {
-                topk
+            if cost(with_rounds) < 2.0 * cost(planned) {
+                with_rounds
             } else {
                 planned
             }
