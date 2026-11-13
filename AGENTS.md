@@ -4,7 +4,7 @@ This file provides guidance to coding agents when working with code in this repo
 
 ## Coding Guidelines
 
-- Prefer a flat and shallow file layout.
+- Prefer a flat and shallow file layout. Organize the code by features, not by technical buckets, e.g., don't have api.rs, views.rs, data.rs, etc. Instead, do settings.rs, data_panel.rs, code_map.rs, etc.
 - Keep the extension generic: no application-specific columns or logic.
 
 ### Comment and Doc Conventions
@@ -16,12 +16,14 @@ This file provides guidance to coding agents when working with code in this repo
 
 ### Rust Style
 
+- Use minimal visibility for functions and variables.
 - Prefer compile-time `const`/`const fn`, or crates like `phf`.
 - Prefer an `enum` over separate const values. Consider meaningful crates like `bitflags`.
 - Don't add `#[inline]` unless a benchmark shows a gain. The crate is one `cdylib` built with fat LTO and one codegen unit, so the compiler already inlines across it.
 
 #### Naming
 
+- Use descriptive, intention-revealing names for variables, functions, modules, etc. Don't use generic names like Built, Common, View.
 - Use prefixes such as `as_...()`, `to_...()`, or `into_...()` with the appropriate `self` convention: `as_` takes `&self` for a cheap borrowed view, `to_` takes `&self` and builds an owned value, `into_` takes `self` and consumes it.
 - Lifetimes should have descriptive names, especially type lifetimes. Exceptions:
   - Type lifetimes that are extremely generic abstractions like `Cow`.
@@ -83,3 +85,10 @@ This project has a lot of SQL concatenation in code.
 
 - Implement known standard library traits instead of custom methods.
 - Prefer accepting generics (`T: Trait` or `impl Trait`) in function parameters over `dyn Trait`.
+
+## Performance and Benchmark
+
+- Reason then measure. Don't start with blind sweeping, or brainless micro/premature optimizations. Always first think about what is the bottleneck by profiling and measurements, reason the cost model. Benchmark is the last step, to verify that your reasoning is correct, if not, correct your model and repeat. Don't use benchmark to guide the optimization.
+- Avoid macro benchmark which takes more than 5 minutes to run.
+- It's meaningless to repeat a benchmark, if the run to run variance is high, either the machine is not stable -- then wait for it to stabilize, or the benchmark/implementation is broken -- then fix it. Repeating and taking average/median is for losers to cover benchmark flaw.
+- Never run full benchmark sweep without explicit approval. Only run a carefully selected subset of relevant benchmarks.
