@@ -2,6 +2,7 @@
 //! one rule row `p`, combined over the p rules by the policy effect.
 
 mod candidates;
+mod or_expansion;
 
 use crate::EXTSCHEMA;
 use crate::model::{Effect, Field, Key, Matcher, Model, Token};
@@ -300,6 +301,9 @@ impl Bound<'_> {
     }
 }
 
+/// The most disjuncts a matcher's disjunctive normal form is taken to.
+const MAX_DISJUNCTS: usize = 16;
+
 impl Deparse for Operand<'_> {
     fn deparse(&self, _: &Bound) -> Result<Sql, Error> {
         let sql = match self {
@@ -463,11 +467,13 @@ impl Deparse for FnCallExpr {
             },
             // `keyMatch(key, pattern)`: a `*` in pattern matches the rest of key
             ("keyMatch", 2) => {
-                let (key, pattern) = (text_arg(0)?, text_arg(1)?);
+                let KeyMatch {
+                    exact,
+                    has_wildcard,
+                    prefixed,
+                } = KeyMatch::new(&text_arg(0)?, &text_arg(1)?);
                 Ok(Sql::new(
-                    format!(
-                        "({key} = {pattern} or (strpos({pattern}, '*') > 0 and starts_with({key}, left({pattern}, strpos({pattern}, '*') - 1))))"
-                    ),
+                    format!("({exact} or ({has_wildcard} and {prefixed}))"),
                     SqlType::Bool,
                 ))
             }
@@ -480,6 +486,24 @@ impl Deparse for FnCallExpr {
                 SqlType::Bool,
             )),
             _ => Err(Error::UnsupportedFunction(name.to_owned())),
+        }
+    }
+}
+
+/// `keyMatch(key, pattern)` in parts: the pattern is the key, or it has a `*` and the key starts
+/// with what is before it.
+struct KeyMatch {
+    exact: String,
+    has_wildcard: String,
+    prefixed: String,
+}
+
+impl KeyMatch {
+    fn new(key: &str, pattern: &str) -> Self {
+        KeyMatch {
+            exact: format!("{key} = {pattern}"),
+            has_wildcard: format!("strpos({pattern}, '*') > 0"),
+            prefixed: format!("starts_with({key}, left({pattern}, strpos({pattern}, '*') - 1))"),
         }
     }
 }
@@ -602,27 +626,14 @@ impl Model {
             r: m.r,
             p: m.p,
         };
-        // A top-level role call on a correlated request field joins its closure, reflexive rows
-        // included, so that the planner can unnest the decision into a join with the rules.
         let root = parse(&m.expr)?;
-        let mut aliases = (1..).map(|n| format!("c{n}"));
-        let (joins, terms): (Vec<_>, Vec<_>) = conjuncts(&root)
-            .map(|term| match bound.role_join(term) {
-                Some((call, g, i, _)) if correlated.contains(i) => {
-                    let alias = aliases.next().expect("endless aliases");
-                    let rows = bound.closure_rows(call, g, &alias, None)?;
-                    Ok::<_, Error>((
-                        Some(format!(", {from}", from = rows.from_clause)),
-                        rows.where_clause,
-                    ))
-                }
-                _ => Ok((None, term.deparse(&bound)?.into_bool()?)),
-            })
-            .process_results(|terms| terms.unzip())?;
-        let joins = joins.into_iter().flatten().join("");
-        let matcher_where_clause = format!("({terms})", terms = terms.join(" and "));
         let policy = rules.map_or(&[][..], |p| &self.policies[p][..]);
-        let from_clause = format!("{rules}{joins}", rules = self.rules_from_item(rules));
+        let (joins, scans) = bound.rule_scans(
+            &root,
+            &self.rules_from_item(rules),
+            policy.len(),
+            correlated,
+        )?;
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
         let column = |field: Field| {
@@ -631,12 +642,27 @@ impl Model {
                 .position(|f| *f == field)
                 .map(|i| format!("p.v{i}"))
         };
-        let exists_matching = |eft_value: &str| match column(Field::Eft) {
-            Some(eft_column) => format!(
-                "exists (select 1 from {from_clause} where {eft_column} = {eft_value} and {matcher_where_clause})",
-                eft_value = eft_value.quote_literal()
-            ),
-            None => format!("exists (select 1 from {from_clause} where {matcher_where_clause})"),
+        let exists_matching = |eft_value: &str| {
+            let eft_condition = column(Field::Eft).map_or_else(String::new, |eft_column| {
+                format!(
+                    "{eft_column} = {eft_value} and ",
+                    eft_value = eft_value.quote_literal()
+                )
+            });
+            let exists = scans
+                .iter()
+                .map(|scan| {
+                    format!(
+                        "exists (select 1 from {rules}{joins} where {eft_condition}{where_clause})",
+                        rules = scan.rules,
+                        where_clause = scan.where_clause
+                    )
+                })
+                .join(" or ");
+            match scans.len() {
+                1 => exists,
+                _ => format!("({exists})"),
+            }
         };
         let decision = match (effect, column(Field::Eft)) {
             (Effect::DenyOverride, Some(_)) => {
@@ -651,18 +677,38 @@ impl Model {
                 )
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
+                // The first of the matching rules: those of the one scan, or the union of several.
+                let (rules, joins, matching_condition) = match &scans[..] {
+                    [scan] => (
+                        scan.rules.clone(),
+                        joins.as_str(),
+                        format!(" and {where_clause}", where_clause = scan.where_clause),
+                    ),
+                    scans => {
+                        let matching_rules = scans
+                            .iter()
+                            .map(|scan| {
+                                format!(
+                                    "select p.* from {rules}{joins} where {where_clause}",
+                                    rules = scan.rules,
+                                    where_clause = scan.where_clause
+                                )
+                            })
+                            .join(" union all ");
+                        (format!("({matching_rules}) p"), "", String::new())
+                    }
+                };
                 let subject_priority = effect == Effect::SubjectPriority;
                 let from_clause = if subject_priority {
                     format!(
                         "{rules} left join {subject_levels} l on {level_dom} = {policy_dom} \
                          and l.name = p.v0{joins}",
-                        rules = self.rules_from_item(rules),
                         subject_levels = self.subject_level_table(),
                         level_dom = self.dom_column(Key::default(), "l"),
                         policy_dom = column(Field::Dom).unwrap_or_else(|| "''".into()),
                     )
                 } else {
-                    from_clause
+                    format!("{rules}{joins}")
                 };
                 let order = column(Field::Priority)
                     .map(|priority| format!("nullif({priority}, '')::int nulls last"))
@@ -671,8 +717,8 @@ impl Model {
                     .chain(["p.id".into()])
                     .join(", ");
                 format!(
-                    "coalesce((select {eft} = 'allow' from {from_clause} where {eft} in ('allow', 'deny') \
-                     and {matcher_where_clause} order by {order} limit 1), false)"
+                    "coalesce((select {eft} = 'allow' from {from_clause} where {eft} in ('allow', 'deny')\
+                     {matching_condition} order by {order} limit 1), false)"
                 )
             }
             _ => exists_matching("allow"),

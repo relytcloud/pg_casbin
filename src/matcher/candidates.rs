@@ -1,13 +1,10 @@
 //! Candidates of a request field, listed from the rules by a matcher's disjunctive normal form:
 //! each disjunct names the values it allows the field, or allows any.
 
-use super::{Bound, Deparse, Error, Operand, equality, parse};
+use super::{Bound, Deparse, Error, MAX_DISJUNCTS, Operand, equality, parse};
 use crate::model::{Effect, Field, Key, Matcher, Model};
 use itertools::Itertools;
 use rhai::Expr;
-
-/// The most disjuncts a matcher's candidates are listed from.
-const MAX_DISJUNCTS: usize = 16;
 
 /// What `Model::compile_candidates_query` lists.
 #[derive(Clone)]
