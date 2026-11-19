@@ -116,6 +116,9 @@ call wait_replicated();
 select json_agg(d) as want from model_digest('docs') d \gset
 \c replica
 select * from model_diff('docs', :'want');
+-- The replica's tables are granted to the roles as the primary's.
+select has_table_privilege('pgcasbin_reader', 'pgcasbin._role_closure_docs__g', 'select') as reader,
+       has_table_privilege('pgcasbin_writer', 'pgcasbin.rule_docs__p', 'insert') as writer;
 select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'docs') as alice_reads_doc1,
   pgcasbin.enforce(array['alice', 'doc2', 'read'], 'docs') as alice_reads_doc2,
   pgcasbin.enforce(array['bob', 'doc2', 'write'], 'docs') as bob_writes_doc2;

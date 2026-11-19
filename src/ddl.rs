@@ -278,6 +278,24 @@ impl Model {
         )
     }
 
+    /// A query selecting the statements that grant the tables and views of model `name` to the
+    /// roles of pgcasbin: all of them for reading, the rule tables for writing. NULL before the
+    /// upgrade to 0.5.0 creates the roles, which then grants them.
+    pub fn grant_stmt_query(model: &str) -> String {
+        format!(
+            "SELECT 'GRANT SELECT ON {EXTSCHEMA}.rule_{model}, {EXTSCHEMA}.rule TO pgcasbin_reader; '
+                || pg_catalog.string_agg(pg_catalog.format(
+                    CASE WHEN pg_catalog.starts_with(relname, 'rule_')
+                        THEN 'GRANT SELECT ON %1$s TO pgcasbin_reader;
+                            GRANT INSERT, UPDATE, DELETE, TRUNCATE ON %1$s TO pgcasbin_writer'
+                        ELSE 'GRANT SELECT ON %1$s TO pgcasbin_reader'
+                    END, oid::pg_catalog.regclass), '; ')
+            FROM ({tables}) model_table
+            WHERE pg_catalog.to_regrole('pgcasbin_writer') IS NOT NULL",
+            tables = Self::tables_query(model, "oid, relname")
+        )
+    }
+
     /// A query selecting the statement that creates or replaces view pgcasbin.rule, every model's
     /// rules in Casbin's SQL adapter layout, over the views of the models in pgcasbin.model.
     pub fn create_rule_view_query() -> String {

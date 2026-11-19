@@ -1,7 +1,7 @@
 //! Casbin models as pg_casbin supports them: read from casbin-rs's [`casbin::DefaultModel`],
 //! compiled to SQL over per-model rule tables and the tables derived from them (see [`crate::ddl`],
 //! [`crate::roles`] and [`crate::matcher`]), and managed by pgcasbin.create_model/drop_model, which
-//! run as the extension owner (execute revoked from public).
+//! run as the extension owner for role pgcasbin_admin.
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, CandidateQueries, FieldSet, Unescape};
@@ -1359,7 +1359,20 @@ fn create_model_relations(
         client.update(sql.as_str(), None, &[])?;
     }
     create_rule_view(client)?;
+    grant_model_relations(client, &model.name)?;
     record_dependencies_on_model(client, &model.name)
+}
+
+/// Grants the tables and views of model `name` to roles pgcasbin_reader and pgcasbin_writer.
+fn grant_model_relations(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
+    let grant_stmt = client
+        .select(&Model::grant_stmt_query(name), Some(1), &[])?
+        .first()
+        .get_one::<&str>()?;
+    if let Some(grant_stmt) = grant_stmt {
+        client.update(grant_stmt, None, &[])?;
+    }
+    Ok(())
 }
 
 /// Drops the tables and views of model `name`, whose row of pgcasbin.model is gone.
@@ -1590,6 +1603,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                         .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
                     client.update(&compiled.create_view_stmt(), None, &[])?;
                     create_rule_view(client)?;
+                    grant_model_relations(client, model)?;
                     record_dependencies_on_model(client, model)
                 },
             )

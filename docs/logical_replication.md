@@ -1,5 +1,5 @@
 ---
-version: 0.4.1
+version: 0.5.0
 brief: Replicating models and rules from a primary to logical replication subscribers
 ---
 

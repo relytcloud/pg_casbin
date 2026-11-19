@@ -1,5 +1,5 @@
 ---
-version: 0.4.1
+version: 0.5.0
 brief: Models, rules, checks and their options
 ---
 
@@ -57,7 +57,7 @@ Every `model` argument defaults to `'default'`. Requests are `text[]` in the fie
 
 ## Models
 
-A model is Casbin `.conf` text registered under a name of up to 32 lowercase letters, digits and single underscores. Managing models requires superuser or a grant.
+A model is Casbin `.conf` text registered under a name of up to 32 lowercase letters, digits and single underscores. Managing models requires role `pgcasbin_admin` (see Roles).
 
 - `create_model(conf, model, max_hierarchy_level, role_domain_wildcard)`: register a model and create its tables and views.
 - `drop_model(model)`: drop a model with its tables and views. To change a model, drop and re-create it.
@@ -89,7 +89,7 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 
 - **Columns.** Policy tables have a column per field of their definition (`sub`, `obj`, `act`); role tables have `member`, `role` and, for `g = _, _, _`, `dom`. Fields are `text not null default ''`, so trailing fields may be left out, as Casbin stores them. Column `id` keeps insertion order, which breaks priority ties.
 - **Identity.** A rule's fields are the table's primary key: a rule is stored once. Inserting it again is a unique violation, or nothing with `on conflict do nothing`.
-- **Writes.** `insert`, `update`, `delete`, `copy` and `truncate` all keep the role closures current. Writes need the privilege on the table; grant it per table as for any other table. A failed or rolled-back write leaves nothing behind, closures included.
+- **Writes.** `insert`, `update`, `delete`, `copy` and `truncate` all keep the role closures current. Writes need the privilege on the table: role `pgcasbin_writer` has it on every rule table, or grant it per table as for any other table. A failed or rolled-back write leaves nothing behind, closures included.
 - **Write cost.** Each write statement plans the statements that keep closures current, which costs more than running them for a change of a few links: about 1 ms per statement. `set pgcasbin.cache_ivm_plans = on` keeps them prepared in the session, which makes such writes about 5 times faster; they are planned again after `analyze` and once a table they read has doubled. Bulk loads cost about the same either way. Default off.
 - **Notifications.** Every change sends `NOTIFY casbin_policy, '<model>'`, for applications that also run Casbin enforcers.
 - **Views.** `pgcasbin.rule_<model>` and `pgcasbin.rule` (with a `model` column) show the rules in Casbin's SQL adapter layout, `id`, `ptype`, `v0`..`v5`, for reading.
@@ -98,7 +98,26 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 - **Leafy roles.** A `#[pg_casbin.hints] leafy` comment line after a role definition says most of its nodes are members only, never roles: users in groups, files in folders. Its closure then keeps the ancestors of roles only, and members reach them through their own links, so adding or removing such a member writes no closure rows, the closure is smaller by about the number of members per role, and moving a folder rewrites the rows of its subfolders only. Checks join one more table. The hint is set when the model is created; it changes no decision.
 - **Deep trees.** On a role definition declared a tree, `#[pg_casbin.hints] deep` keeps each node's path to the root, one row per node, in place of a closure row per ancestor: storage shrinks by about the depth, and moving a folder rewrites one row per folder below it. With `leafy` too (`#[pg_casbin.hints] leafy, deep`), only folders with children have a path. Checks look roles up in the paths through a GIN index. Without `#[pg_casbin.constraints] tree`, `deep` is an error.
 - **Indexes, constraints and row-level security** on rule tables, extra columns included, are yours to add. Checks read the tables as the extension owner, so row-level security limits who writes rules, not what checks see. `refresh_model` re-creates only the indexes and statistics it names `<table>_casbin<n>`.
-- `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin._role_closure_<model>__<gtype>`; for a deep tree on `pgcasbin._role_path_<model>__<gtype>` instead; and for a leafy role definition on `pgcasbin.rule_<model>__<gtype>` too.
+- `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin._role_closure_<model>__<gtype>`; for a deep tree on `pgcasbin._role_path_<model>__<gtype>` instead; and for a leafy role definition on `pgcasbin.rule_<model>__<gtype>` too. Role `pgcasbin_reader` has them.
+
+## Roles
+
+`create extension` creates three roles to grant to users, each a member of the one before:
+
+| Role              | May                                                                                   |
+| ----------------- | ------------------------------------------------------------------------------------- |
+| `pgcasbin_reader` | read every model's rule tables, views and derived tables, and so call `has_link`      |
+| `pgcasbin_writer` | also `insert`, `update`, `delete` and `truncate` the rules of every model             |
+| `pgcasbin_admin`  | also `create_model`, `drop_model` and `refresh_model`                                 |
+
+```sql
+grant pgcasbin_writer to app;
+```
+
+- `enforce` needs none of them: everyone may check requests.
+- `create_model` and `refresh_model` grant a model's tables to the roles, so the grants survive re-creating a model, which grants to other roles do not.
+- For a role that writes some models or rule types only, grant on those tables instead: `grant select, insert, delete on pgcasbin.rule_docs__g to docs_app`. Row-level security narrows writes further, to some domains for example.
+- Roles belong to the cluster, not the database: every database with pg_casbin shares the three, and `drop extension` leaves them.
 
 ```
 # Extra columns of p, in a model config:

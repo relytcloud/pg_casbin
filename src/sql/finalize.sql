@@ -14,6 +14,28 @@ revoke execute on function
   @extschema@.refresh_model(text)
   from public;
 
+-- Roles to grant to users, each a member of the one before: pgcasbin_reader reads every model's
+-- rules and derived tables, pgcasbin_writer writes the rule tables, and pgcasbin_admin manages
+-- models, which grants their tables to the other two. Roles are shared by the databases of a
+-- cluster, so they may exist already and DROP EXTENSION leaves them.
+do $$
+begin
+  if pg_catalog.to_regrole('pgcasbin_reader') is null then
+    create role pgcasbin_reader nologin;
+  end if;
+  if pg_catalog.to_regrole('pgcasbin_writer') is null then
+    create role pgcasbin_writer nologin in role pgcasbin_reader;
+  end if;
+  if pg_catalog.to_regrole('pgcasbin_admin') is null then
+    create role pgcasbin_admin nologin in role pgcasbin_writer;
+  end if;
+end
+$$;
+grant execute on function
+  @extschema@.create_model(text, text, int, text), @extschema@.drop_model(text),
+  @extschema@.refresh_model(text)
+  to pgcasbin_admin;
+
 -- Reference for each object, shown by \df+ / \dt+ and obj_description(); docs/usage.md is the overview.
 comment on function @extschema@.guides() is
 'Lists the pg_casbin guides (name, brief) that guide(name) returns.';
@@ -23,11 +45,11 @@ comment on function @extschema@.usage_guide() is
 'Deprecated: use guide(), which returns the same guide, and guides() for the others.';
 
 comment on function @extschema@.create_model(text, text, int, text) is
-'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores, and creates its rule tables pgcasbin.rule_<model>__<ptype>, with a column per field and the column definitions of a #[pg_casbin.extra_columns] comment line after the definition (after a role definition, a #[pg_casbin.constraints] tree line makes its links a tree, and a #[pg_casbin.hints] line gives hints: leafy, most of its nodes are never roles, so that its closure keeps rows of roles only; deep, for a tree, keeping a path per node in place of closure rows), and view pgcasbin.rule_<model>. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Superuser or granted.';
+'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores, and creates its rule tables pgcasbin.rule_<model>__<ptype>, with a column per field and the column definitions of a #[pg_casbin.extra_columns] comment line after the definition (after a role definition, a #[pg_casbin.constraints] tree line makes its links a tree, and a #[pg_casbin.hints] line gives hints: leafy, most of its nodes are never roles, so that its closure keeps rows of roles only; deep, for a tree, keeping a path per node in place of closure rows), and view pgcasbin.rule_<model>. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Grants the tables to roles pgcasbin_reader (SELECT) and pgcasbin_writer (writes of rule tables). Needs role pgcasbin_admin.';
 comment on function @extschema@.drop_model(text) is
-'drop_model(model): drops a model with its rule tables and view. Re-create a model to change it. Superuser or granted.';
+'drop_model(model): drops a model with its rule tables and view. Re-create a model to change it. Needs role pgcasbin_admin.';
 comment on function @extschema@.refresh_model(text) is
-'refresh_model(model): recompiles a model from its stored conf with the installed pg_casbin, re-creates its views and suggested indexes (named <table>_casbin<n>) and rebuilds its role closures; rules are kept. Run by extension upgrades. Superuser or granted.';
+'refresh_model(model): recompiles a model from its stored conf with the installed pg_casbin, re-creates its views and suggested indexes (named <table>_casbin<n>) and rebuilds its role closures; rules are kept. Grants the tables to roles pgcasbin_reader and pgcasbin_writer again. Run by extension upgrades. Needs role pgcasbin_admin.';
 
 comment on function @extschema@.model_tables(text) is
 'model_tables(model): the tables of a model, its rule tables and the derived tables named with a leading _, to list in a logical replication publication of the model: alter publication p add table <each>. Empty for a model that does not exist.';
@@ -36,7 +58,7 @@ comment on function @extschema@.enforce(text[], text, text, text, text, text, te
 'enforce(request text[], model => ''default'', context => '''', r, p, e, m => '''') returns bool: true if the model allows the request, given in request_definition order: enforce(array[''alice'', d.id, ''read''], ''docs''). Like Casbin''s enforce contexts, the request is checked with definitions r<context>, p<context>, e<context> and m<context>; r, p, e or m name one of them instead: enforce(req, ''docs'', ''2'', e => ''e''). False if any argument is NULL; an error if the field count differs from the request definition, a definition does not exist, or the matcher reads fields of definitions outside the context. With literal model and context arguments, the planner inlines it into joins with the rule tables; otherwise it runs per row and a NOTICE says so.';
 
 comment on function @extschema@.has_link(text, text, text, text, text) is
-'has_link(member, role, dom => '''', gtype => ''g'', model => ''default''): Casbin HasLink. True if member reaches role directly or through other roles, in domain dom, up to max_hierarchy_level links. Needs SELECT on pgcasbin._role_closure_<model>__<gtype>, for a deep tree on pgcasbin._role_path_<model>__<gtype> instead, and for a leafy role definition on pgcasbin.rule_<model>__<gtype>.';
+'has_link(member, role, dom => '''', gtype => ''g'', model => ''default''): Casbin HasLink. True if member reaches role directly or through other roles, in domain dom, up to max_hierarchy_level links. Needs SELECT on pgcasbin._role_closure_<model>__<gtype>, for a deep tree on pgcasbin._role_path_<model>__<gtype> instead, and for a leafy role definition on pgcasbin.rule_<model>__<gtype>; role pgcasbin_reader has them.';
 comment on function @extschema@.key_match(text, text) is 'Casbin keyMatch(key, pattern): * matches any suffix, e.g. /foo/* matches /foo/bar.';
 comment on function @extschema@.key_match2(text, text) is 'Casbin keyMatch2(key, pattern): * and :name segments, e.g. /res/:id.';
 comment on function @extschema@.key_match3(text, text) is 'Casbin keyMatch3(key, pattern): * and {name} segments, e.g. /res/{id}.';
