@@ -1,0 +1,52 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_drop s2_create s1_commit s2_add s2_rules
+step s1_begin: begin;
+step s1_drop: select pgcasbin.drop_model('old');
+drop_model
+----------
+          
+(1 row)
+
+step s2_create: select new_model('b'); <waiting ...>
+step s1_commit: commit;
+step s2_create: <... completed>
+new_model
+---------
+         
+(1 row)
+
+step s2_add: insert into pgcasbin.rule_b__p (sub, obj, act) values ('bob', 'doc', 'read');
+step s2_rules: select model, v0 from pgcasbin.rule order by 1, 2;
+model|v0 
+-----+---
+b    |bob
+(1 row)
+
+
+starting permutation: s1_begin s1_create s1_add s2_create s1_commit s2_add s2_rules
+step s1_begin: begin;
+step s1_create: select new_model('a');
+new_model
+---------
+         
+(1 row)
+
+step s1_add: insert into pgcasbin.rule_a__p (sub, obj, act) values ('alice', 'doc', 'read');
+step s2_create: select new_model('b'); <waiting ...>
+step s1_commit: commit;
+step s2_create: <... completed>
+new_model
+---------
+         
+(1 row)
+
+step s2_add: insert into pgcasbin.rule_b__p (sub, obj, act) values ('bob', 'doc', 'read');
+step s2_rules: select model, v0 from pgcasbin.rule order by 1, 2;
+model|v0   
+-----+-----
+a    |alice
+b    |bob  
+old  |alice
+(3 rows)
+

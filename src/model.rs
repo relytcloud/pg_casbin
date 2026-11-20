@@ -1317,6 +1317,7 @@ fn create_model(
         })?;
     }
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
+        lock_model_table(client)?;
         let inserted = client
             .update(
                 &format!(
@@ -1499,6 +1500,17 @@ fn record_dependencies_on_model(client: &mut SpiClient, name: &str) -> Result<()
     Ok(())
 }
 
+/// Makes transactions that change pgcasbin.model run in turn until commit: each rebuilds view
+/// pgcasbin.rule from the models it sees, so it must see the ones before it.
+fn lock_model_table(client: &mut SpiClient) -> Result<(), crate::Error> {
+    client.update(
+        &format!("LOCK TABLE {EXTSCHEMA}.model IN SHARE ROW EXCLUSIVE MODE"),
+        None,
+        &[],
+    )?;
+    Ok(())
+}
+
 /// Creates or replaces view pgcasbin.rule over the views of the models in pgcasbin.model.
 fn create_rule_view(client: &mut SpiClient) -> Result<(), crate::Error> {
     let create_stmt = client
@@ -1515,6 +1527,7 @@ fn create_rule_view(client: &mut SpiClient) -> Result<(), crate::Error> {
 fn drop_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
+        lock_model_table(client)?;
         let deleted = client
             .update(
                 &format!("delete from {EXTSCHEMA}.model where name = $1 returning 1"),
@@ -1557,6 +1570,7 @@ fn model_tables(model: &str) -> Result<SetOfIterator<'static, pg_sys::Oid>, crat
 fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
+        lock_model_table(client)?;
         let compiled = stored_model(client, model, "FOR UPDATE")?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         MODELS.with(|cache| cache.borrow_mut().remove(model));
