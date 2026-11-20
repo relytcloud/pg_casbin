@@ -547,21 +547,27 @@ pub(crate) fn refresh(
         let tables = changed
             .map(|changes| changes.tables)
             .filter(|tables| !tables.is_empty());
-        match lock::lock_update(client, &compiled, gtype, tables)? {
-            IvmMode::Rebuild => {
-                compiled
-                    .rebuild_stmt_iter(gtype)
-                    .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
-            }
-            IvmMode::Update => {
-                let changes = changed.expect("transition tables come with changes");
-                if compiled.is_deep(gtype) {
-                    paths::update(client, &compiled, gtype, changes)?;
-                } else {
-                    closure::update(client, &compiled, gtype, changes)?;
+        // Updates look rows up per changed link, by index however small the planner finds a table:
+        // a scan of it per link of a large statement would cost their product.
+        // SAFETY: a Postgres global, used by this backend's thread only.
+        unsafe {
+            crate::pg::scope(&raw mut pg_sys::enable_seqscan, tables.is_none(), || {
+                match lock::lock_update(client, &compiled, gtype, tables)? {
+                    IvmMode::Rebuild => compiled
+                        .rebuild_stmt_iter(gtype)
+                        .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?,
+                    IvmMode::Update => {
+                        let changes = changed.expect("transition tables come with changes");
+                        if compiled.is_deep(gtype) {
+                            paths::update(client, &compiled, gtype, changes)?;
+                        } else {
+                            closure::update(client, &compiled, gtype, changes)?;
+                        }
+                    }
                 }
-            }
-        }
+                Ok::<_, Error>(())
+            })
+        }?;
     }
     // Reflexive rows follow the values of the rules' reflexive columns. Both writes lock the rows
     // they touch, and the delete looks for rules still holding a value in a later statement than
