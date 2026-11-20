@@ -47,3 +47,9 @@ comment on function @extschema@.refresh_model(text) is
 'refresh_model(model): recompiles a model from its stored conf with the installed pg_casbin, re-creates its views and suggested indexes (named <table>_casbin<n>) and rebuilds its role closures; rules are kept. Grants the tables to roles pgcasbin_reader and pgcasbin_writer again. Run by extension upgrades. Needs role pgcasbin_admin.';
 comment on function @extschema@.has_link(text, text, text, text, text) is
 'has_link(member, role, dom => '''', gtype => ''g'', model => ''default''): Casbin HasLink. True if member reaches role directly or through other roles, in domain dom, up to max_hierarchy_level links. Needs SELECT on pgcasbin._role_closure_<model>__<gtype>, for a deep tree on pgcasbin._role_path_<model>__<gtype> instead, and for a leafy role definition on pgcasbin.rule_<model>__<gtype>; role pgcasbin_reader has them.';
+
+-- Role links with a domain are keyed by member, domain and role; their indexes are rebuilt.
+create function @extschema@.rekey_role_links_0_4_to_0_5(model text) returns void
+  language c as 'MODULE_PATHNAME', 'rekey_role_links_0_4_to_0_5_wrapper';
+select @extschema@.rekey_role_links_0_4_to_0_5(name) from @extschema@.model order by name;
+drop function @extschema@.rekey_role_links_0_4_to_0_5(text);

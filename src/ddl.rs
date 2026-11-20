@@ -51,6 +51,15 @@ impl Model {
             .collect()
     }
 
+    /// The primary key of rule type `ptype`'s table: its fields in order, but a role definition's
+    /// domain before the role, as closure updates look a member's links up in a domain.
+    pub fn primary_key_columns(&self, ptype: impl Into<PType>) -> String {
+        match ptype.into() {
+            PType::G(gtype) if self.has_domain(gtype) => "member, dom, role".to_owned(),
+            ptype => self.field_columns(ptype).join(", "),
+        }
+    }
+
     /// Creates the model's rule tables, their change triggers, its adapter view and materialized
     /// tables.
     pub fn create_stmt_iter(&self) -> impl Iterator<Item = String> {
@@ -79,7 +88,7 @@ impl Model {
                         {tree_constraints}
                         PRIMARY KEY ({primary_key})
                     )",
-                    primary_key = field_columns.join(", ")
+                    primary_key = self.primary_key_columns(ptype)
                 );
                 for stmt in self.create_trigger_stmt_iter(ptype) {
                     yield stmt;
