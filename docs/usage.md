@@ -91,6 +91,7 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 - **Identity.** A rule's fields are the table's primary key: a rule is stored once. Inserting it again is a unique violation, or nothing with `on conflict do nothing`.
 - **Writes.** `insert`, `update`, `delete`, `copy` and `truncate` all keep the role closures current. Writes need the privilege on the table: role `pgcasbin_writer` has it on every rule table, or grant it per table as for any other table. A failed or rolled-back write leaves nothing behind, closures included.
 - **Write cost.** Each write statement plans the statements that keep closures current, which costs more than running them for a change of a few links: about 1 ms per statement. `set pgcasbin.cache_ivm_plans = on` keeps them prepared in the session, which makes such writes about 5 times faster; they are planned again after `analyze` and once a table they read has doubled. Bulk loads cost about the same either way. Default off.
+- **Bulk loads.** Load many rules with `COPY`, or one `INSERT` over array parameters: closures are updated once per statement (`guide('bulk_load')`).
 - **Notifications.** Every change sends `NOTIFY casbin_policy, '<model>'`, for applications that also run Casbin enforcers.
 - **Views.** `pgcasbin.rule_<model>` and `pgcasbin.rule` (with a `model` column) show the rules in Casbin's SQL adapter layout, `id`, `ptype`, `v0`..`v5`, for reading.
 - **Extra columns.** Rule tables can hold what the application keeps with a rule (where it came from, who wrote it, which writer it belongs to) in columns that checks never read. Declare them as SQL column definitions in a `#[pg_casbin.extra_columns]` comment line after the definition; Casbin skips the line, so the same config loads in Casbin enforcers. Extra columns are not part of a rule's identity, nor of the views. To add some to an existing model, use `alter table`.
@@ -161,6 +162,20 @@ order by d.embedding <=> $2
 limit 10;
 ```
 
+### Batch enforce
+
+To check many requests, send them as one statement: arrays of each request field, unnested into rows. The checks are planned once and run as joins with the rule tables, where a statement per request plans its check every time, which costs more than running it.
+
+```sql
+-- $1, $2, $3: text[] of equal length, one element per request.
+select r.n, pgcasbin.enforce(array[r.sub, r.obj, r.act], 'my_model') as allowed
+from unnest($1::text[], $2::text[], $3::text[]) with ordinality as r(sub, obj, act, n)
+order by r.n;
+```
+
+- Several checks per request go in the same statement: `enforce(..., 'my_model') and enforce(..., 'my_model', '2')`.
+- A single check is best sent as a prepared statement, which Postgres stops planning after a few executions.
+
 ### Enforce contexts
 
 Like Casbin's `EnforceContext`, a check uses one definition of each section:
@@ -196,6 +211,7 @@ Answers are checked against casbin-go (`tests/casbin-go`) and casbin-rs. Where t
 
 - Passing the model or context as a bind parameter or variable: correct, but no longer a join.
 - Calling `enforce` per row from the application instead of filtering in SQL.
+- Sending a statement per request to check many: send one over arrays (see Batch enforce).
 - Writing tables whose names start with `_`: they are derived from the rules and rebuilt from them.
 - Porting casbin-go matchers with `in (...)` or `=~` unchanged.
 - Comparing a request field with a number in a matcher.

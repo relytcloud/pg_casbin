@@ -4,9 +4,10 @@ from pgcasbin.guides();
         name         |                                     brief                                      |                         heading                         
 ---------------------+--------------------------------------------------------------------------------+---------------------------------------------------------
  usage               | Models, rules, checks and their options                                        | # Using pg_casbin
+ bulk_load           | Loading many rules at once with COPY or one INSERT over arrays                 | # Guide: Loading rules in bulk
  logical_replication | Replicating models and rules from a primary to logical replication subscribers | # Guide: Replicating pg_casbin with logical replication
  migrate_0_3_to_0_4  | Upgrading from 0.3 to 0.4: rule tables and application code                    | # Migrating from pg_casbin 0.3 to 0.4
-(3 rows)
+(4 rows)
 
 select pgcasbin.guide() = pgcasbin.guide('usage') as default_is_usage;
  default_is_usage 
@@ -15,7 +16,7 @@ select pgcasbin.guide() = pgcasbin.guide('usage') as default_is_usage;
 (1 row)
 
 select pgcasbin.guide('replication');
-ERROR:  guide "replication" does not exist; guides: usage, logical_replication, migrate_0_3_to_0_4
+ERROR:  guide "replication" does not exist; guides: usage, bulk_load, logical_replication, migrate_0_3_to_0_4
 select pgcasbin.guide(null) is null as null_guide;
  null_guide 
 ------------

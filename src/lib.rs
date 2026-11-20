@@ -109,6 +109,7 @@ pub mod pg_test {
 
 static GUIDES: phf::OrderedMap<&str, &str> = phf::phf_ordered_map! {
     "usage" => include_str!("../docs/usage.md"),
+    "bulk_load" => include_str!("../docs/bulk_load.md"),
     "logical_replication" => include_str!("../docs/logical_replication.md"),
     "migrate_0_3_to_0_4" => include_str!("../docs/migrate_0_3_to_0_4.md"),
 };
