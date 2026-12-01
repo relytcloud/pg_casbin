@@ -11,9 +11,6 @@ tests/isolation/output_iso
 tests/isolation/regression.diffs
 tests/isolation/regression.out
 
-# Production Casbin samples used by the replay test; never commit.
-*-casbin_model.conf
-*-casbin_rule.csv
 
 # Binary from `go build` in the casbin-go reference harness.
 /tests/casbin-go/casbin-go

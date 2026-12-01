@@ -7,7 +7,6 @@ mod closure;
 mod contexts;
 mod inlining;
 mod rule_tables;
-mod samples;
 
 use casbin::function_map::key_match;
 use casbin::{CoreApi, DefaultModel, EnforceContext, Enforcer, StringAdapter};

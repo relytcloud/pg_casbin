@@ -87,7 +87,7 @@ select pgcasbin.drop_model('prio');
  
 (1 row)
 
--- Policy definitions no matcher reads only store rules, as in the production samples.
+-- Policy definitions no matcher reads only store rules.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj

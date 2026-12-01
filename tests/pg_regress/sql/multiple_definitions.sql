@@ -46,7 +46,7 @@ select pgcasbin.refresh_model('prio');
 select pgcasbin.enforce(array['carol', 't1', '/data/secret', 'read'], 'prio', '2');
 select pgcasbin.drop_model('prio');
 
--- Policy definitions no matcher reads only store rules, as in the production samples.
+-- Policy definitions no matcher reads only store rules.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj
