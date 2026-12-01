@@ -44,6 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: pg${{ matrix.pg }}
+          cache-on-failure: true
 
       - name: Install cargo-pgrx
         run: |
