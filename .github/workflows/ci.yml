@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PGRX_VERSION: 0.18.1
+
+jobs:
+  test:
+    name: Postgres ${{ matrix.pg }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Postgres ${{ matrix.pg }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}
+          # cargo pgrx installs the extension as the runner user.
+          sudo chmod -R a+rwX "$($PG_CONFIG --pkglibdir)" "$($PG_CONFIG --sharedir)/extension"
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: pg${{ matrix.pg }}
+          cache-on-failure: true
+
+      - name: Install cargo-pgrx
+        run: |
+          cargo pgrx --version 2>/dev/null | grep -qx "cargo-pgrx $PGRX_VERSION" \
+            || cargo install --locked cargo-pgrx --version "$PGRX_VERSION"
+          cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: >
+          cargo clippy --locked --no-default-features
+          --features "pg${{ matrix.pg }} pg_test pg_bench" --all-targets -- -D warnings
+
+      - name: Unit and differential tests
+        run: cargo pgrx test pg${{ matrix.pg }}
+
+      - name: Install the release build
+        run: cargo pgrx install --release --pg-config "$PG_CONFIG"
+
+      - name: Regression and isolation tests
+        run: |
+          cargo pgrx start pg${{ matrix.pg }}
+          PGHOST=localhost PGPORT=288${{ matrix.pg }} make installcheck PG_CONFIG="$PG_CONFIG"
+          cargo pgrx stop pg${{ matrix.pg }}
+
+      - name: Logical replication tests
+        run: make check-repl PG_CONFIG="$PG_CONFIG"
+
+      - name: Upload regression diffs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: regression-pg${{ matrix.pg }}
+          path: |
+            tests/**/regression.diffs
+            tests/**/log
+          if-no-files-found: ignore
