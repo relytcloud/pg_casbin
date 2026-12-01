@@ -1,16 +1,22 @@
 # pg_casbin
 
-Casbin-compatible authorization inside Postgres. Each rule type of a Casbin model is a table with
-a column per field, written with plain SQL; `pgcasbin.enforce()` checks requests, and a planner hook inlines those checks
-so Postgres can join them with the rest of a query (for example a vector search filtered by
-permissions).
+Casbin-compatible authorization inside Postgres. Enforce with other filters.
 
 ## Requirements
 
 - Postgres 17 or 18.
-- `session_preload_libraries = 'pg_casbin'` (or `shared_preload_libraries`), so the planner hook
-  is active for every query. Without it, queries still return correct results, but `enforce()`
-  is not rewritten into joins until the library has been loaded.
+- `session_preload_libraries = 'pg_casbin'` (or `shared_preload_libraries`).
+
+## Install
+
+pg_casbin is a standard [pgrx](https://github.com/pgcentralfoundation/pgrx) extension. `rustup` picks
+up the pinned nightly from `rust-toolchain.toml`.
+
+```sh
+cargo install --locked cargo-pgrx --version 0.18.1
+cargo pgrx init --pg17 "$(which pg_config)"   # or --pg18
+cargo pgrx install --release
+```
 
 ## Example
 
@@ -39,9 +45,3 @@ select obj, act from pgcasbin.rule_docs__p where sub = 'reader';
 ```
 
 More examples are in `tests/pg_regress/sql/`.
-
-## Documentation
-
-[`docs/usage.md`](docs/usage.md), also returned by `select pgcasbin.guide();`, covers models,
-rules and checks, what Casbin features are supported ("Models"), and how answers differ from
-casbin-go and casbin-rs ("Differences from Casbin").
