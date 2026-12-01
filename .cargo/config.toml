@@ -3,4 +3,5 @@
 rustflags = ["-Clink-arg=-Wl,-undefined,dynamic_lookup"]
 
 [target.'cfg(target_os="linux")']
-rustflags = ["-Clink-arg=-Wl,--unresolved-symbols=ignore-all"]
+# rust-lld makes test binaries require the Postgres symbols at startup; GNU ld does not.
+rustflags = ["-Clink-arg=-Wl,--unresolved-symbols=ignore-all", "-Clinker-features=-lld"]
