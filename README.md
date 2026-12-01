@@ -1,6 +1,7 @@
-# pg_casbin
+<h1 align="center">pg_casbin</h1>
 
-Casbin-compatible authorization inside Postgres. Enforce with other filters.
+[Casbin](https://casbin.org)-compatible authorization inside Postgres. It fuses enforce with a
+query's other filters for a better plan.
 
 ## Requirements
 
@@ -9,8 +10,7 @@ Casbin-compatible authorization inside Postgres. Enforce with other filters.
 
 ## Install
 
-pg_casbin is a standard [pgrx](https://github.com/pgcentralfoundation/pgrx) extension. `rustup` picks
-up the pinned nightly from `rust-toolchain.toml`.
+pg_casbin is a [pgrx](https://github.com/pgcentralfoundation/pgrx) extension.
 
 ```sh
 cargo install --locked cargo-pgrx --version 0.18.1
@@ -39,9 +39,36 @@ $$, 'docs');
 insert into pgcasbin.rule_docs__p (sub, obj, act) values ('reader', 'doc1', 'read');
 insert into pgcasbin.rule_docs__g (member, role) values ('alice', 'reader');
 
-select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'docs');              -- true
+-- Check one request.
+select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'docs');  -- true
+-- Filter your own table by permission.
 select id from documents d where pgcasbin.enforce(array['alice', d.id, 'read'], 'docs');
+-- Rules are plain tables.
 select obj, act from pgcasbin.rule_docs__p where sub = 'reader';
 ```
 
-More examples are in `tests/pg_regress/sql/`.
+## Top-k search over permitted rows
+
+Without pg_casbin, the application has to pick one:
+
+- **Post-filter**. Search first, then drop what the user may not read, fetching again until there
+  are k results. Slow for a user who may read little.
+- **Pre-filter**. List what the user may read first, then search within it. Slow for a user who
+  may read a lot.
+
+With pg_casbin, search and enforce are one query, and Postgres picks the cheaper order for each
+user. This works with vector and full-text indexes such as
+[pgvector](https://github.com/pgvector/pgvector) and
+[pg_search](https://github.com/paradedb/paradedb).
+
+```sql
+-- $1 = user, $2 = query embedding
+select id from documents d
+where pgcasbin.enforce(array[$1, d.id, 'read'], 'docs')
+order by d.embedding <=> $2
+limit 10;
+```
+
+## License
+
+[Apache-2.0](LICENSE)
