@@ -2,7 +2,9 @@
 name = "pg_casbin"
 version = "0.5.0"
 edition = "2024"
+description = "Casbin-compatible authorization inside Postgres"
 license = "Apache-2.0"
+repository = "https://github.com/relytcloud/pg_casbin"
 
 [lib]
 crate-type = ["cdylib"]
