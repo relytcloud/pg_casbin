@@ -4,11 +4,11 @@
 //! checking rows until it finds them. The check still decides, unless the candidates are exactly
 //! the values allowed; see `Model::compile_candidates_query`.
 
-use super::inline::inline_expr;
+use super::inline::{inline_expr, reads_column};
 use crate::EXTSCHEMA;
 use crate::matcher::CandidateQueries;
 use crate::model::{Context, Model};
-use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
+use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag};
@@ -224,11 +224,9 @@ unsafe fn listed_field(fields: &[*mut pg_sys::Node], known: &[Option<Known>]) ->
         .filter(|&i| pg_sys::contain_var_clause(fields[i]))
         .collect_vec();
     let listed = if here.is_empty() {
-        let reads_column =
-            |node: *mut pg_sys::Node| matches!((*node).type_, NodeTag::T_Var | NodeTag::T_Query);
         unknown
             .into_iter()
-            .filter(|&i| any_node(fields[i], reads_column))
+            .filter(|&i| reads_column(fields[i]))
             .collect_vec()
     } else {
         here

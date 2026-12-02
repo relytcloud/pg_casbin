@@ -44,7 +44,7 @@ from (values (array['alice', 'data', 'read']),
              (array['bob', 'data', 'write'])) v(r);
 
 -- A model chosen at run time cannot be inlined.
-select pgcasbin.enforce(array['alice', 'data', 'read'], 'rb' || 'ac');
+select pgcasbin.enforce(array['alice', obj, 'read'], 'rb' || 'ac') from (values ('data')) v(obj);
 reset client_min_messages;
 
 -- Rules that apply to alice through her roles.
