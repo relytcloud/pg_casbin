@@ -21,13 +21,13 @@ impl Model {
     }
 
     /// `pgcasbin.rule_{name}__{ptype}`, the rules of one rule type.
-    pub const fn rule_table(&self, ptype: impl [const] Into<PType>) -> impl fmt::Display + '_ {
+    pub fn rule_table(&self, ptype: impl Into<PType>) -> impl fmt::Display + '_ {
         let relname = self.rule_relname(ptype);
         fmt::from_fn(move |f| write!(f, "{EXTSCHEMA}.{relname}"))
     }
 
     /// `rule_{name}__{ptype}`, `rule_table` without the schema.
-    const fn rule_relname(&self, ptype: impl [const] Into<PType>) -> impl fmt::Display + '_ {
+    fn rule_relname(&self, ptype: impl Into<PType>) -> impl fmt::Display + '_ {
         let ptype = ptype.into();
         fmt::from_fn(move |f| write!(f, "rule_{name}__{ptype}", name = self.name))
     }

@@ -5,7 +5,7 @@
 //! Every `model` argument of the SQL functions defaults to the model named 'default'; it is a
 //! literal, not a setting, so cached plans compiled against it cannot go stale.
 
-#![feature(const_convert, const_trait_impl, gen_blocks)]
+#![feature(gen_blocks)]
 // Unsafe fns are thin FFI wrappers; their bodies stay unsafe as in edition 2021.
 #![allow(unsafe_op_in_unsafe_fn)]
 
