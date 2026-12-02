@@ -176,7 +176,7 @@ impl<const SECTION: char> Key<SECTION> {
         (1..=u8::MAX).map(Self::new)
     }
 
-    fn offset(self) -> usize {
+    const fn offset(self) -> usize {
         usize::from(self.0.get() - 1)
     }
 }
@@ -236,13 +236,13 @@ pub enum PType {
 // TODO: merge the variant into the key's byte, as 1 bit and a 7-bit key.
 const _: () = assert!(size_of::<PType>() == 2 && size_of::<Option<PType>>() == 2);
 
-impl From<Key<'p'>> for PType {
+const impl From<Key<'p'>> for PType {
     fn from(p: Key<'p'>) -> Self {
         PType::P(p)
     }
 }
 
-impl From<Key<'g'>> for PType {
+const impl From<Key<'g'>> for PType {
     fn from(g: Key<'g'>) -> Self {
         PType::G(g)
     }

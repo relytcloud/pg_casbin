@@ -16,18 +16,18 @@ use strum::IntoEnumIterator;
 
 impl Model {
     /// `pgcasbin.rule_{name}`, the view of the model's rules in Casbin's SQL adapter layout.
-    fn rule_view(&self) -> impl fmt::Display + '_ {
+    const fn rule_view(&self) -> impl fmt::Display + '_ {
         fmt::from_fn(|f| write!(f, "{EXTSCHEMA}.rule_{name}", name = self.name))
     }
 
     /// `pgcasbin.rule_{name}__{ptype}`, the rules of one rule type.
-    pub fn rule_table(&self, ptype: impl Into<PType>) -> impl fmt::Display + '_ {
+    pub const fn rule_table(&self, ptype: impl [const] Into<PType>) -> impl fmt::Display + '_ {
         let relname = self.rule_relname(ptype);
         fmt::from_fn(move |f| write!(f, "{EXTSCHEMA}.{relname}"))
     }
 
     /// `rule_{name}__{ptype}`, `rule_table` without the schema.
-    fn rule_relname(&self, ptype: impl Into<PType>) -> impl fmt::Display + '_ {
+    const fn rule_relname(&self, ptype: impl [const] Into<PType>) -> impl fmt::Display + '_ {
         let ptype = ptype.into();
         fmt::from_fn(move |f| write!(f, "rule_{name}__{ptype}", name = self.name))
     }
