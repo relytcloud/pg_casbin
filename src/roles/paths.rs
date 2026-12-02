@@ -21,25 +21,22 @@ impl Model {
     }
 
     /// Creates the path table of tree `gtype`. A path holding its node twice is a cycle.
-    pub(super) fn create_path_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_path_table_stmt(&self, gtype: Key<'g'>) -> String {
         let (dom_def, key) = if self.has_domain(gtype) {
             ("dom text NOT NULL,", "member, dom")
         } else {
             ("", "member")
         };
-        std::fmt::from_fn(move |f| {
-            write!(
-                f,
-                "CREATE TABLE {table} (
-                    member text NOT NULL,
-                    {dom_def}
-                    path text[] NOT NULL,
-                    CONSTRAINT acyclic CHECK (NOT member = ANY (path[2:])),
-                    PRIMARY KEY ({key})
-                )",
-                table = self.path_table(gtype)
-            )
-        })
+        format!(
+            "CREATE TABLE {table} (
+                member text NOT NULL,
+                {dom_def}
+                path text[] NOT NULL,
+                CONSTRAINT acyclic CHECK (NOT member = ANY (path[2:])),
+                PRIMARY KEY ({key})
+            )",
+            table = self.path_table(gtype)
+        )
     }
 
     /// Updates the paths of tree `gtype` after a statement changed links (`new_rows` those it

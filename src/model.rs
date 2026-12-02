@@ -1596,7 +1596,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                     // Adds those an older pg_casbin did not create.
                     let (tables, create_stmts): (Vec<_>, Vec<_>) = compiled
                         .derived_table_iter()
-                        .map(|table| (table.to_string(), table.create_stmt().to_string()))
+                        .map(|table| (table.to_string(), table.create_stmt()))
                         .unzip();
                     let create_stmt = client
                         .select(

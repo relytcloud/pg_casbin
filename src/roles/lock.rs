@@ -27,24 +27,21 @@ impl Model {
     }
 
     /// Creates the node table of role definition `gtype`.
-    pub(super) fn create_node_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_node_table_stmt(&self, gtype: Key<'g'>) -> String {
         let dom_def = if self.has_domain(gtype) {
             "dom text NOT NULL,"
         } else {
             ""
         };
-        std::fmt::from_fn(move |f| {
-            write!(
-                f,
-                "CREATE TABLE {node_table} (
-                    {dom_def}
-                    member text NOT NULL,
-                    PRIMARY KEY ({node_key})
-                )",
-                node_table = self.node_table(gtype),
-                node_key = self.node_key_columns(gtype)
-            )
-        })
+        format!(
+            "CREATE TABLE {node_table} (
+                {dom_def}
+                member text NOT NULL,
+                PRIMARY KEY ({node_key})
+            )",
+            node_table = self.node_table(gtype),
+            node_key = self.node_key_columns(gtype)
+        )
     }
 
     /// One round of node locking for a closure update: two updates interfere only if one rewrites

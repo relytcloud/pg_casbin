@@ -11,7 +11,7 @@ use crate::roles::{DerivedKind, DerivedTable};
 use itertools::Itertools;
 use rhai::Expr;
 use std::collections::HashMap;
-use std::fmt::{self, Display};
+use std::fmt;
 use strum::IntoEnumIterator;
 
 impl Model {
@@ -96,10 +96,7 @@ impl Model {
             }
             yield self.create_view_stmt();
         }
-        .chain(
-            self.derived_table_iter()
-                .map(|table| table.create_stmt().to_string()),
-        )
+        .chain(self.derived_table_iter().map(DerivedTable::create_stmt))
     }
 
     /// Adds the reflexive closure rows of value '' to a new model's materialized tables.
@@ -207,7 +204,7 @@ impl Model {
             .scan(HashMap::new(), |counts, suggested| {
                 let n = counts.entry(suggested.table()).or_insert(0);
                 *n += 1;
-                Some(suggested.create_stmt(self, *n).to_string())
+                Some(suggested.create_stmt(self, *n))
             })
     }
 
@@ -426,70 +423,63 @@ impl Suggested {
     }
 
     /// Creates it as the `n`th suggested object on its table.
-    fn create_stmt(self, model: &Model, n: usize) -> impl fmt::Display + '_ {
-        fmt::from_fn(move |f| {
-            let relname = fmt::from_fn(|f| match self {
-                Self::Bound(p, ..) => model.rule_relname(p).fmt(f),
-                Self::Links(g) => model.rule_relname(g).fmt(f),
-                Self::Closure(g, _) => DerivedTable::Closure(model, g).relname().fmt(f),
-                Self::Paths(g) => DerivedTable::Path(model, g).relname().fmt(f),
-            });
-            let name = fmt::from_fn(|f| write!(f, "{relname}{suffix}{n}", suffix = Self::SUFFIX));
-            let table = fmt::from_fn(|f| write!(f, "{EXTSCHEMA}.{relname}"));
-            match self {
-                Self::Bound(p, columns, kind) => {
-                    let fields = model.field_columns(p);
-                    let column = |i: usize| &fields[i];
-                    match kind {
-                        BoundKind::Index { lead } => write!(
-                            f,
-                            "CREATE INDEX {name} ON {table} ({columns})",
-                            columns = std::iter::once(lead)
-                                .chain(columns.remove(lead).iter())
-                                .map(column)
-                                .format(", ")
-                        ),
-                        BoundKind::Statistics => write!(
-                            f,
-                            "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
-                            columns = columns.iter().map(column).format(", ")
-                        ),
-                    }
+    fn create_stmt(self, model: &Model, n: usize) -> String {
+        let relname = match self {
+            Self::Bound(p, ..) => model.rule_relname(p).to_string(),
+            Self::Links(g) => model.rule_relname(g).to_string(),
+            Self::Closure(g, _) => DerivedTable::Closure(model, g).relname().to_string(),
+            Self::Paths(g) => DerivedTable::Path(model, g).relname().to_string(),
+        };
+        let name = format!("{relname}{suffix}{n}", suffix = Self::SUFFIX);
+        let table = format!("{EXTSCHEMA}.{relname}");
+        match self {
+            Self::Bound(p, columns, kind) => {
+                let fields = model.field_columns(p);
+                let column = |i: usize| &fields[i];
+                match kind {
+                    BoundKind::Index { lead } => format!(
+                        "CREATE INDEX {name} ON {table} ({columns})",
+                        columns = std::iter::once(lead)
+                            .chain(columns.remove(lead).iter())
+                            .map(column)
+                            .format(", ")
+                    ),
+                    BoundKind::Statistics => format!(
+                        "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
+                        columns = columns.iter().map(column).format(", ")
+                    ),
                 }
-                Self::Closure(g, kind) => {
-                    let has_domain = model.has_domain(g);
-                    match kind {
-                        ClosureKind::Index => write!(
-                            f,
-                            "CREATE INDEX {name} ON {table} ({columns})",
-                            columns = if has_domain {
-                                "role, dom, member"
-                            } else {
-                                "role, member"
-                            }
-                        ),
-                        ClosureKind::Statistics => write!(
-                            f,
-                            "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
-                            columns = if has_domain {
-                                "dom, member, role"
-                            } else {
-                                "member, role"
-                            }
-                        ),
-                    }
-                }
-                Self::Links(g) => write!(
-                    f,
-                    "CREATE INDEX {name} ON {table} ({columns})",
-                    columns = if model.has_domain(g) {
-                        "role, dom"
-                    } else {
-                        "role"
-                    }
-                ),
-                Self::Paths(_) => write!(f, "CREATE INDEX {name} ON {table} USING gin (path)"),
             }
-        })
+            Self::Closure(g, kind) => {
+                let has_domain = model.has_domain(g);
+                match kind {
+                    ClosureKind::Index => format!(
+                        "CREATE INDEX {name} ON {table} ({columns})",
+                        columns = if has_domain {
+                            "role, dom, member"
+                        } else {
+                            "role, member"
+                        }
+                    ),
+                    ClosureKind::Statistics => format!(
+                        "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
+                        columns = if has_domain {
+                            "dom, member, role"
+                        } else {
+                            "member, role"
+                        }
+                    ),
+                }
+            }
+            Self::Links(g) => format!(
+                "CREATE INDEX {name} ON {table} ({columns})",
+                columns = if model.has_domain(g) {
+                    "role, dom"
+                } else {
+                    "role"
+                }
+            ),
+            Self::Paths(_) => format!("CREATE INDEX {name} ON {table} USING gin (path)"),
+        }
     }
 }
