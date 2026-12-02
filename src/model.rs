@@ -15,7 +15,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU8;
-use std::ops::Index;
+use std::ops;
 use std::rc::Rc;
 use strum::IntoEnumIterator;
 
@@ -182,7 +182,7 @@ impl<const SECTION: char> Key<SECTION> {
 }
 
 /// A section's definitions by key: `policies[Key::<'p'>::new(2)]` is `p2`'s.
-impl<T, const SECTION: char> Index<Key<SECTION>> for Vec<T> {
+impl<T, const SECTION: char> ops::Index<Key<SECTION>> for Vec<T> {
     type Output = T;
 
     fn index(&self, key: Key<SECTION>) -> &T {
