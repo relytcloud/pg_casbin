@@ -146,6 +146,8 @@ pub struct Model {
     // Per-backend state, not stored in pgcasbin.model.
     /// The decision query of each [`Context`], prepared on its first enforce().
     prepared_decisions: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
+    /// The queries counting candidates while planning, prepared on first use.
+    prepared_counts: Memo<PreparedCount, Rc<spi::OwnedPreparedStatement>>,
     /// The has_link query of each role definition, prepared on its first has_link().
     prepared_has_links: Memo<Key<'g'>, Rc<spi::OwnedPreparedStatement>>,
     /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
@@ -279,6 +281,10 @@ pub struct Context {
     pub e: Key<'e'>,
     pub m: Key<'m'>,
 }
+
+/// A kept query counting candidates: its context, the request field listed, and the limit it
+/// counts up to.
+pub(crate) type PreparedCount = (Context, usize, i64);
 
 /// `r2, p, e, m2`
 impl fmt::Display for Context {
@@ -753,6 +759,7 @@ impl Model {
             extra_columns,
             role_flags,
             prepared_decisions: Memo::default(),
+            prepared_counts: Memo::default(),
             prepared_has_links: Memo::default(),
             ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
@@ -993,6 +1000,16 @@ impl Model {
     ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
         self.prepared_decisions
             .get_or_try_insert_with(enforce_context, |_| false, prepare)
+    }
+
+    /// The query counting the candidates of `count`, prepared by `prepare` on first use.
+    pub(crate) fn prepared_count<E>(
+        &self,
+        count: PreparedCount,
+        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
+    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
+        self.prepared_counts
+            .get_or_try_insert_with(count, |_| false, prepare)
     }
 
     /// The has_link query of role definition `g`, prepared by `prepare` on first use.
