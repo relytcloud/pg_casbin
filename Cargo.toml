@@ -69,3 +69,5 @@ implicit_clone = "warn"
 needless_collect = "warn"
 iter_on_single_items = "warn"
 iter_on_empty_collections = "warn"
+
+[workspace]
