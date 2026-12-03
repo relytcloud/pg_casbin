@@ -317,7 +317,8 @@ m = r.sub == p.sub && r.obj == p.obj && ipMatch(r.ip, p.ip)
         setup("ext", ACL, "p, alice, data, read");
         let plan = || {
             texts(
-                "explain (costs off) select pgcasbin.enforce(array['alice', 'data', 'read'], 'ext')",
+                "explain (costs off) select pgcasbin.enforce(array['alice', obj, 'read'], 'ext') \
+                 from (values ('data')) v(obj)",
             )
             .join("\n")
         };
@@ -339,9 +340,26 @@ m = r.sub == p.sub && r.obj == p.obj && ipMatch(r.ip, p.ip)
         setup("nested", ACL, "p, alice, data, read");
         let plan = texts(
             "explain (costs off) \
-             select pg_catalog.booleq(pgcasbin.enforce(array['alice', 'data', 'read'], 'nested'), true)",
+             select pg_catalog.booleq(pgcasbin.enforce(array['alice', obj, 'read'], 'nested'), true) \
+             from (values ('data')) v(obj)",
         )
         .join("\n");
         assert!(plan.contains("rule_nested__p"), "{plan}");
+    }
+
+    #[pg_test]
+    fn enforce_reading_no_column_runs_once_as_the_function() {
+        setup("once", ACL, "p, alice, data, read");
+        let query = "select id, pgcasbin.enforce(array['alice', 'data', 'read'], 'once' || '') \
+                     from generate_series(1, 3) id";
+        let plan = texts(&format!("explain (costs off, verbose) {query}")).join("\n");
+        assert!(
+            plan.contains("InitPlan") && !plan.contains("rule_once__p"),
+            "{plan}"
+        );
+        assert_eq!(
+            texts(&format!("select e::text from ({query}) q(id, e)")),
+            ["true"; 3]
+        );
     }
 }

@@ -4,11 +4,11 @@
 //! checking rows until it finds them. The check still decides, unless the candidates are exactly
 //! the values allowed; see `Model::compile_candidates_query`.
 
-use super::inline::inline_expr;
+use super::inline::{inline_expr, reads_column};
 use crate::EXTSCHEMA;
 use crate::matcher::CandidateQueries;
-use crate::model::{Context, Model};
-use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
+use crate::model::{Context, Model, PreparedCount};
+use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag};
@@ -16,6 +16,7 @@ use pgrx::prelude::*;
 use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, Internal, JsonB, PgList};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::rc::Rc;
 
@@ -58,15 +59,14 @@ pub(super) fn register_gucs() {
     );
 }
 
-/// A count query, its arguments and its result.
-type Counted = (String, Vec<Option<String>>, i64);
+/// A count query and its arguments.
+type Counted = (String, Vec<Option<String>>);
 
 /// What is known while a statement is planned, however often it is rewritten.
 pub(super) struct PlanTime {
     /// The parameters bound for the plan being made, if any.
     bound_params: pg_sys::ParamListInfo,
-    /// The candidates counted, by count query and arguments.
-    counts: RefCell<Vec<Counted>>,
+    counts: RefCell<HashMap<Counted, i64>>,
 }
 
 impl PlanTime {
@@ -224,11 +224,9 @@ unsafe fn listed_field(fields: &[*mut pg_sys::Node], known: &[Option<Known>]) ->
         .filter(|&i| pg_sys::contain_var_clause(fields[i]))
         .collect_vec();
     let listed = if here.is_empty() {
-        let reads_column =
-            |node: *mut pg_sys::Node| matches!((*node).type_, NodeTag::T_Var | NodeTag::T_Query);
         unknown
             .into_iter()
-            .filter(|&i| any_node(fields[i], reads_column))
+            .filter(|&i| reads_column(fields[i]))
             .collect_vec()
     } else {
         here
@@ -270,34 +268,42 @@ fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) -> String {
 }
 
 /// The count of `count_query` for request field values `values`, run once per planned statement.
-fn count_candidates(plan_time: &PlanTime, count_query: String, values: &[Option<&str>]) -> i64 {
-    let counted = plan_time
-        .counts
-        .borrow()
-        .iter()
-        .find(|(query, args, _)| {
-            *query == count_query && args.iter().map(Option::as_deref).eq(values.iter().copied())
+/// The model keeps its plan as `kept`, if the query is the same whatever the request.
+fn count_candidates(
+    plan_time: &PlanTime,
+    model: &Model,
+    kept: Option<PreparedCount>,
+    count_query: String,
+    values: &[Option<&str>],
+) -> i64 {
+    let counted: Counted = (
+        count_query,
+        values.iter().map(|v| v.map(str::to_owned)).collect(),
+    );
+    if let Some(&count) = plan_time.counts.borrow().get(&counted) {
+        return count;
+    }
+    let count = crate::pg::privileged(|| {
+        Spi::connect(|client| {
+            let prepare = || {
+                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); values.len()];
+                Ok::<_, pgrx::spi::SpiError>(Rc::new(client.prepare(&*counted.0, &types)?.keep()))
+            };
+            let statement = match kept {
+                Some(kept) => model.prepared_count(kept, prepare)?,
+                None => prepare()?,
+            };
+            let args: Vec<DatumWithOid> = values.iter().map(|&v| v.into()).collect();
+            client
+                .select(&*statement, Some(1), &args)?
+                .first()
+                .get_one::<i64>()
         })
-        .map(|&(_, _, count)| count);
-    counted.unwrap_or_else(|| {
-        let count = crate::pg::privileged(|| {
-            Spi::connect(|client| {
-                let args: Vec<_> = values.iter().map(|&v| v.into()).collect();
-                client
-                    .select(&count_query, Some(1), &args)?
-                    .first()
-                    .get_one::<i64>()
-            })
-        })
-        .unwrap_or_pg_error()
-        .unwrap_or_default();
-        let args = values.iter().map(|v| v.map(str::to_owned)).collect();
-        plan_time
-            .counts
-            .borrow_mut()
-            .push((count_query, args, count));
-        count
     })
+    .unwrap_or_pg_error()
+    .unwrap_or_default();
+    plan_time.counts.borrow_mut().insert(counted, count);
+    count
 }
 
 impl Candidates {
@@ -347,7 +353,18 @@ impl Candidates {
         let (gating_qual, qual) = if at_plan_time {
             let count_query =
                 format!("SELECT count(*) FROM ({candidates_query} LIMIT {over_limit}) candidates");
-            let count = count_candidates(plan_time, count_query, &query_args(&known).collect_vec());
+            // Sets are written into the query, which then is of this request alone.
+            let kept = known
+                .iter()
+                .all(|k| !matches!(k, Some(Known::Set(_))))
+                .then_some((enforce_context, field, limit));
+            let count = count_candidates(
+                plan_time,
+                model,
+                kept,
+                count_query,
+                &query_args(&known).collect_vec(),
+            );
             if count > limit {
                 return None;
             }

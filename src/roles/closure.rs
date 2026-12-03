@@ -23,33 +23,30 @@ impl Model {
     }
 
     /// Creates the closure table of role definition `gtype`.
-    pub(super) fn create_closure_table_stmt(&self, gtype: Key<'g'>) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_closure_table_stmt(&self, gtype: Key<'g'>) -> String {
         // Reflexive rows (depth 0) hold in every domain; they are stored in domain ''.
-        std::fmt::from_fn(move |f| {
-            write!(
-                f,
-                "CREATE TABLE {closure_table} (
-                    member text NOT NULL,
-                    role text NOT NULL,
-                    {dom_def}
-                    depth int NOT NULL CHECK (depth >= 0),
-                    {acyclic_constraint}
-                    PRIMARY KEY ({closure_key})
-                )",
-                closure_table = self.closure_table(gtype),
-                closure_key = self.closure_key_columns(gtype),
-                dom_def = if self.has_domain(gtype) {
-                    "dom text NOT NULL,"
-                } else {
-                    ""
-                },
-                acyclic_constraint = if self.is_tree(gtype) {
-                    "CONSTRAINT acyclic CHECK (member <> role OR depth = 0),"
-                } else {
-                    ""
-                }
-            )
-        })
+        format!(
+            "CREATE TABLE {closure_table} (
+                member text NOT NULL,
+                role text NOT NULL,
+                {dom_def}
+                depth int NOT NULL CHECK (depth >= 0),
+                {acyclic_constraint}
+                PRIMARY KEY ({closure_key})
+            )",
+            closure_table = self.closure_table(gtype),
+            closure_key = self.closure_key_columns(gtype),
+            dom_def = if self.has_domain(gtype) {
+                "dom text NOT NULL,"
+            } else {
+                ""
+            },
+            acyclic_constraint = if self.is_tree(gtype) {
+                "CONSTRAINT acyclic CHECK (member <> role OR depth = 0),"
+            } else {
+                ""
+            }
+        )
     }
 
     /// Adds reflexive closure rows (member = role, depth 0) of role definition `gtype` for the

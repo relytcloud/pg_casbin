@@ -84,6 +84,7 @@ This project has a lot of SQL concatenation in code.
 #### Traits
 
 - Implement known standard library traits instead of custom methods.
+- When implementing a non-prelude `std` trait, qualify it with its module, e.g. `use std::fmt;` then `impl fmt::Display for Foo`, instead of importing the trait itself.
 - Prefer accepting generics (`T: Trait` or `impl Trait`) in function parameters over `dyn Trait`.
 
 ## Performance and Benchmark

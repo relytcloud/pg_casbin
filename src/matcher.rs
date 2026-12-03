@@ -12,6 +12,7 @@ pub use candidates::CandidateQueries;
 use itertools::Itertools;
 use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
+use std::ops;
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
 /// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
@@ -26,7 +27,7 @@ pub enum Operand<'expr> {
 /// A parsed matcher, which derefs to its single expression.
 pub struct Parsed(rhai::AST);
 
-impl std::ops::Deref for Parsed {
+impl ops::Deref for Parsed {
     type Target = Expr;
 
     fn deref(&self) -> &Expr {

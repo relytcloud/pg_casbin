@@ -222,6 +222,15 @@ pub(super) unsafe fn check(
     plan_time: &PlanTime,
     at_run_time: bool,
 ) -> Option<Check> {
+    // A call reading no column decides once per statement, which the function does with the plan
+    // it keeps; a decision planned inline would cost a statement planned each time more.
+    if !reads_column(call.cast()) && !pg_sys::contain_volatile_functions(call.cast()) {
+        return Some(Check {
+            quals: vec![],
+            decision: inline_expr("SELECT (SELECT $1)", &[pg_sys::BOOLOID], &[call.cast()]),
+            candidates: None,
+        });
+    }
     let Inlinable {
         model,
         enforce_context,
@@ -275,6 +284,13 @@ pub(super) unsafe fn check(
         quals: guard.into_iter().chain(not_null).collect(),
         decision,
         candidates,
+    })
+}
+
+/// Whether `expr` reads a column, of its query or an enclosing one.
+pub(super) unsafe fn reads_column(expr: *mut pg_sys::Node) -> bool {
+    any_node(expr, |node| {
+        matches!((*node).type_, NodeTag::T_Var | NodeTag::T_Query)
     })
 }
 

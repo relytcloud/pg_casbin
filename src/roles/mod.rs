@@ -23,7 +23,6 @@ use pgrx::spi::{OwnedPreparedStatement, SpiClient};
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 use std::cell::Cell;
 use std::fmt;
-use std::fmt::Display;
 use std::rc::Rc;
 
 /// A table derived from a model's role links, named `{prefix}_{model}__{gtype}`, or
@@ -72,13 +71,13 @@ impl<'model> DerivedTable<'model> {
         })
     }
 
-    pub fn create_stmt(self) -> impl fmt::Display + 'model {
-        fmt::from_fn(move |f| match self {
-            Self::Closure(model, gtype) => model.create_closure_table_stmt(gtype).fmt(f),
-            Self::Node(model, gtype) => model.create_node_table_stmt(gtype).fmt(f),
-            Self::Path(model, gtype) => model.create_path_table_stmt(gtype).fmt(f),
-            Self::SubjectLevel(model) => model.create_subject_level_table_stmt().fmt(f),
-        })
+    pub fn create_stmt(self) -> String {
+        match self {
+            Self::Closure(model, gtype) => model.create_closure_table_stmt(gtype),
+            Self::Node(model, gtype) => model.create_node_table_stmt(gtype),
+            Self::Path(model, gtype) => model.create_path_table_stmt(gtype),
+            Self::SubjectLevel(model) => model.create_subject_level_table_stmt(),
+        }
     }
 }
 

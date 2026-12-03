@@ -2,6 +2,7 @@
 //! optimize, in one pass over the query.
 //!
 //! - A call is inlined as its check (`inline`): quals the planner can join with the query.
+//!   A call reading no column stays a call, run once per statement.
 //! - With few `candidates`, values of the request field read per row that can be allowed, the
 //!   check gets a qual that the field is one of them: a semi-join reduction, so the query starts
 //!   from the rows they match.

@@ -59,9 +59,9 @@ select obj from pgcasbin.rule_acl__p where sub = 'alice';
 
 -- The query an inlined call becomes is logged at DEBUG1.
 set client_min_messages = debug1;
-select pgcasbin.enforce(array['alice', 'data1', 'read'], 'acl');
+select pgcasbin.enforce(array['alice', obj, 'read'], 'acl') from (values ('data1')) v(obj);
 DEBUG:  pgcasbin rewrote the query as:
- SELECT (EXISTS ( SELECT 1
+ SELECT obj IS NOT NULL AND (EXISTS ( SELECT 1
            FROM ( SELECT rule_acl__p.id,
                     rule_acl__p.sub AS v0,
                     rule_acl__p.obj AS v1,
@@ -74,7 +74,8 @@ DEBUG:  pgcasbin rewrote the query as:
                     ''::text
                   WHERE NOT (EXISTS ( SELECT 1
                            FROM pgcasbin.rule_acl__p))) p
-          WHERE 'alice'::text = p.v0 AND 'data1'::text = p.v1 AND 'read'::text = p.v2)) AS enforce
+          WHERE 'alice'::text = p.v0 AND v.obj = p.v1 AND 'read'::text = p.v2)) AS enforce
+   FROM ( VALUES ('data1'::text)) v(obj)
  enforce 
 ---------
  t

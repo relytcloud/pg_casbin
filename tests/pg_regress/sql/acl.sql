@@ -28,7 +28,7 @@ select obj from pgcasbin.rule_acl__p where sub = 'alice';
 
 -- The query an inlined call becomes is logged at DEBUG1.
 set client_min_messages = debug1;
-select pgcasbin.enforce(array['alice', 'data1', 'read'], 'acl');
+select pgcasbin.enforce(array['alice', obj, 'read'], 'acl') from (values ('data1')) v(obj);
 reset client_min_messages;
 
 select pgcasbin.drop_model('acl');

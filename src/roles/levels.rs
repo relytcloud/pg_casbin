@@ -14,25 +14,22 @@ impl Model {
     }
 
     /// Creates the subject level table.
-    pub(super) fn create_subject_level_table_stmt(&self) -> impl std::fmt::Display + '_ {
+    pub(super) fn create_subject_level_table_stmt(&self) -> String {
         let has_domain = self.has_domain(Key::default());
         let (dom_def, level_key) = if has_domain {
             ("dom text NOT NULL,", "dom, name")
         } else {
             ("", "name")
         };
-        std::fmt::from_fn(move |f| {
-            write!(
-                f,
-                "CREATE TABLE {subject_levels} (
-                    {dom_def}
-                    name text NOT NULL,
-                    level int NOT NULL,
-                    PRIMARY KEY ({level_key})
-                )",
-                subject_levels = self.subject_level_table()
-            )
-        })
+        format!(
+            "CREATE TABLE {subject_levels} (
+                {dom_def}
+                name text NOT NULL,
+                level int NOT NULL,
+                PRIMARY KEY ({level_key})
+            )",
+            subject_levels = self.subject_level_table()
+        )
     }
 
     /// Recomputes the subject levels the way casbin-go orders subjects: BFS levels from the roots
