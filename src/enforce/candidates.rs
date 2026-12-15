@@ -4,7 +4,8 @@
 //! checking rows until it finds them. The check still decides, unless the candidates are exactly
 //! the values allowed; see `Model::compile_candidates_query`.
 
-use super::inline::{inline_expr, reads_column};
+use super::alternatives::QualSite;
+use super::inline::{conjuncts, inline_expr, reads_column};
 use crate::EXTSCHEMA;
 use crate::matcher::CandidateQueries;
 use crate::model::{Context, Model, PreparedCount};
@@ -328,6 +329,10 @@ impl Candidates {
             .map(|&e| known_value(e, queries, plan_time, limit))
             .collect();
         let field = listed_field(fields, &known)?;
+        let (key, key_type) = typed_key(fields[field]);
+        if queries.last().is_some_and(|&query| looks_up(query, key)) {
+            return None;
+        }
         // Whether values outside the candidates may be allowed is decided when the query runs.
         let open = model
             .candidates(enforce_context, field)?
@@ -344,7 +349,6 @@ impl Candidates {
         // Values are parameters either way, so only the sets change the queries.
         let queries = candidate_queries(model, enforce_context, field, &known)?;
         let candidates_query = &queries.list_query;
-        let (key, key_type) = typed_key(fields[field]);
         let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
         let key_param = format!("${n}", n = fields.len() + 1);
         let any_candidate_condition =
@@ -402,6 +406,28 @@ impl Candidates {
             exact: queries.exact && is_deterministic(key),
         })
     }
+}
+
+/// Whether a top-level qual of `query` equates `key` with a value that is the same for every row:
+/// the query then starts from the rows of that key, and candidates would cost it more than they
+/// save.
+unsafe fn looks_up(query: *mut pg_sys::Query, key: *mut pg_sys::Node) -> bool {
+    let is_key = |e: *mut pg_sys::Node| pg_sys::equal(e.cast(), key.cast());
+    let is_value =
+        |e: *mut pg_sys::Node| !reads_column(e) && !pg_sys::contain_volatile_functions(e);
+    QualSite::all(query)
+        .into_iter()
+        .flat_map(|site| conjuncts(*site.qual_mut(query), None))
+        .filter(|&qual| is_node(qual, NodeTag::T_OpExpr))
+        .any(|qual| {
+            let op = qual.cast::<pg_sys::OpExpr>();
+            let args = PgList::<pg_sys::Node>::from_pg((*op).args);
+            let Some((left, right)) = args.iter_ptr().collect_tuple() else {
+                return false;
+            };
+            pg_sys::op_mergejoinable((*op).opno, pg_sys::exprType(left))
+                && ((is_key(left) && is_value(right)) || (is_value(left) && is_key(right)))
+        })
 }
 
 /// Whether equality on `key` is that of the check: not by a nondeterministic collation, which may

@@ -1,5 +1,6 @@
-//! Alternatives of a plain SELECT whose WHERE has an inlined check as a top-level qual: versions
-//! of it with the same result, of which only the executor can tell the best. They replace the
+//! Alternatives of a plain SELECT with an inlined check as a top-level qual, of its WHERE or of a
+//! table's row-level security policy: versions of it with the same result, of which only the
+//! executor can tell the best. They replace the
 //! query as a choose-plan operator would, each under a gating qual that holds when none before it
 //! does, and the query as written the last:
 //!
@@ -18,7 +19,8 @@
 //! - With few candidates (see `Candidates`), the query starts from the rows they match.
 //! - A top-k, `ORDER BY .. LIMIT k OFFSET o`, is post-filtered: it checks the best rows of the
 //!   rest of the query, a bounded number per round, and a round with k + o allowed rows holds the
-//!   first k + o of all. An index that ranks only directly under a LIMIT, such as a BM25 index,
+//!   first k + o of all. A policy's check is not, as the rest of the query would read rows the
+//!   policy hides. An index that ranks only directly under a LIMIT, such as a BM25 index,
 //!   then ranks and reads those rows alone.
 //!
 //! One branch returns rows, so the union is the query's result. The planner turns each gating
@@ -86,6 +88,46 @@ pub(super) unsafe fn sorts_all_for_limit(plan: *mut pg_sys::Plan) -> bool {
         _ => false,
     };
     below || sorts_all_for_limit(node.lefttree) || sorts_all_for_limit(node.righttree)
+}
+
+/// Where a query keeps top-level quals: its WHERE, or the security quals of one of its tables,
+/// which hold the table's row-level security policies and filter its rows before any other qual.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum QualSite {
+    Where,
+    /// Entry `level` of the security quals of range table entry `table`.
+    Security {
+        table: usize,
+        level: usize,
+    },
+}
+
+impl QualSite {
+    /// The sites of `query`.
+    pub(super) unsafe fn all(query: *mut pg_sys::Query) -> Vec<Self> {
+        let security = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable)
+            .iter_ptr()
+            .enumerate()
+            .flat_map(|(table, rte)| {
+                let levels = PgList::<pg_sys::Node>::from_pg((*rte).securityQuals).len();
+                (0..levels).map(move |level| QualSite::Security { table, level })
+            })
+            .collect_vec();
+        std::iter::once(QualSite::Where).chain(security).collect()
+    }
+
+    /// The qual of `query` at this site, to read or replace.
+    pub(super) unsafe fn qual_mut(self, query: *mut pg_sys::Query) -> *mut *mut pg_sys::Node {
+        match self {
+            QualSite::Where => (&raw mut (*(*query).jointree).quals).cast(),
+            QualSite::Security { table, level } => {
+                let rte = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable)
+                    .get_ptr(table)
+                    .expect("a table");
+                (&raw mut (*(*(*rte).securityQuals).elements.add(level)).ptr_value).cast()
+            }
+        }
+    }
 }
 
 /// Whether `query` is a plain SELECT: no aggregates, grouping, DISTINCT, window functions, set
@@ -276,15 +318,16 @@ impl Columns {
         }
     }
 
-    /// A copy of the query returning these columns, with `quals` in place of its top-level qual
-    /// `expr`.
+    /// A copy of the query returning these columns, with `quals` in place of `expr`, a top-level
+    /// qual at `site`.
     unsafe fn copy(
         &self,
+        site: QualSite,
         expr: *mut pg_sys::Node,
         quals: &[*mut pg_sys::Node],
     ) -> *mut pg_sys::Query {
-        let jointree = (*self.query).jointree;
-        let written = (*jointree).quals.cast::<pg_sys::Node>();
+        let site_qual = site.qual_mut(self.query);
+        let written = *site_qual;
         let replaced = conjuncts(written, Some(expr))
             .into_iter()
             .flat_map(|qual| {
@@ -295,13 +338,13 @@ impl Columns {
                 }
             })
             .collect_vec();
-        (*jointree).quals = if replaced.is_empty() {
+        *site_qual = if replaced.is_empty() {
             null_mut()
         } else {
-            make_and(replaced).cast()
+            make_and(replaced)
         };
         let copy = pg_sys::copyObjectImpl(self.query.cast()).cast::<pg_sys::Query>();
-        (*jointree).quals = written.cast();
+        *site_qual = written;
         for e in PgList::<pg_sys::TargetEntry>::from_pg((*copy).targetList).iter_ptr() {
             if (*e).ressortgroupref != 0 {
                 (*e).resjunk = false;
@@ -368,12 +411,13 @@ unsafe fn union_stmt(columns: &Columns, alternatives: &[Alternative]) -> String 
     )
 }
 
-/// Replaces plain SELECT `query`, whose WHERE has `check`, inlined as `expr`, as a top-level qual,
-/// by its alternatives (see the module): one starting from the check's candidates if only the
+/// Replaces plain SELECT `query`, which has `check`, inlined as `expr`, as a top-level qual at
+/// `site`, by its alternatives (see the module): one starting from the check's candidates if only the
 /// executor can tell whether they are few, and with `post_filter`, the rounds of a top-k. `query`
 /// stays as it is when it has neither.
 pub(super) unsafe fn replace(
     query: *mut pg_sys::Query,
+    site: QualSite,
     expr: *mut pg_sys::Node,
     check: &Check,
     post_filter: bool,
@@ -381,13 +425,13 @@ pub(super) unsafe fn replace(
     let candidates = check
         .candidates
         .as_ref()
-        .and_then(|candidates| Some((candidates, candidates.gating_qual?)));
+        .filter(|candidates| candidates.gating_qual.is_some());
     let top_k = post_filter.then(|| top_k(query)).flatten();
     if candidates.is_none() && top_k.is_none() {
         return;
     }
     let columns = Columns::new(query);
-    let post_filter = top_k.map(|top_k| PostFilter::new(top_k, &columns, expr));
+    let post_filter = top_k.map(|top_k| PostFilter::new(top_k, &columns, site, expr));
     let alternatives = candidates
         .map(|_| candidates_alternative(&columns))
         .into_iter()
@@ -400,18 +444,18 @@ pub(super) unsafe fn replace(
     let branches = PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable);
     let mut branches = branches.iter_ptr().map(|rte| (*rte).subquery);
 
-    if let Some((candidates, gating_qual)) = candidates {
+    if let Some(candidates) = candidates {
         let (cte, branch) = (
             ctes.next().expect("g"),
             branches.next().expect("its branch"),
         );
-        place_candidates(&columns, expr, check, candidates, gating_qual, cte, branch);
+        place_candidates(&columns, site, expr, check, candidates, cte, branch);
     }
     if let Some(post_filter) = &post_filter {
-        post_filter.place_rounds(&columns, expr, check, ctes);
+        post_filter.place_rounds(&columns, check, ctes);
     }
     let as_written = branches.last().expect("the query as written");
-    Columns::place(columns.copy(expr, &[expr]), as_written);
+    Columns::place(columns.copy(site, expr, &[expr]), as_written);
 
     (*new).canSetTag = (*query).canSetTag;
     (*new).queryId = (*query).queryId;
@@ -430,17 +474,18 @@ fn candidates_alternative(columns: &Columns) -> Alternative {
     }
 }
 
-/// Puts the parts of `candidates_alternative` in place: `gating_qual` in `cte`, and in `branch` a
-/// copy of the query with the qual of `candidates`.
+/// Puts the parts of `candidates_alternative` in place: the gating qual of `candidates` in `cte`,
+/// and in `branch` a copy of the query with their qual.
 unsafe fn place_candidates(
     columns: &Columns,
+    site: QualSite,
     expr: *mut pg_sys::Node,
     check: &Check,
     candidates: &Candidates,
-    gating_qual: *mut pg_sys::Node,
     cte: *mut pg_sys::CommonTableExpr,
     branch: *mut pg_sys::Query,
 ) {
+    let gating_qual = candidates.gating_qual.expect("a gating qual");
     let g = (*cte).ctequery.cast::<pg_sys::Query>();
     // The gating qual moves one level down, into g.
     pg_sys::IncrementVarSublevelsUp(gating_qual, 1, 0);
@@ -449,28 +494,28 @@ unsafe fn place_candidates(
         .expect("few"))
     .expr = gating_qual.cast();
     (*g).hasSubLinks = true;
-    // With exact candidates, the copy keeps the check's quals on its rows, not its decision;
-    // the pseudoconstant ones go around it, off the scan.
-    let (row_quals, pseudoconstant_quals): (Vec<_>, Vec<_>) = if candidates.exact {
-        check
+    // With exact candidates, the copy keeps the check's quals, not its decision. The
+    // pseudoconstant ones of a WHERE go around it, off the scan; a table's security quals filter
+    // its rows, not the query's, so they stay.
+    let (site_quals, pseudoconstant_quals): (Vec<_>, Vec<_>) = match (candidates.exact, site) {
+        (false, _) => (vec![expr], vec![]),
+        (true, QualSite::Security { .. }) => (check.quals.clone(), vec![]),
+        (true, QualSite::Where) => check
             .quals
             .iter()
             .copied()
-            .partition(|&qual| pg_sys::contain_var_clause(qual))
-    } else {
-        (vec![expr], vec![])
+            .partition(|&qual| pg_sys::contain_var_clause(qual)),
     };
-    let copy = columns.copy(expr, &row_quals);
-    let jointree = (*copy).jointree;
-    let quals = (*jointree).quals.cast::<pg_sys::Node>();
-    (*jointree).quals = make_and(
+    let copy = columns.copy(site, expr, &site_quals);
+    let site_qual = site.qual_mut(copy);
+    let quals = *site_qual;
+    *site_qual = make_and(
         quals
             .as_ref()
             .map(|_| quals)
             .into_iter()
             .chain([candidates.qual]),
-    )
-    .cast();
+    );
     Columns::place(copy, branch);
     // (SELECT few FROM g), at the level of the copy.
     let jointree = (*branch).jointree;
@@ -618,6 +663,9 @@ unsafe extern "C-unwind" fn read_columns(
 /// of those the round before did.
 struct PostFilter {
     top_k: TopK,
+    site: QualSite,
+    /// The check as inlined in the query.
+    expr: *mut pg_sys::Node,
     /// The check, over the columns a round's best rows return.
     qual: *mut pg_sys::Node,
     /// The columns the check reads, which the best rows return after the query's.
@@ -625,7 +673,7 @@ struct PostFilter {
 }
 
 impl PostFilter {
-    unsafe fn new(top_k: TopK, columns: &Columns, expr: *mut pg_sys::Node) -> Self {
+    unsafe fn new(top_k: TopK, columns: &Columns, site: QualSite, expr: *mut pg_sys::Node) -> Self {
         let mut read = ReadColumns {
             vars: vec![],
             first: columns.outputs.len(),
@@ -634,6 +682,8 @@ impl PostFilter {
         let qual = read_columns(expr, (&raw mut read).cast());
         PostFilter {
             top_k,
+            site,
+            expr,
             qual,
             read: read.vars,
         }
@@ -681,7 +731,6 @@ impl PostFilter {
     unsafe fn place_rounds(
         &self,
         columns: &Columns,
-        expr: *mut pg_sys::Node,
         check: &Check,
         ctes: impl Iterator<Item = *mut pg_sys::CommonTableExpr>,
     ) {
@@ -694,7 +743,7 @@ impl PostFilter {
             .filter(|&qual| is_node(qual, NodeTag::T_NullTest) && pg_sys::contain_var_clause(qual))
             .collect_vec();
         for (&fetched, cte) in self.top_k.fetched.iter().zip(ctes) {
-            let best = columns.copy(expr, &null_tests);
+            let best = columns.copy(self.site, self.expr, &null_tests);
             let all = PgList::<pg_sys::TargetEntry>::from_pg((*columns.query).targetList);
             let copied = PgList::<pg_sys::TargetEntry>::from_pg((*best).targetList);
             let entries = all
