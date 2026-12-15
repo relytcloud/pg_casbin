@@ -91,7 +91,7 @@ select s.sub, o.obj,
        pgcasbin.enforce(array[s.sub, o.obj], 'unread', e => 'e2', m => 'm2') as e2_m2
 from (values ('root'), ('alice'), ('bob')) s(sub), (values ('x'), ('public')) o(obj)
 order by 1, 2;
--- Inlined without reading any rule table.
+-- Without FROM the call runs once, as the function.
 explain (costs off) select pgcasbin.enforce(array['root', 'x'], 'unread', m => 'm2');
 select pgcasbin.drop_model('unread');
 

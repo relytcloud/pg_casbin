@@ -162,14 +162,12 @@ order by 1, 2;
  root  | x      | f | t  | t     | t
 (6 rows)
 
--- Inlined without reading any rule table.
+-- Without FROM the call runs once, as the function.
 explain (costs off) select pgcasbin.enforce(array['root', 'x'], 'unread', m => 'm2');
-   QUERY PLAN   
-----------------
+ QUERY PLAN 
+------------
  Result
-   InitPlan 1
-     ->  Result
-(3 rows)
+(1 row)
 
 select pgcasbin.drop_model('unread');
  drop_model 

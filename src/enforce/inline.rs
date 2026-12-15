@@ -225,6 +225,12 @@ pub(super) unsafe fn check(
     // A call reading no column decides once per statement, which the function does with the plan
     // it keeps; a decision planned inline would cost a statement planned each time more.
     if !reads_column(call.cast()) && !pg_sys::contain_volatile_functions(call.cast()) {
+        // Without FROM the call runs once as it is, and the statement stays an expression, as
+        // PL/pgSQL takes it to be.
+        let query = *queries.last().expect("the call's query");
+        if (*query).rtable.is_null() {
+            return None;
+        }
         return Some(Check {
             quals: vec![],
             decision: inline_expr("SELECT (SELECT $1)", &[pg_sys::BOOLOID], &[call.cast()]),
