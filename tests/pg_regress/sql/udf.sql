@@ -126,6 +126,10 @@ select calls_per_row($$select * from doc where i_can_do(id, 'read')$$) as sql,
 select starts_from_allowed($$select * from doc where i_can_do(id, 'read')$$) as scan,
        starts_from_allowed($$select id from doc where i_can_read(id) order by title limit 3$$) as top_k;
 
+-- `current_user` is a name, and uncast makes the request an array of names cast to text[].
+select count(*) from doc where pgcasbin.enforce(array[current_user, id, 'read'], 'udf');
+select calls_per_row($$select * from doc where pgcasbin.enforce(array[current_user, id, 'read'], 'udf')$$);
+
 -- A prepared statement follows the role and a new definition of the wrapper.
 reset role;
 prepare readable as select count(*) from doc where i_can_read(id);

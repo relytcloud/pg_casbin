@@ -217,5 +217,6 @@ Answers are checked against casbin-go (`tests/casbin-go`) and casbin-rs. Where t
 - Wrapping `enforce` in a PL/pgSQL, `strict` or `security definer` function and filtering rows by it: the check then runs once per row. Use a plain `language sql stable` function.
 - Sending a statement per request to check many: send one over arrays (see Batch enforce).
 - Writing tables whose names start with `_`: they are derived from the rules and rebuilt from them.
+- Writing `array[current_user, d.id, 'read']`: `current_user` is of type `name`, which makes every field a `name`, cut to 63 bytes, and keeps the check from using an index on `d.id`. Write `current_user::text`.
 - Porting casbin-go matchers with `in (...)` or `=~` unchanged.
 - Comparing a request field with a number in a matcher.
