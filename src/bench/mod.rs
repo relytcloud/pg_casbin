@@ -1,5 +1,6 @@
 //! `cargo pgrx bench`: pg_casbin against casbin-rs, and pg_casbin alone on file trees, groups,
-//! top-k searches, row-level security and bulk loads; each file says what its benches time.
+//! top-k searches, row-level security, wrapper functions and bulk loads; each file says what its
+//! benches time.
 //!
 //! Compare fitting in memory with spilling out of shared_buffers:
 //!
@@ -26,6 +27,7 @@ mod groups;
 mod rbac;
 mod rls;
 mod topk;
+mod udf;
 
 use crate::model::RoleFlags;
 use casbin::{CoreApi, DefaultModel, Enforcer, MgmtApi, StringAdapter};
