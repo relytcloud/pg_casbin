@@ -156,7 +156,7 @@ select calls_per_row($$select * from doc where i_can_do(id, 'read')$$) as sql,
        calls_per_row($$select * from my_docs()$$) as set_returning;
  sql | nested | string_body | strict | plpgsql | set_returning 
 -----+--------+-------------+--------+---------+---------------
- t   | t      | t           | t      | t       | t
+ f   | f      | f           | t      | t       | t
 (1 row)
 
 -- Which queries look the few documents the role may read up by key.
@@ -164,7 +164,7 @@ select starts_from_allowed($$select * from doc where i_can_do(id, 'read')$$) as 
        starts_from_allowed($$select id from doc where i_can_read(id) order by title limit 3$$) as top_k;
  scan | top_k 
 ------+-------
- f    | f
+ t    | t
 (1 row)
 
 -- A prepared statement follows the role and a new definition of the wrapper.
@@ -222,7 +222,7 @@ select calls_per_row($$select * from doc$$) as per_row,
        starts_from_allowed($$select id from doc order by title limit 3$$) as top_k;
  per_row | top_k 
 ---------+-------
- t       | f
+ f       | t
 (1 row)
 
 reset role;

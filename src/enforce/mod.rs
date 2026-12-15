@@ -6,6 +6,8 @@
 //! - With few `candidates`, values of the request field read per row that can be allowed, the
 //!   check gets a qual that the field is one of them: a semi-join reduction, so the query starts
 //!   from the rows they match.
+//! - A call that an SQL function of the application wraps is rewritten like one written out
+//!   (`wrappers`).
 //! - A call in a row-level security policy is rewritten where the policy put it, in the security
 //!   quals of its table, which filter the table's rows before any other qual sees them.
 //! - A query whose best form only the executor can tell is replaced by its `alternatives`, each
@@ -15,6 +17,7 @@
 mod alternatives;
 mod candidates;
 mod inline;
+mod wrappers;
 
 use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
@@ -137,6 +140,7 @@ unsafe extern "C-unwind" fn planner_hook(
         Some(prev) => prev(parse, query_string, cursor_options, bound_params),
         None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
     };
+    wrappers::inline_calls(parse);
     if !any_node(parse.cast(), |node| is_enforce(node)) {
         return plan(parse);
     }
@@ -178,9 +182,11 @@ thread_local! {
 
 unsafe extern "C-unwind" fn on_syscache(_arg: pg_sys::Datum, _cacheid: c_int, _hashvalue: u32) {
     ENFORCE_OID.take();
+    wrappers::forget();
 }
 
-/// Forgets the function oid whenever pg_proc changes, e.g. by (re)creating the extension.
+/// Forgets the function oid and the wrappers whenever pg_proc changes, e.g. by (re)creating the
+/// extension or a wrapper.
 fn register_syscache_callback() {
     unsafe {
         pg_sys::CacheRegisterSyscacheCallback(
