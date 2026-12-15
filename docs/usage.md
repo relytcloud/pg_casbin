@@ -153,6 +153,7 @@ where pgcasbin.has_link('bob', p.sub, model => 'my_model');
 - The values are listed from the rule fields the field is compared with: by a role call, `==`, or `keyMatch` with a pattern without `*`. Inside an `||`, each alternative lists its values, or, when it names none (such as `r.parent != "" && g2(r.parent, p.obj)`, or a pattern with `*`), the query checks when it runs whether a rule matches it and, if one does, checks rows as before; such a check always runs as the two copies above, so it must be a top-level WHERE condition of a plain SELECT.
 - A check of rows looks the rules up by each row's values. Where a field read from a column is in an `||` or a `keyMatch`, the alternatives that only read the row are looked up together, and each one that asks something of a rule whatever the row (a pattern with `*`) checks the rules that have it, which the query reads once.
 - In a row-level security policy (`create policy ... using (pgcasbin.enforce(array[current_setting('app.user'), id, 'read'], 'my_model'))`), the call is inlined where the policy applies it, before any other condition sees the table's rows, and the policy's role needs no privilege on the rule tables. A plain SELECT with the call as a top-level condition of the policy runs as the two copies above. A subject who may read many rows is checked through a subquery, not a join, so a top-k then costs more than with the call written in `WHERE`.
+- A call wrapped in an SQL function, such as `create function i_can_do(obj text, act text) returns bool language sql stable return pgcasbin.enforce(array[current_user::text, obj, act], 'my_model')`, is rewritten like the call written out, in `WHERE` and in a policy alike, if Postgres can inline the function: `language sql`, `stable` or `volatile`, and neither `strict`, `security definer` nor with `set` clauses. Any other wrapper (PL/pgSQL, or a set-returning SQL function selecting the allowed rows) runs the check once per row; use a view for the latter.
 - A query that already looks the checked field up by one value (`where id = $1 and pgcasbin.enforce(array[$2, id, 'read'], ...)`) checks those rows and lists no values.
 - A NULL request field gives false. No privileges are needed.
 
@@ -213,7 +214,9 @@ Answers are checked against casbin-go (`tests/casbin-go`) and casbin-rs. Where t
 
 - Passing the model or context as a bind parameter or variable: correct, but no longer a join.
 - Calling `enforce` per row from the application instead of filtering in SQL.
+- Wrapping `enforce` in a PL/pgSQL, `strict` or `security definer` function and filtering rows by it: the check then runs once per row. Use a plain `language sql stable` function.
 - Sending a statement per request to check many: send one over arrays (see Batch enforce).
 - Writing tables whose names start with `_`: they are derived from the rules and rebuilt from them.
+- Writing `array[current_user, d.id, 'read']`: `current_user` is of type `name`, which makes every field a `name`, cut to 63 bytes, and keeps the check from using an index on `d.id`. Write `current_user::text`.
 - Porting casbin-go matchers with `in (...)` or `=~` unchanged.
 - Comparing a request field with a number in a matcher.

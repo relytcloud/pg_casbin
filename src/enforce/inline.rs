@@ -150,6 +150,22 @@ unsafe fn request_fields(
             .collect();
         return Ok((fields, None));
     }
+    // ARRAY[..] of another type cast to text[], as `current_user` makes it one of name: each
+    // element, cast.
+    if is_node(request, NodeTag::T_ArrayCoerceExpr) {
+        let coerce = request.cast::<pg_sys::ArrayCoerceExpr>();
+        let array = (*coerce).arg.cast::<pg_sys::ArrayExpr>();
+        if is_node(array.cast(), NodeTag::T_ArrayExpr) && !(*array).multidims {
+            let fields = PgList::<pg_sys::Node>::from_pg((*array).elements)
+                .iter_ptr()
+                .map(|element| {
+                    let cast = replace_case_test((*coerce).elemexpr.cast(), element.cast());
+                    pg_sys::eval_const_expressions(null_mut(), cast)
+                })
+                .collect();
+            return Ok((fields, None));
+        }
+    }
     // Any other text[] expression E: its n elements, from whatever lower bound. The guard passes
     // other shapes and NULL to pgcasbin.enforce(E) itself, which raises their error or returns
     // false; cheaper conditions may already deny such a request first.
@@ -177,6 +193,18 @@ unsafe fn request_fields(
         .collect();
     let guard = exprs.pop();
     Ok((exprs, guard))
+}
+
+/// `node`, the cast of an array's element, with `context`, a `Node`, as that element.
+#[pg_guard]
+unsafe extern "C-unwind" fn replace_case_test(
+    node: *mut pg_sys::Node,
+    context: *mut c_void,
+) -> *mut pg_sys::Node {
+    if is_node(node, NodeTag::T_CaseTestExpr) {
+        return pg_sys::copyObjectImpl(context).cast();
+    }
+    pg_sys::expression_tree_mutator_impl(node, Some(replace_case_test), context)
 }
 
 /// An inlined pgcasbin.enforce() call: what it returns, as quals over the request fields that the
@@ -225,6 +253,12 @@ pub(super) unsafe fn check(
     // A call reading no column decides once per statement, which the function does with the plan
     // it keeps; a decision planned inline would cost a statement planned each time more.
     if !reads_column(call.cast()) && !pg_sys::contain_volatile_functions(call.cast()) {
+        // Without FROM the call runs once as it is, and the statement stays an expression, as
+        // PL/pgSQL takes it to be.
+        let query = *queries.last().expect("the call's query");
+        if (*query).rtable.is_null() {
+            return None;
+        }
         return Some(Check {
             quals: vec![],
             decision: inline_expr("SELECT (SELECT $1)", &[pg_sys::BOOLOID], &[call.cast()]),
