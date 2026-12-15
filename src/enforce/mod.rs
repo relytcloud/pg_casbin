@@ -6,6 +6,8 @@
 //! - With few `candidates`, values of the request field read per row that can be allowed, the
 //!   check gets a qual that the field is one of them: a semi-join reduction, so the query starts
 //!   from the rows they match.
+//! - A call in a row-level security policy is rewritten where the policy put it, in the security
+//!   quals of its table, which filter the table's rows before any other qual sees them.
 //! - A query whose best form only the executor can tell is replaced by its `alternatives`, each
 //!   under a gating qual, as a choose-plan operator would: one starting from candidates counted
 //!   when it runs, and for a top-k, post-filtering of its best rows.
@@ -18,6 +20,7 @@ use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
 use crate::model::{Context, Model};
 use crate::pg::{any_node, is_node};
+use alternatives::QualSite;
 use candidates::PlanTime;
 use inline::Check;
 use pgrx::PgList;
@@ -205,18 +208,19 @@ unsafe fn enforce_oid() -> Oid {
 struct Rewrite<'statement> {
     /// This query and those enclosing it, innermost last.
     queries: Vec<*mut pg_sys::Query>,
-    /// The enforce calls that are top-level quals of this query's WHERE, if it may be
+    /// The enforce calls that are top-level quals of this query, and where, if it may be
     /// replaced by alternatives: a plain SELECT that is the statement itself or a subquery in
     /// FROM.
-    top_level: Vec<*mut pg_sys::Node>,
+    top_level: Vec<(*mut pg_sys::Node, QualSite)>,
     /// The FROM subqueries of this query.
     from_subqueries: Vec<*mut pg_sys::Node>,
     /// Whether the alternatives of a top-k, in this query or its subqueries, include
     /// post-filtering.
     post_filter: bool,
     plan_time: &'statement PlanTime,
-    /// The top-level check that this query's alternatives are for, and what it was inlined as.
-    with_alternatives: Option<(*mut pg_sys::Node, Check)>,
+    /// The top-level check that this query's alternatives are for: where it is, and what it was
+    /// inlined as.
+    with_alternatives: Option<(QualSite, *mut pg_sys::Node, Check)>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
     /// Set when a call was replaced at this level or in its subqueries.
@@ -225,9 +229,9 @@ struct Rewrite<'statement> {
 
 impl Rewrite<'_> {
     /// Whether this query's alternatives include post-filtering: it checks the best rows of the
-    /// rest of the query, which has no other call.
+    /// rest of the query, which has no other call and may read every row.
     fn post_filters(&self) -> bool {
-        self.post_filter && self.top_level.len() == 1
+        self.post_filter && matches!(self.top_level[..], [(_, QualSite::Where)])
     }
 }
 
@@ -244,9 +248,14 @@ unsafe fn rewrite_query(
 ) -> bool {
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
     let top_level = if replaceable && alternatives::is_plain_select(query) {
-        inline::conjuncts((*(*query).jointree).quals, None)
+        QualSite::all(query)
             .into_iter()
-            .filter(|&qual| is_enforce(qual))
+            .flat_map(|site| {
+                inline::conjuncts(*site.qual_mut(query), None)
+                    .into_iter()
+                    .filter(|&qual| is_enforce(qual))
+                    .map(move |call| (call, site))
+            })
             .collect()
     } else {
         vec![]
@@ -272,8 +281,8 @@ unsafe fn rewrite_query(
         (&raw mut rewrite).cast(),
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
-    if let Some((expr, check)) = &rewrite.with_alternatives {
-        alternatives::replace(query, *expr, check, rewrite.post_filters());
+    if let Some((site, expr, check)) = &rewrite.with_alternatives {
+        alternatives::replace(query, *site, *expr, check, rewrite.post_filters());
     }
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
@@ -303,23 +312,26 @@ unsafe extern "C-unwind" fn mutate(
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node) => {
-            let at_run_time =
-                rewrite.with_alternatives.is_none() && rewrite.top_level.contains(&node);
+            let site = rewrite
+                .top_level
+                .iter()
+                .find_map(|&(call, site)| (call == node).then_some(site))
+                .filter(|_| rewrite.with_alternatives.is_none());
             let check = inline::check(
                 node.cast(),
                 &rewrite.queries,
                 rewrite.plan_time,
-                at_run_time,
+                site.is_some(),
             );
             check.map(|check| {
                 let expr = check.to_expr();
                 // Candidates counted while planning leave nothing for the executor to tell.
                 let with_alternatives = match &check.candidates {
                     Some(candidates) => candidates.gating_qual.is_some(),
-                    None => at_run_time && rewrite.post_filters(),
+                    None => rewrite.post_filters(),
                 };
-                if with_alternatives {
-                    rewrite.with_alternatives = Some((expr, check));
+                if let Some(site) = site.filter(|_| with_alternatives) {
+                    rewrite.with_alternatives = Some((site, expr, check));
                 }
                 rewrite.sublinks = true;
                 rewrite.rewritten = true;
