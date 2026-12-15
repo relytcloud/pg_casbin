@@ -96,9 +96,11 @@ select calls_enforce($$select * from doc$$) as scan,
        calls_enforce($$insert into doc values ('d0', 'f2', '')$$) as insert;
 
 -- A plain SELECT looks the few documents its subject may read up by key, as with the call in
--- WHERE, and checks rows one by one for a subject who may read many.
+-- WHERE, and checks rows one by one for a subject who may read many. A query that looks a document
+-- up by key just checks it.
 select starts_from_allowed($$select * from doc$$) as scan,
        starts_from_allowed($$select id from doc order by title limit 3$$) as top_k,
+       starts_from_allowed($$select * from doc where id = 'd7'$$) as lookup,
        starts_from_allowed($$select count(*) from doc$$) as aggregate;
 set pgcasbin.candidate_limit = 10;
 select id from doc order by title limit 3;
