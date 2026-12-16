@@ -13,41 +13,10 @@ use pgrx::prelude::*;
 mod benches {
     use super::super::*;
 
-    const MODEL: &str = "
-[request_definition]
-r = sub, obj, act
-[policy_definition]
-p = sub, obj, act
-[role_definition]
-g = _, _
-g2 = _, _
-[policy_effect]
-e = some(where (p.eft == allow))
-[matchers]
-m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
-";
-
     /// u50, u10 and u1 read 50, 10 and 1 folders; u01 reads 10 items.
     fn items() {
-        Spi::run(&format!(
-            "select pgcasbin.create_model($m${MODEL}$m$, 'topk');
-             select setseed(0.5);
-             create temp table item (id text primary key, folder int, score float8);
-             insert into item select 'i' || i, i % 100, random() from generate_series(1, 10000) i;
-             create index on item (score);
-             insert into pgcasbin.rule_topk__g2 (member, role) select id, 'f' || folder from item;
-             insert into pgcasbin.rule_topk__p (sub, obj, act)
-               select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
-               select 'u10', 'f' || f, 'read' from generate_series(0, 9) f union all
-               select 'u1', 'f7', 'read' union all
-               select 'o' || u, 'f' || (u * 7 + j * 13) % 100, 'read'
-               from generate_series(1, 2000) u, generate_series(1, 5) j union all
-               select 'u01', 'i' || i, 'read' from generate_series(1001, 1010) i;
-             analyze item;
-             analyze pgcasbin.rule_topk__p, pgcasbin.rule_topk__g2;
-             analyze pgcasbin._role_closure_topk__g, pgcasbin._role_closure_topk__g2;"
-        ))
-        .unwrap();
+        let folder_readers = [("u50", 0..=49), ("u10", 0..=9), ("u1", 7..=7)];
+        folder_docs("topk", "item", 'i', &folder_readers, "u01");
     }
 
     /// The 10 best-scored items `user` may read.
@@ -129,7 +98,7 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
     fn bm25_items() {
         Spi::run(&format!(
             "create extension if not exists pg_search cascade;
-             select pgcasbin.create_model($m${MODEL}$m$, 'topk');
+             select pgcasbin.create_model($m${FOLDER_DOCS}$m$, 'topk');
              select setseed(0.5);
              create table item (id int primary key, folder int, body text);
              insert into item select i, i % 100,
@@ -212,7 +181,7 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
         Spi::run(&format!(
             "create extension if not exists vector;
              set local hnsw.iterative_scan = relaxed_order;
-             select pgcasbin.create_model($m${MODEL}$m$, 'topk');
+             select pgcasbin.create_model($m${FOLDER_DOCS}$m$, 'topk');
              select setseed(0.5);
              create table item (id text primary key, folder int, emb public.vector(8));
              insert into item select 'i' || i, i % 100,

@@ -10,20 +10,6 @@ use pgrx::prelude::*;
 mod benches {
     use super::super::*;
 
-    const MODEL: &str = "
-[request_definition]
-r = sub, obj, act
-[policy_definition]
-p = sub, obj, act
-[role_definition]
-g = _, _
-g2 = _, _
-[policy_effect]
-e = some(where (p.eft == allow))
-[matchers]
-m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
-";
-
     const ENFORCE: &str =
         "pgcasbin.enforce(array[current_setting('app.subject'), doc.id, 'read'], 'rls')";
 
@@ -44,23 +30,9 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
             ),
             CheckIn::Where => String::new(),
         };
+        folder_docs("rls", "doc", 'd', &[("u50", 0..=49), ("u1", 7..=7)], "u01");
         Spi::run(&format!(
-            "select pgcasbin.create_model($m${MODEL}$m$, 'rls');
-             select setseed(0.5);
-             create temp table doc (id text primary key, folder int, score float8);
-             insert into doc select 'd' || i, i % 100, random() from generate_series(1, 10000) i;
-             create index on doc (score);
-             insert into pgcasbin.rule_rls__g2 (member, role) select id, 'f' || folder from doc;
-             insert into pgcasbin.rule_rls__p (sub, obj, act)
-               select 'u50', 'f' || f, 'read' from generate_series(0, 49) f union all
-               select 'u1', 'f7', 'read' union all
-               select 'o' || u, 'f' || (u * 7 + j * 13) % 100, 'read'
-               from generate_series(1, 2000) u, generate_series(1, 5) j union all
-               select 'u01', 'd' || i, 'read' from generate_series(1001, 1010) i;
-             analyze doc;
-             analyze pgcasbin.rule_rls__p, pgcasbin.rule_rls__g2;
-             analyze pgcasbin._role_closure_rls__g, pgcasbin._role_closure_rls__g2;
-             {policy_stmts}
+            "{policy_stmts}
              create role rls_bench;
              grant select on doc to rls_bench;
              set local role rls_bench;

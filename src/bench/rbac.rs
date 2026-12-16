@@ -224,13 +224,5 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         10_000, 100 => _10k_rules_100_roles;
         10_000, 1_000 => _10k_rules_1k_roles;
         10_000, 10_000 => _10k_rules_10k_roles;
-        100_000, 10 => _100k_rules_10_roles;
-        100_000, 100 => _100k_rules_100_roles;
-        100_000, 1_000 => _100k_rules_1k_roles;
-        100_000, 10_000 => _100k_rules_10k_roles;
-        1_000_000, 10 => _1m_rules_10_roles;
-        1_000_000, 100 => _1m_rules_100_roles;
-        1_000_000, 1_000 => _1m_rules_1k_roles;
-        1_000_000, 10_000 => _1m_rules_10k_roles;
     }
 }

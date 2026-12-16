@@ -37,6 +37,60 @@ use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, PreparedStatement};
 use pgrx_bench::{BatchSize, Bencher, black_box};
 
+/// The model of `folder_docs`: grants on rows or on their folders (g2).
+const FOLDER_DOCS: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+";
+
+/// Model `model` over temp table `table` of 10000 rows `{id_prefix}1`.. with a random score, in
+/// 100 folders: each of `folder_readers` reads its range of folders, `row_reader` 10 rows, and
+/// 2000 other users 5 folders each.
+fn folder_docs(
+    model: &str,
+    table: &str,
+    id_prefix: char,
+    folder_readers: &[(&str, std::ops::RangeInclusive<u32>)],
+    row_reader: &str,
+) {
+    let folder_grants = folder_readers
+        .iter()
+        .map(|(sub, folders)| {
+            format!(
+                "select '{sub}', 'f' || f, 'read' from generate_series({first}, {last}) f union all",
+                first = folders.start(),
+                last = folders.end()
+            )
+        })
+        .join(" ");
+    Spi::run(&format!(
+        "select pgcasbin.create_model($m${FOLDER_DOCS}$m$, '{model}');
+         select setseed(0.5);
+         create temp table {table} (id text primary key, folder int, score float8);
+         insert into {table} select '{id_prefix}' || i, i % 100, random() from generate_series(1, 10000) i;
+         create index on {table} (score);
+         insert into pgcasbin.rule_{model}__g2 (member, role) select id, 'f' || folder from {table};
+         insert into pgcasbin.rule_{model}__p (sub, obj, act)
+           {folder_grants}
+           select 'o' || u, 'f' || (u * 7 + j * 13) % 100, 'read'
+           from generate_series(1, 2000) u, generate_series(1, 5) j union all
+           select '{row_reader}', '{id_prefix}' || i, 'read' from generate_series(1001, 1010) i;
+         analyze {table};
+         analyze pgcasbin.rule_{model}__p, pgcasbin.rule_{model}__g2;
+         analyze pgcasbin._role_closure_{model}__g, pgcasbin._role_closure_{model}__g2;"
+    ))
+    .unwrap();
+}
+
 fn prepare(query: &str, args: &[PgOid]) -> OwnedPreparedStatement {
     Spi::connect(|client| client.prepare(query, args).map(PreparedStatement::keep)).unwrap()
 }
