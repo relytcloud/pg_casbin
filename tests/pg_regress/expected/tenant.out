@@ -107,26 +107,25 @@ NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the model argume
  erin  | t1 | public pubs              | public pubs
 (6 rows)
 
-select u, pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:', 1000, d)
-from (values ('bob', false), ('bob', true), ('dan', true), ('erin', false), ('erin', true)) v(u, d);
-  u   |    _exceptions    
-------+-------------------
- bob  | {"doc:public": 1}
- bob  | 
- dan  | {"doc:secret": 1}
- erin | 
- erin | 
-(5 rows)
+select u, pgcasbin._default_decision('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:'),
+  pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:', 1000)
+from (values ('bob'), ('dan'), ('erin')) v(u);
+  u   | _default_decision |    _exceptions    
+------+-------------------+-------------------
+ bob  | f                 | {"doc:public": 1}
+ dan  | t                 | {"doc:secret": 1}
+ erin | f                 | 
+(3 rows)
 
 -- Without the prefix, 'doc:*' tells documents apart.
-select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], '', 1000, true);
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], '', 1000);
  _exceptions 
 -------------
  
 (1 row)
 
 -- More documents are named than listed.
-select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], 'doc:', 0, true);
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], 'doc:', 0);
  _exceptions 
 -------------
  

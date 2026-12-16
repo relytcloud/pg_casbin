@@ -74,12 +74,13 @@ select u, t,
   (select string_agg(name, ' ' order by name) from docs d
    where pgcasbin.enforce(array[u, t, 'doc:' || d.name, 'read'], 'saas' || '')) as called
 from (values ('bob', 't1'), ('dan', 't1'), ('carol', 't2'), ('carol', 't1'), ('alice', 't1'), ('erin', 't1')) v(u, t);
-select u, pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:', 1000, d)
-from (values ('bob', false), ('bob', true), ('dan', true), ('erin', false), ('erin', true)) v(u, d);
+select u, pgcasbin._default_decision('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:'),
+  pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:', 1000)
+from (values ('bob'), ('dan'), ('erin')) v(u);
 -- Without the prefix, 'doc:*' tells documents apart.
-select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], '', 1000, true);
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], '', 1000);
 -- More documents are named than listed.
-select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], 'doc:', 0, true);
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], 'doc:', 0);
 set pgcasbin.candidate_limit = 0;
 select name from docs d where pgcasbin.enforce(array['dan', 't1', 'doc:' || d.name, 'read'], 'saas') order by name;
 reset pgcasbin.candidate_limit;

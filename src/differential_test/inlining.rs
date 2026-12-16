@@ -192,13 +192,20 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
                 );
             }
         };
-        let exceptions = |user: &str, default_decision: bool| {
+        let exceptions = |user: &str| {
             Spi::get_one::<pgrx::JsonB>(&format!(
                 "select pgcasbin._exceptions('byd', '{{\"\",r,p,e,m}}', 1, \
-                 array['{user}', null, 'read'], 'doc:', 1000, {default_decision})"
+                 array['{user}', null, 'read'], 'doc:', 1000)"
             ))
             .unwrap()
             .map(|exceptions| exceptions.0.to_string())
+        };
+        let default_decision = |user: &str| {
+            Spi::get_one::<bool>(&format!(
+                "select pgcasbin._default_decision('byd', '{{\"\",r,p,e,m}}', 1, \
+                 array['{user}', null, 'read'], 'doc:')"
+            ))
+            .unwrap()
         };
         let plan = texts(&format!(
             "explain (verbose, costs off) {q}",
@@ -210,23 +217,22 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         assert_eq!(texts(&query("alice", "'byd'")).len(), 11);
         assert_eq!(texts(&query("bob", "'byd'")).len(), 28);
         // alice is denied but for folder 1's documents and 7, bob allowed but for folder 2's, 8 and 11.
-        let allowed = exceptions("alice", false).unwrap();
+        let allowed = exceptions("alice").unwrap();
         assert!(
             allowed.contains("doc:7") && !allowed.contains("doc:8"),
             "{allowed}"
         );
-        assert_eq!(exceptions("alice", true), None);
-        let denied = exceptions("bob", true).unwrap();
+        assert_eq!(default_decision("alice"), Some(false));
+        let denied = exceptions("bob").unwrap();
         assert!(
             denied.contains("doc:11") && denied.contains("doc:2\""),
             "{denied}"
         );
+        assert_eq!(default_decision("bob"), Some(true));
         // carol's pattern goes on after the prefix; nothing is named for erin.
-        assert_eq!(
-            (exceptions("carol", false), exceptions("carol", true)),
-            (None, None)
-        );
-        assert_eq!(exceptions("erin", false).as_deref(), Some("{}"));
+        assert_eq!(exceptions("carol"), None);
+        assert_eq!(exceptions("erin").as_deref(), Some("{}"));
+        assert_eq!(default_decision("erin"), Some(false));
         Spi::run("set local pgcasbin.candidate_limit = 5").unwrap();
         agree();
         Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();

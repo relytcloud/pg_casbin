@@ -148,9 +148,10 @@ pub struct Model {
     prepared_decisions: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
     /// The queries counting candidates while planning, prepared on first use.
     prepared_counts: Memo<PreparedCount, Rc<spi::OwnedPreparedStatement>>,
-    /// The query listing the exceptions of a context's request field (see
+    /// The exceptions and default decision queries of a context's request field (see
     /// `pgcasbin._exceptions()`), prepared on first use.
-    prepared_exceptions: Memo<(Context, usize), Rc<spi::OwnedPreparedStatement>>,
+    prepared_exceptions:
+        Memo<(Context, usize, crate::enforce::Kept), Rc<spi::OwnedPreparedStatement>>,
     /// The has_link query of each role definition, prepared on its first has_link().
     prepared_has_links: Memo<Key<'g'>, Rc<spi::OwnedPreparedStatement>>,
     /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
@@ -1043,10 +1044,10 @@ impl Model {
             .get_or_try_insert_with(count, |_| false, prepare)
     }
 
-    /// The query listing the exceptions of `field`, prepared by `prepare` on first use.
+    /// A kept statement of `field`, prepared by `prepare` on first use.
     pub(crate) fn prepared_exceptions<E>(
         &self,
-        field: (Context, usize),
+        field: (Context, usize, crate::enforce::Kept),
         prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
     ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
         self.prepared_exceptions

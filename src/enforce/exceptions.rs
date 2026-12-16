@@ -5,14 +5,12 @@
 //! the default unless its value is among those decided otherwise:
 //!
 //! ```sql
-//! coalesce(<values allowed though the default is to deny, as jsonb keys> ? field,
-//!          not (<values denied though the default is to allow> ? field),
-//!          <decision>)
+//! coalesce((<values decided otherwise, as jsonb keys> ? field) <> <default decision>, <decision>)
 //! ```
 //!
-//! `pgcasbin._exceptions()` lists either with a plan the session keeps, so a statement plans
-//! two calls of it. Both are NULL, leaving the decision to the subquery, when many values are
-//! named or a rule tells the others apart.
+//! `pgcasbin._exceptions()` and `pgcasbin._default_decision()` select them with plans the session
+//! keeps, so a statement plans two function calls. The exceptions are NULL, leaving the decision
+//! to the subquery, when many values are named or a rule tells the others apart.
 
 use super::candidates::{Key, bind_params, candidate_limit, is_deterministic, looks_up};
 use super::inline::{inline_expr, make_text_const};
@@ -55,7 +53,6 @@ unsafe fn has_exceptions_function() -> bool {
         pg_sys::TEXTARRAYOID,
         pg_sys::TEXTOID,
         pg_sys::INT8OID,
-        pg_sys::BOOLOID,
     ];
     let oid = pg_sys::LookupFuncName(name, args.len() as c_int, args.as_ptr(), true);
     EXCEPTIONS_OID.set(oid);
@@ -101,20 +98,20 @@ pub(super) unsafe fn decision(
             }
         })
         .join(", ");
-    let exceptions = |default_decision: bool| {
+    let call = |function: &str, arguments: &str| {
         format!(
-            "(SELECT {EXTSCHEMA}._exceptions({model}, ARRAY['', {context}], {field}, \
-             ARRAY[{request}]::text[], ${prefix}, {limit}, {default_decision}))",
+            "(SELECT {EXTSCHEMA}.{function}({model}, ARRAY['', {context}], {field}, \
+             ARRAY[{request}]::text[], ${prefix}{arguments}))",
             model = model.name.quote_literal(),
             field = field as i32,
             prefix = fields.len() + 1
         )
     };
     let sql = format!(
-        "SELECT COALESCE({allowed} OPERATOR(pg_catalog.?) ${field_param}, \
-         NOT ({denied} OPERATOR(pg_catalog.?) ${field_param}), {decision})",
-        allowed = exceptions(false),
-        denied = exceptions(true),
+        "SELECT COALESCE(({exceptions} OPERATOR(pg_catalog.?) ${field_param}) \
+         OPERATOR(pg_catalog.<>) {default_decision}, {decision})",
+        exceptions = call("_exceptions", &format!(", {limit}")),
+        default_decision = call("_default_decision", ""),
         field_param = field + 1,
         decision = decision_query
             .strip_prefix("select ")
@@ -127,14 +124,13 @@ pub(super) unsafe fn decision(
 }
 
 /// `select <exceptions>` of request field `field` in `enforce_context`: with the other fields as
-/// $1..$n, a prefix of the field's values as $n+1, a limit as $n+2 and a default decision as
-/// $n+3, the named values with the prefix decided otherwise, as the keys of a jsonb object. NULL
-/// if the default decision is another, more values than the limit are named, or a rule tells
-/// the others apart.
+/// $1..$n, a prefix of the field's values as $n+1 and a limit as $n+2, the named values with the
+/// prefix that are not decided as those no rule names, as the keys of a jsonb object. NULL if
+/// more values than the limit are named, or a rule tells the others apart.
 fn exceptions_query(model: &Model, enforce_context: Context, field: usize) -> Option<String> {
     let queries = model.exceptions(enforce_context, field)?;
     let arity = model.requests[enforce_context.r].len();
-    let (prefix, limit, default_decision) = (arity + 1, arity + 2, arity + 3);
+    let (prefix, limit) = (arity + 1, arity + 2);
     let named_query = format!(
         "SELECT v FROM ({named_query}) named(v) WHERE pg_catalog.starts_with(v, ${prefix})",
         named_query = queries
@@ -154,38 +150,34 @@ fn exceptions_query(model: &Model, enforce_context: Context, field: usize) -> Op
         .as_ref()
         .map_or_else(String::new, |varying| format!("NOT ({varying}) AND "));
     Some(format!(
-        "SELECT CASE WHEN ({default_decision_query}) OPERATOR(pg_catalog.=) ${default_decision} \
-           AND {not_varying}(SELECT pg_catalog.count(*) <= ${limit} \
+        "SELECT CASE WHEN {not_varying}(SELECT pg_catalog.count(*) <= ${limit} \
              FROM ({named_query} LIMIT ${limit} + 1) named)
          THEN (SELECT COALESCE(pg_catalog.jsonb_object_agg(named.v, 1), '{{}}')
                FROM (SELECT DISTINCT v FROM ({named_query}) named) named
-               WHERE ({named_decision}) OPERATOR(pg_catalog.<>) ${default_decision}) END",
+               WHERE ({named_decision}) OPERATOR(pg_catalog.<>) ({default_decision_query})) END",
         default_decision_query = queries.default_decision_query
     ))
 }
 
-/// ```sql
-/// pgcasbin._exceptions(
-///   model text, context text[], field int, request text[], prefix text, max bigint,
-///   default_decision bool
-/// ) returns jsonb
-/// ```
-///
-/// Inlined enforce reads it. The values of request field `field` (from 0) that start with
-/// `prefix`, are named by rules and are not decided as `default_decision`, as the keys of an
-/// object, in enforce context `context` (`[context, r, p, e, m]` as enforce takes them) given the
-/// other fields in `request`. NULL unless `default_decision` is the decision of every value with
-/// the prefix that no rule names and at most `max` values are named.
-#[pg_extern(stable, parallel_safe, name = "_exceptions")]
-fn exceptions(
+/// Which of a field's kept statements.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Kept {
+    Exceptions,
+    DefaultDecision,
+}
+
+/// The value that the kept statement `kept` of request field `field` selects in enforce context
+/// `context` of `model`, given the other fields in `request`, `prefix` and, for the exceptions, `max`.
+/// NULL if one of the other fields is.
+fn select_kept<T: FromDatum + IntoDatum>(
+    kept: Kept,
     model: &str,
-    context: Vec<String>,
+    context: &[String],
     field: i32,
-    request: Vec<Option<String>>,
+    request: &[Option<String>],
     prefix: &str,
-    max: i64,
-    default_decision: bool,
-) -> Result<Option<JsonB>, crate::Error> {
+    max: Option<i64>,
+) -> Result<Option<T>, crate::Error> {
     let field = usize::try_from(field).expect("a field index");
     if request
         .iter()
@@ -203,11 +195,16 @@ fn exceptions(
         };
         let enforce_context = compiled.context(context, [r, p, e, m])?;
         Spi::connect(|client| {
-            let statement = compiled.prepared_exceptions((enforce_context, field), || {
-                let query = exceptions_query(&compiled, enforce_context, field)
-                    .expect("enforce asks only for fields with a default decision");
+            let statement = compiled.prepared_exceptions((enforce_context, field, kept), || {
+                let query = match kept {
+                    Kept::Exceptions => exceptions_query(&compiled, enforce_context, field),
+                    Kept::DefaultDecision => compiled
+                        .exceptions(enforce_context, field)
+                        .map(|queries| queries.default_decision_query.clone()),
+                }
+                .expect("enforce asks only for fields with a default decision");
                 let types = std::iter::repeat_n(PgBuiltInOids::TEXTOID, request.len() + 1)
-                    .chain([PgBuiltInOids::INT8OID, PgBuiltInOids::BOOLOID])
+                    .chain(max.map(|_| PgBuiltInOids::INT8OID))
                     .map(PgOid::BuiltIn)
                     .collect_vec();
                 Ok::<_, pgrx::spi::SpiError>(Rc::new(client.prepare(&*query, &types)?.keep()))
@@ -215,19 +212,78 @@ fn exceptions(
             let args: Vec<DatumWithOid> = request
                 .iter()
                 .map(|v| v.as_deref().into())
-                .chain([prefix.into(), max.into(), default_decision.into()])
+                .chain([prefix.into()])
+                .chain(max.map(Into::into))
                 .collect();
             let generic = pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as c_int;
-            // Planned per request, the list would cost a statement more than it saves.
+            // Planned per request, the statement would cost more than it saves.
             unsafe {
                 crate::pg::scope(&raw mut pg_sys::plan_cache_mode, generic, || {
                     client
                         .select(&*statement, Some(1), &args)?
                         .first()
-                        .get_one::<JsonB>()
+                        .get_one::<T>()
                 })
             }
         })
         .map_err(crate::Error::from)
     })
+}
+
+/// ```sql
+/// pgcasbin._exceptions(
+///   model text, context text[], field int, request text[], prefix text, max bigint
+/// ) returns jsonb
+/// ```
+///
+/// Inlined enforce reads it. The values of request field `field` (from 0) that start with
+/// `prefix`, are named by rules and are not decided as `_default_decision()`, as the keys of an
+/// object, in enforce context `context` (`[context, r, p, e, m]` as enforce takes them) given the
+/// other fields in `request`. NULL if more than `max` values are named, or if the values with the
+/// prefix that no rule names are not all decided alike.
+#[pg_extern(stable, parallel_safe, name = "_exceptions")]
+fn exceptions(
+    model: &str,
+    context: Vec<String>,
+    field: i32,
+    request: Vec<Option<String>>,
+    prefix: &str,
+    max: i64,
+) -> Result<Option<JsonB>, crate::Error> {
+    select_kept(
+        Kept::Exceptions,
+        model,
+        &context,
+        field,
+        &request,
+        prefix,
+        Some(max),
+    )
+}
+
+/// ```sql
+/// pgcasbin._default_decision(
+///   model text, context text[], field int, request text[], prefix text
+/// ) returns bool
+/// ```
+///
+/// Inlined enforce reads it with `_exceptions()`, whose arguments it takes: the decision of a
+/// value of the field that starts with `prefix` and that no rule names.
+#[pg_extern(stable, parallel_safe, name = "_default_decision")]
+fn default_decision(
+    model: &str,
+    context: Vec<String>,
+    field: i32,
+    request: Vec<Option<String>>,
+    prefix: &str,
+) -> Result<Option<bool>, crate::Error> {
+    select_kept(
+        Kept::DefaultDecision,
+        model,
+        &context,
+        field,
+        &request,
+        prefix,
+        None,
+    )
 }

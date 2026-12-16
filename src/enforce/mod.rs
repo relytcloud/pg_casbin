@@ -17,6 +17,7 @@
 mod alternatives;
 mod candidates;
 mod exceptions;
+pub(crate) use exceptions::Kept;
 mod inline;
 mod wrappers;
 
