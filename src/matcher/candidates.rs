@@ -23,9 +23,11 @@ pub struct CandidateQueries {
 pub(super) struct Disjunct {
     /// The value it allows the listed field, if it names one; otherwise any.
     pub(super) value: Option<Value>,
-    terms: Vec<String>,
+    pub(super) terms: Vec<String>,
+    /// The patterns whose `*` lets it allow any value, by keyMatch.
+    pub(super) wildcard_patterns: Vec<String>,
     /// Whether it may hold where the matcher does not.
-    lossy: bool,
+    pub(super) lossy: bool,
 }
 
 /// A value of the listed field: `sql` over `p` and the closure rows of `from_clause`, if any,
@@ -43,6 +45,12 @@ impl Disjunct {
         Disjunct {
             value: self.value.clone().or_else(|| other.value.clone()),
             terms: self.terms.iter().chain(&other.terms).cloned().collect(),
+            wildcard_patterns: self
+                .wildcard_patterns
+                .iter()
+                .chain(&other.wildcard_patterns)
+                .cloned()
+                .collect(),
             lossy: self.lossy || other.lossy || (self.value.is_some() && other.value.is_some()),
         }
     }
@@ -91,7 +99,7 @@ impl Bound<'_> {
     }
 
     /// `disjuncts` of an atom, a term that is no `&&` or `||`, reading request field `field`.
-    pub(super) fn atom_disjuncts(&self, e: &Expr, field: usize) -> Result<Vec<Disjunct>, Error> {
+    fn atom_disjuncts(&self, e: &Expr, field: usize) -> Result<Vec<Disjunct>, Error> {
         let listed =
             |sql: String, from_clause: Option<String>, where_clause: Option<String>| Disjunct {
                 value: Some(Value {
@@ -144,9 +152,10 @@ impl Bound<'_> {
                 format!("strpos({pattern_sql}, '*') > 0"),
             );
             return Ok(vec![
-                listed(pattern_sql, None, Some(exact)),
+                listed(pattern_sql.clone(), None, Some(exact)),
                 Disjunct {
                     terms: vec![wildcard],
+                    wildcard_patterns: vec![pattern_sql],
                     ..Disjunct::default()
                 },
             ]);
@@ -159,7 +168,7 @@ impl Bound<'_> {
 }
 
 /// The AND of `terms`.
-fn where_clause(mut terms: impl Iterator<Item = impl std::fmt::Display>) -> String {
+pub(super) fn where_clause(mut terms: impl Iterator<Item = impl std::fmt::Display>) -> String {
     let conditions = terms.join(" and ");
     if conditions.is_empty() {
         "true".into()

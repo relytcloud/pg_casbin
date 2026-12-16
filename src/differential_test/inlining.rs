@@ -236,6 +236,50 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         agree();
     }
 
+    /// A domain no rule names matches none, also when a role call reads it, so domains are
+    /// decided by their default decision as the function call decides them.
+    #[pg_test]
+    fn enforce_decides_domains_by_the_default_decision() {
+        const CONF: &str = "
+[request_definition]
+r = sub, dom, act
+[policy_definition]
+p = sub, dom, act, eft, priority
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act
+";
+        setup(
+            "dbd",
+            CONF,
+            "p, admin, d1, read, allow, 5\np, admin, d2, read, allow, 5\n\
+             p, alice, d2, read, deny, 1\np, admin, d3, read, allow, 5\n\
+             g, alice, admin, d1\ng, alice, admin, d2\ng, bob, admin, d3",
+        );
+        Spi::run("create table dbd_domains as select g as id from generate_series(1, 10) g")
+            .unwrap();
+        let query = |user: &str, model: &str| {
+            format!(
+                "select id::text from dbd_domains d \
+                 where pgcasbin.enforce(array['{user}', 'd' || d.id, 'read'], {model}) \
+                 order by d.id"
+            )
+        };
+        let plan = texts(&format!(
+            "explain (verbose, costs off) {q}",
+            q = query("alice", "'dbd'")
+        ))
+        .join("\n");
+        assert!(plan.contains("_exceptions"), "{plan}");
+        for (user, allowed) in [("alice", vec!["1"]), ("bob", vec!["3"]), ("erin", vec![])] {
+            assert_eq!(texts(&query(user, "'dbd'")), allowed, "{user}");
+            assert_eq!(texts(&query(user, "'dbd' || ''")), allowed, "{user}");
+        }
+    }
+
     /// Subjects from `unnest` over literals are a known set: the objects any of them may read are
     /// listed, and the plan looks them up by key. A set allowing too many is not listed.
     #[pg_test]
