@@ -1823,6 +1823,25 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     }
 
     #[test]
+    fn drops_alternatives_a_role_call_implies() {
+        let either = compile(
+            &RBAC_DOM.replace(
+                "g2(r.obj, p.obj)",
+                "(keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))",
+            ),
+            10,
+            None,
+        )
+        .unwrap();
+        let decision_query = either.decision_query(Context::default(), FieldSet::ALL);
+        assert!(
+            decision_query.contains("p.v2 = any (array(select $3")
+                && !decision_query.contains("$3 = p.v2"),
+            "{decision_query}"
+        );
+    }
+
+    #[test]
     fn compiles_tenant_model() {
         let c = compile(TENANT, 10, Some("*")).unwrap();
         assert_eq!(c.effects, [Effect::Priority]);
