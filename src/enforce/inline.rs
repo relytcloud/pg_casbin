@@ -2,7 +2,7 @@
 //! model and context as quals over the request fields, which the planner can join with the rest of
 //! the query.
 
-use super::candidates::{Candidates, PlanTime};
+use super::candidates::{Candidates, Key, PlanTime};
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Context, Model};
@@ -303,11 +303,16 @@ pub(super) unsafe fn check(
         plan_time,
         at_run_time,
     );
-    // enforce() is false, never NULL, when a request field is NULL.
+    // enforce() is false, never NULL, when a request field is NULL: when its key or the prefix
+    // before it is, which a scan can test where it cannot test their concatenation.
     let not_null = fields
         .iter()
-        .filter(|&&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
-        .map(|&e| {
+        .flat_map(|&e| {
+            let key = Key::new(e);
+            key.prefix.into_iter().chain([key.expr])
+        })
+        .filter(|&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
+        .map(|e| {
             let mut test = PgBox::<pg_sys::NullTest>::alloc_node(NodeTag::T_NullTest);
             test.arg = pg_sys::copyObjectImpl(e.cast()).cast();
             test.nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;

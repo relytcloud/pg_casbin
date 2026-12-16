@@ -153,18 +153,59 @@ fn candidate_queries(
     }))
 }
 
-/// The expression to compare candidates with for request field `e`, and its type: a field cast to
-/// text, such as an integer key, is compared in its own type, so that an index on it applies.
-unsafe fn typed_key(e: *mut pg_sys::Node) -> (*mut pg_sys::Node, pg_sys::Oid) {
-    match (*e).type_ {
-        NodeTag::T_CoerceViaIO => {
-            let arg = (*e.cast::<pg_sys::CoerceViaIO>())
-                .arg
-                .cast::<pg_sys::Node>();
-            (arg, pg_sys::exprType(arg))
+/// What request field `e` reads per row, under a prefix that is the same for every row
+/// (`<prefix> || key`) and a cast to text (`key::text`): candidates are compared with the key
+/// itself, in its own type, so that an index on it applies.
+pub(super) struct Key {
+    pub(super) expr: *mut pg_sys::Node,
+    type_oid: pg_sys::Oid,
+    pub(super) prefix: Option<*mut pg_sys::Node>,
+}
+
+impl Key {
+    pub(super) unsafe fn new(e: *mut pg_sys::Node) -> Self {
+        let (prefix, e) = match prefixed(e) {
+            Some((prefix, rest)) => (Some(prefix), rest),
+            None => (None, e),
+        };
+        let (expr, type_oid) = match (*e).type_ {
+            NodeTag::T_CoerceViaIO => {
+                let arg = (*e.cast::<pg_sys::CoerceViaIO>())
+                    .arg
+                    .cast::<pg_sys::Node>();
+                (arg, pg_sys::exprType(arg))
+            }
+            _ => (e, pg_sys::TEXTOID),
+        };
+        Key {
+            expr,
+            type_oid,
+            prefix,
         }
-        _ => (e, pg_sys::TEXTOID),
     }
+}
+
+/// The operands of `e` when it is `<prefix> || <rest>` of text with a prefix that reads no column.
+unsafe fn prefixed(e: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
+    if !is_node(e, NodeTag::T_OpExpr) {
+        return None;
+    }
+    let op = e.cast::<pg_sys::OpExpr>();
+    let (prefix, rest) = PgList::<pg_sys::Node>::from_pg((*op).args)
+        .iter_ptr()
+        .collect_tuple()?;
+    (pg_sys::get_opcode((*op).opno) == pg_sys::Oid::from(pg_sys::F_TEXTCAT)
+        && !reads_column(prefix)
+        && !pg_sys::contain_volatile_functions(prefix))
+    .then_some((prefix, rest))
+}
+
+/// The values of `candidates_query` that start with `prefix`, without it.
+fn without_prefix_query(candidates_query: &str, prefix: &str) -> String {
+    format!(
+        "SELECT pg_catalog.substr(v, pg_catalog.length({prefix}) OPERATOR(pg_catalog.+) 1) \
+         FROM ({candidates_query}) candidates(v) WHERE pg_catalog.starts_with(v, {prefix})"
+    )
 }
 
 /// The candidates of `candidates_query` that a key of type `type_name` cast to text can equal,
@@ -191,10 +232,13 @@ fn any_candidate_condition(key: &str, candidates_query: &str, key_type_name: &st
 }
 
 /// `{key} IN (SELECT .. FROM pgcasbin._candidates(..))`: the candidates of request field `field`
-/// given the `known` others, of which the planner expects `count` rows.
+/// given the `known` others, of which the planner expects `count` rows; without `prefix`, if the
+/// field has one.
+#[allow(clippy::too_many_arguments)]
 fn srf_candidate_condition(
     key: &str,
     key_type_name: &str,
+    prefix: Option<&str>,
     model: &Model,
     enforce_context: Context,
     field: usize,
@@ -206,13 +250,36 @@ fn srf_candidate_condition(
         .into_iter()
         .map(|k| k.quote_literal())
         .join(", ");
-    format!(
-        "{key} IN (SELECT v::{key_type_name} FROM {EXTSCHEMA}._candidates({model}, ARRAY['', {context}], \
-         {field}, {request}::jsonb, {type_name}, {count}) candidates(v))",
-        model = model.name.quote_literal(),
-        request = request_json(known).quote_literal(),
-        type_name = key_type_name.quote_literal()
-    )
+    let candidates_from_item = |valid_for: &str| {
+        format!(
+            "{EXTSCHEMA}._candidates({model}, ARRAY['', {context}], {field}, {request}::jsonb, \
+             {valid_for}, {count}) candidates(v)",
+            model = model.name.quote_literal(),
+            request = request_json(known).quote_literal(),
+            valid_for = valid_for.quote_literal()
+        )
+    };
+    let Some(prefix) = prefix else {
+        return format!(
+            "{key} IN (SELECT v::{key_type_name} FROM {candidates})",
+            candidates = candidates_from_item(key_type_name)
+        );
+    };
+    let keys_query = without_prefix_query(
+        &format!(
+            "SELECT v FROM {candidates}",
+            candidates = candidates_from_item("text")
+        ),
+        prefix,
+    );
+    if key_type_name == "text" {
+        format!("{key} IN ({keys_query})")
+    } else {
+        format!(
+            "{key} IN (SELECT key FROM ({key_candidates_query}) candidates)",
+            key_candidates_query = key_candidates_query(&keys_query, key_type_name)
+        )
+    }
 }
 
 /// The one field of request `fields` to list candidates of: the only one that reads a column and
@@ -329,8 +396,11 @@ impl Candidates {
             .map(|&e| known_value(e, queries, plan_time, limit))
             .collect();
         let field = listed_field(fields, &known)?;
-        let (key, key_type) = typed_key(fields[field]);
-        if queries.last().is_some_and(|&query| looks_up(query, key)) {
+        let key = Key::new(fields[field]);
+        if queries
+            .last()
+            .is_some_and(|&query| looks_up(query, key.expr))
+        {
             return None;
         }
         // Whether values outside the candidates may be allowed is decided when the query runs.
@@ -349,10 +419,15 @@ impl Candidates {
         // Values are parameters either way, so only the sets change the queries.
         let queries = candidate_queries(model, enforce_context, field, &known)?;
         let candidates_query = &queries.list_query;
-        let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key_type)).to_string_lossy();
+        let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key.type_oid)).to_string_lossy();
         let key_param = format!("${n}", n = fields.len() + 1);
+        let prefix_param = key.prefix.map(|_| format!("${n}", n = fields.len() + 2));
+        let keys_query = match &prefix_param {
+            Some(prefix) => Cow::Owned(without_prefix_query(candidates_query, prefix)),
+            None => Cow::Borrowed(candidates_query.as_str()),
+        };
         let any_candidate_condition =
-            any_candidate_condition(&key_param, candidates_query, &key_type_name);
+            any_candidate_condition(&key_param, &keys_query, &key_type_name);
         let over_limit = limit + 1;
         let (gating_qual, qual) = if at_plan_time {
             let count_query =
@@ -377,6 +452,7 @@ impl Candidates {
                 CandidateForm::Srf => srf_candidate_condition(
                     &key_param,
                     &key_type_name,
+                    prefix_param.as_deref(),
                     model,
                     enforce_context,
                     field,
@@ -396,14 +472,20 @@ impl Candidates {
             (Some(gating_qual), any_candidate_condition)
         };
         let types = std::iter::repeat_n(pg_sys::TEXTOID, fields.len())
-            .chain([key_type])
+            .chain([key.type_oid])
+            .chain(key.prefix.map(|_| pg_sys::TEXTOID))
             .collect_vec();
-        let elements = fields.iter().copied().chain([key]).collect_vec();
+        let elements = fields
+            .iter()
+            .copied()
+            .chain([key.expr])
+            .chain(key.prefix)
+            .collect_vec();
         let inline_qual = |qual: &str| inline_expr(&format!("SELECT {qual}"), &types, &elements);
         Some(Candidates {
             gating_qual: gating_qual.as_deref().map(inline_qual),
             qual: inline_qual(&qual),
-            exact: queries.exact && is_deterministic(key),
+            exact: queries.exact && is_deterministic(key.expr),
         })
     }
 }

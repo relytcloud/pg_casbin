@@ -223,7 +223,6 @@ explain (costs off) select id from numbered n where pgcasbin.enforce(array['fran
 ----------------------------------------------------------------------------------------------------------
  Bitmap Heap Scan on numbered n
    Recheck Cond: (id = ANY ((InitPlan 2).col1))
-   Filter: ((id)::text IS NOT NULL)
    InitPlan 2
      ->  Subquery Scan on valid
            Filter: ((valid.key)::text = valid.v)
@@ -244,7 +243,7 @@ explain (costs off) select id from numbered n where pgcasbin.enforce(array['fran
                                    One-Time Filter: false
    ->  Bitmap Index Scan on numbered_pkey
          Index Cond: (id = ANY ((InitPlan 2).col1))
-(23 rows)
+(22 rows)
 
 select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
  id 
@@ -258,6 +257,84 @@ select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'rea
 ----
   7
 (1 row)
+
+reset pgcasbin.candidate_limit;
+-- So is a key under a prefix that is the same for every row, with the rule objects starting with
+-- the prefix: 'n:7' and 'n:9', but not '7' or 'm:8'. A NULL prefix allows nothing.
+insert into pgcasbin.rule_card__p (sub, obj, act)
+  values ('grace', 'n:7', 'read'), ('grace', 'n:9', 'read'), ('grace', 'n:x', 'read'),
+         ('grace', '7', 'read'), ('grace', 'm:8', 'read');
+explain (costs off) select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+                                                                    QUERY PLAN                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on numbered n
+   Recheck Cond: (id = ANY ((InitPlan 2).col1))
+   InitPlan 2
+     ->  Subquery Scan on valid
+           Filter: ((valid.key)::text = valid.v)
+           ->  Result
+                 InitPlan 1
+                   ->  Append
+                         ->  Result
+                         ->  Seq Scan on _role_closure_card__g c
+                               Filter: (member = 'grace'::text)
+                 ->  Append
+                       ->  Index Only Scan using rule_card__p_casbin1 on rule_card__p
+                             Index Cond: ((obj >= 'n:'::text) AND (obj < 'n;'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (act = 'read'::text))
+                             Filter: (starts_with(obj, 'n:'::text) AND pg_input_is_valid(substr(obj, 3), 'integer'::text))
+                       ->  Subquery Scan on "*SELECT* 2"
+                             ->  Result
+                                   One-Time Filter: false
+   ->  Bitmap Index Scan on numbered_pkey
+         Index Cond: (id = ANY ((InitPlan 2).col1))
+(20 rows)
+
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+ id 
+----
+  7
+  9
+(2 rows)
+
+prepare prefixed(text) as
+  select id from numbered n where pgcasbin.enforce(array['grace', $1 || ':' || n.id::text, 'read'], 'card');
+set plan_cache_mode = force_generic_plan;
+execute prefixed('n');
+ id 
+----
+  7
+  9
+(2 rows)
+
+execute prefixed('m');
+ id 
+----
+  8
+(1 row)
+
+execute prefixed(null);
+ id 
+----
+(0 rows)
+
+reset plan_cache_mode;
+deallocate prefixed;
+set pgcasbin.candidate_form = 'srf';
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card') order by id;
+ id 
+----
+  7
+  9
+(2 rows)
+
+reset pgcasbin.candidate_form;
+set pgcasbin.candidate_limit = 0;
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+ id 
+----
+  7
+  9
+(2 rows)
 
 reset pgcasbin.candidate_limit;
 drop table numbered;
