@@ -63,7 +63,7 @@ A model is Casbin `.conf` text registered under a name of up to 32 lowercase let
 - `drop_model(model)`: drop a model with its tables and views. To change a model, drop and re-create it.
 - `refresh_model(model)`: re-create a model's views and suggested indexes and rebuild its role closures, keeping its rules. Run it for each model after restoring a dump, which loses the dependencies that let `DROP EXTENSION` drop the models' tables.
 - Logical replication: on a subscriber of `pgcasbin.model`, replicated models' tables are created and dropped with their rows; publish the schema `pgcasbin`, or `model_tables(model)` for some models, and write only on the primary (`guide('logical_replication')`).
-- Table `pgcasbin.model`: registered models, their `.conf` text and options. Each session compiles a model on first use and keeps up to `pgcasbin.model_cache_size` (default 64) compiled models.
+- Table `pgcasbin.model`: registered models, their `.conf` text and options. Each session compiles a model on first use and keeps up to 64 compiled models.
 
 Supported:
 

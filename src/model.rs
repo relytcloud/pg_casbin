@@ -11,7 +11,6 @@ use itertools::{Either, Itertools};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiTupleTable};
-use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -968,8 +967,7 @@ impl Model {
             return Ok(None);
         };
         let model = Rc::new(model);
-        let capacity = usize::try_from(MODEL_CACHE_SIZE.get()).unwrap_or(1);
-        MODELS.with(|cache| cache.borrow_mut().insert(name, model.clone(), capacity));
+        MODELS.with(|cache| cache.borrow_mut().insert(name, model.clone()));
         Ok(Some(model))
     }
 
@@ -1175,7 +1173,7 @@ thread_local! {
     static MODELS: RefCell<ModelCache> = RefCell::default();
 }
 
-/// Compiled models by name, dropping the least recently used beyond a capacity.
+/// Compiled models by name, dropping the least recently used beyond [`Self::CAPACITY`].
 #[derive(Default)]
 struct ModelCache {
     /// Each model with the [`clock`](Self::clock) of its last use.
@@ -1184,23 +1182,10 @@ struct ModelCache {
     clock: u64,
 }
 
-/// `pgcasbin.model_cache_size`, the compiled models each backend keeps.
-static MODEL_CACHE_SIZE: GucSetting<i32> = GucSetting::<i32>::new(64);
-
-pub fn register_gucs() {
-    GucRegistry::define_int_guc(
-        c"pgcasbin.model_cache_size",
-        c"Compiled models each session keeps.",
-        c"Beyond this many, the least recently used model is dropped and compiled again on its next use.",
-        &MODEL_CACHE_SIZE,
-        1,
-        i32::MAX,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-}
-
 impl ModelCache {
+    /// The compiled models each backend keeps.
+    const CAPACITY: usize = 64;
+
     fn get(&mut self, name: &str) -> Option<Rc<Model>> {
         self.clock += 1;
         let (model, used) = self.models.get_mut(name)?;
@@ -1208,8 +1193,8 @@ impl ModelCache {
         Some(model.clone())
     }
 
-    fn insert(&mut self, name: &str, model: Rc<Model>, capacity: usize) {
-        while self.models.len() >= capacity
+    fn insert(&mut self, name: &str, model: Rc<Model>) {
+        if self.models.len() >= Self::CAPACITY
             && let Some(least_recently_used) = self
                 .models
                 .iter()
@@ -2232,20 +2217,17 @@ m4 = r.sub == \"p3_admin\"
 
     #[test]
     fn model_cache_drops_the_least_recently_used() {
-        let model = || Rc::new(compile(RBAC, 10, None).unwrap());
+        let model = Rc::new(compile(RBAC, 10, None).unwrap());
         let mut cache = ModelCache::default();
-        for i in 0..3 {
-            cache.insert(&format!("m{i}"), model(), 3);
+        for i in 0..ModelCache::CAPACITY {
+            cache.insert(&format!("m{i}"), model.clone());
         }
         assert!(cache.get("m0").is_some());
-        cache.insert("new", model(), 3);
-        assert_eq!(cache.models.len(), 3);
+        cache.insert("new", model);
+        assert_eq!(cache.models.len(), ModelCache::CAPACITY);
         assert!(cache.get("m0").is_some(), "used recently");
         assert!(cache.get("m1").is_none(), "least recently used");
         assert!(cache.get("new").is_some());
-        // A lowered capacity drops models down to it at the next insert.
-        cache.insert("newer", model(), 2);
-        assert_eq!(cache.models.len(), 2);
     }
 
     #[test]
