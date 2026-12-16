@@ -7,20 +7,11 @@ use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiTupleTable};
 
 /// Selects model $1's conf, max_hierarchy_level and role_domain_wildcard, NULL where `options`
-/// leaves them unset. Upgrade scripts before 0.4.0 refresh models while `options` is still named
-/// `compiled`.
-#[deprecated(
-    since = "0.4.0",
-    note = "remove in 1.0.0 with upgrades from before 0.4.0; read `options` directly"
-)]
+/// leaves them unset.
 pub(super) fn stored_model_query(locking_clause: &str) -> String {
-    let option = |key: &str| {
-        format!("(coalesce(to_jsonb(m)->'options', to_jsonb(m)->'compiled')->>'{key}')")
-    };
     format!(
-        "SELECT m.conf, {level}::int, {wildcard} FROM {EXTSCHEMA}.model m WHERE m.name = $1 {locking_clause}",
-        level = option("max_hierarchy_level"),
-        wildcard = option("role_domain_wildcard"),
+        "SELECT m.conf, (m.options->>'max_hierarchy_level')::int, m.options->>'role_domain_wildcard'
+        FROM {EXTSCHEMA}.model m WHERE m.name = $1 {locking_clause}"
     )
 }
 
@@ -160,7 +151,6 @@ fn stored_model(
     name: &str,
     locking_clause: &str,
 ) -> Result<Option<Model>, crate::Error> {
-    #[allow(deprecated)]
     let stored = client.update(&stored_model_query(locking_clause), Some(1), &[name.into()])?;
     compile_stored(name, stored)
 }

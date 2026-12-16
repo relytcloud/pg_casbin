@@ -19,7 +19,6 @@ impl Model {
             return Ok(Some(model));
         }
         let model = Spi::connect(|client| {
-            #[allow(deprecated)]
             let stored =
                 client.select(&lifecycle::stored_model_query(""), Some(1), &[name.into()])?;
             compile_stored(name, stored)

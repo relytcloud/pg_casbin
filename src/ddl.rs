@@ -132,7 +132,7 @@ impl Model {
 
     /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables
     /// current. One per event: Postgres allows transition tables only on such triggers.
-    pub fn create_trigger_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + use<'_> {
+    fn create_trigger_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + use<'_> {
         let rule_table = self.rule_table(ptype);
         let (model, ptype) = (self.name.quote_literal(), ptype.to_string().quote_literal());
         [
