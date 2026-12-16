@@ -19,7 +19,7 @@
 //! - With few candidates (see `Candidates`), the query starts from the rows they match.
 //! - A top-k, `ORDER BY .. LIMIT k OFFSET o`, is post-filtered: it checks the best rows of the
 //!   rest of the query, a bounded number per round, and a round with k + o allowed rows holds the
-//!   first k + o of all. A policy's check is not, as the rest of the query would read rows the
+//!   first k + o of all. The checks of its WHERE, if several, are post-filtered as one. A policy's check is not, as the rest of the query would read rows the
 //!   policy hides. An index that ranks only directly under a LIMIT, such as a BM25 index,
 //!   then ranks and reads those rows alone.
 //!
@@ -88,6 +88,37 @@ pub(super) unsafe fn sorts_all_for_limit(plan: *mut pg_sys::Plan) -> bool {
         _ => false,
     };
     below || sorts_all_for_limit(node.lefttree) || sorts_all_for_limit(node.righttree)
+}
+
+/// The cost of the filters of `plan`'s custom scans that their costs leave out: an index access
+/// method's scan may take the planner's quals as its filter without charging for them, which
+/// makes a check of every row look free.
+pub(super) unsafe fn uncharged_filter_cost(plan: *mut pg_sys::Plan) -> f64 {
+    let Some(node) = plan.as_ref() else {
+        return 0.0;
+    };
+    let sum = |plans: *mut pg_sys::List| {
+        PgList::<pg_sys::Plan>::from_pg(plans)
+            .iter_ptr()
+            .map(|child| uncharged_filter_cost(child))
+            .sum::<f64>()
+    };
+    let here = match node.type_ {
+        NodeTag::T_CustomScan if !node.qual.is_null() => {
+            let mut filter = pg_sys::QualCost::default();
+            pg_sys::cost_qual_eval(&mut filter, node.qual, null_mut());
+            let charged = node.total_cost - node.startup_cost;
+            let uncharged = filter.startup + filter.per_tuple * node.plan_rows - charged;
+            uncharged.max(0.0)
+        }
+        NodeTag::T_Append => sum((*plan.cast::<pg_sys::Append>()).appendplans),
+        NodeTag::T_MergeAppend => sum((*plan.cast::<pg_sys::MergeAppend>()).mergeplans),
+        NodeTag::T_SubqueryScan => {
+            uncharged_filter_cost((*plan.cast::<pg_sys::SubqueryScan>()).subplan)
+        }
+        _ => 0.0,
+    };
+    here + uncharged_filter_cost(node.lefttree) + uncharged_filter_cost(node.righttree)
 }
 
 /// Where a query keeps top-level quals: its WHERE, or the security quals of one of its tables,
@@ -413,25 +444,27 @@ unsafe fn union_stmt(columns: &Columns, alternatives: &[Alternative]) -> String 
 
 /// Replaces plain SELECT `query`, which has `check`, inlined as `expr`, as a top-level qual at
 /// `site`, by its alternatives (see the module): one starting from the check's candidates if only the
-/// executor can tell whether they are few, and with `post_filter`, the rounds of a top-k. `query`
+/// executor can tell whether they are few, and with `post_filtered`, the rounds of a top-k, which
+/// check that qual of its WHERE, a check or several, keeping the NULL tests with it. `query`
 /// stays as it is when it has neither.
 pub(super) unsafe fn replace(
     query: *mut pg_sys::Query,
     site: QualSite,
     expr: *mut pg_sys::Node,
     check: &Check,
-    post_filter: bool,
+    post_filtered: Option<(*mut pg_sys::Node, Vec<*mut pg_sys::Node>)>,
 ) {
     let candidates = check
         .candidates
         .as_ref()
         .filter(|candidates| candidates.gating_qual.is_some());
-    let top_k = post_filter.then(|| top_k(query)).flatten();
-    if candidates.is_none() && top_k.is_none() {
+    let post_filtered = post_filtered.and_then(|filtered| Some((top_k(query)?, filtered)));
+    if candidates.is_none() && post_filtered.is_none() {
         return;
     }
     let columns = Columns::new(query);
-    let post_filter = top_k.map(|top_k| PostFilter::new(top_k, &columns, site, expr));
+    let post_filter = post_filtered
+        .map(|(top_k, (checks, null_tests))| PostFilter::new(top_k, &columns, checks, null_tests));
     let alternatives = candidates
         .map(|_| candidates_alternative(&columns))
         .into_iter()
@@ -452,7 +485,7 @@ pub(super) unsafe fn replace(
         place_candidates(&columns, site, expr, check, candidates, cte, branch);
     }
     if let Some(post_filter) = &post_filter {
-        post_filter.place_rounds(&columns, check, ctes);
+        post_filter.place_rounds(&columns, ctes);
     }
     let as_written = branches.last().expect("the query as written");
     Columns::place(columns.copy(site, expr, &[expr]), as_written);
@@ -663,17 +696,23 @@ unsafe extern "C-unwind" fn read_columns(
 /// of those the round before did.
 struct PostFilter {
     top_k: TopK,
-    site: QualSite,
-    /// The check as inlined in the query.
+    /// The checks as inlined in the query, one qual of its WHERE.
     expr: *mut pg_sys::Node,
-    /// The check, over the columns a round's best rows return.
+    /// The rest keeps these NULL tests of the checks, as an index may score rows by its quals.
+    null_tests: Vec<*mut pg_sys::Node>,
+    /// The checks, over the columns a round's best rows return.
     qual: *mut pg_sys::Node,
     /// The columns the check reads, which the best rows return after the query's.
     read: Vec<*mut pg_sys::Var>,
 }
 
 impl PostFilter {
-    unsafe fn new(top_k: TopK, columns: &Columns, site: QualSite, expr: *mut pg_sys::Node) -> Self {
+    unsafe fn new(
+        top_k: TopK,
+        columns: &Columns,
+        expr: *mut pg_sys::Node,
+        null_tests: Vec<*mut pg_sys::Node>,
+    ) -> Self {
         let mut read = ReadColumns {
             vars: vec![],
             first: columns.outputs.len(),
@@ -682,8 +721,8 @@ impl PostFilter {
         let qual = read_columns(expr, (&raw mut read).cast());
         PostFilter {
             top_k,
-            site,
             expr,
+            null_tests,
             qual,
             read: read.vars,
         }
@@ -731,19 +770,10 @@ impl PostFilter {
     unsafe fn place_rounds(
         &self,
         columns: &Columns,
-        check: &Check,
         ctes: impl Iterator<Item = *mut pg_sys::CommonTableExpr>,
     ) {
-        // The rest keeps the check's NULL tests of columns, as an index may score rows by its
-        // quals.
-        let null_tests = check
-            .quals
-            .iter()
-            .copied()
-            .filter(|&qual| is_node(qual, NodeTag::T_NullTest) && pg_sys::contain_var_clause(qual))
-            .collect_vec();
         for (&fetched, cte) in self.top_k.fetched.iter().zip(ctes) {
-            let best = columns.copy(self.site, self.expr, &null_tests);
+            let best = columns.copy(QualSite::Where, self.expr, &self.null_tests);
             let all = PgList::<pg_sys::TargetEntry>::from_pg((*columns.query).targetList);
             let copied = PgList::<pg_sys::TargetEntry>::from_pg((*best).targetList);
             let entries = all
