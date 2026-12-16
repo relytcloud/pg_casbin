@@ -209,14 +209,6 @@ pub(super) struct Check {
 }
 
 impl Check {
-    /// Its NULL tests of columns.
-    pub(super) unsafe fn null_tests(&self) -> impl Iterator<Item = *mut pg_sys::Node> {
-        self.quals
-            .iter()
-            .copied()
-            .filter(|&qual| is_node(qual, NodeTag::T_NullTest) && pg_sys::contain_var_clause(qual))
-    }
-
     /// The expression to replace the call by. Candidates counted while planning come before the
     /// decision, or stand for it if they are exact.
     pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {

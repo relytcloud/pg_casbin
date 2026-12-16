@@ -435,14 +435,13 @@ unsafe fn union_stmt(columns: &Columns, alternatives: &[Alternative]) -> String 
 /// Replaces plain SELECT `query`, which has `check`, inlined as `expr`, as a top-level qual at
 /// `site`, by its alternatives (see the module): one starting from the check's candidates if only the
 /// executor can tell whether they are few, and with `post_filtered`, the rounds of a top-k, which
-/// check that qual of its WHERE, a check or several, keeping the NULL tests with it. `query`
-/// stays as it is when it has neither.
+/// check that qual of its WHERE, a check or several. `query` stays as it is when it has neither.
 pub(super) unsafe fn replace(
     query: *mut pg_sys::Query,
     site: QualSite,
     expr: *mut pg_sys::Node,
     check: &Check,
-    post_filtered: Option<(*mut pg_sys::Node, Vec<*mut pg_sys::Node>)>,
+    post_filtered: Option<*mut pg_sys::Node>,
 ) {
     let candidates = check
         .candidates
@@ -453,8 +452,7 @@ pub(super) unsafe fn replace(
         return;
     }
     let columns = Columns::new(query);
-    let post_filter = post_filtered
-        .map(|(top_k, (checks, null_tests))| PostFilter::new(top_k, &columns, checks, null_tests));
+    let post_filter = post_filtered.map(|(top_k, checks)| PostFilter::new(top_k, &columns, checks));
     let alternatives = candidates
         .map(|_| candidates_alternative(&columns))
         .into_iter()
@@ -681,8 +679,6 @@ struct PostFilter {
     top_k: TopK,
     /// The checks as inlined in the query, one qual of its WHERE.
     expr: *mut pg_sys::Node,
-    /// The rest keeps these NULL tests of the checks, as an index may score rows by its quals.
-    null_tests: Vec<*mut pg_sys::Node>,
     /// The checks, over the columns a round's best rows return.
     qual: *mut pg_sys::Node,
     /// The columns the check reads, which the best rows return after the query's.
@@ -690,12 +686,7 @@ struct PostFilter {
 }
 
 impl PostFilter {
-    unsafe fn new(
-        top_k: TopK,
-        columns: &Columns,
-        expr: *mut pg_sys::Node,
-        null_tests: Vec<*mut pg_sys::Node>,
-    ) -> Self {
+    unsafe fn new(top_k: TopK, columns: &Columns, expr: *mut pg_sys::Node) -> Self {
         let mut read = ReadColumns {
             vars: vec![],
             first: columns.outputs.len(),
@@ -705,7 +696,6 @@ impl PostFilter {
         PostFilter {
             top_k,
             expr,
-            null_tests,
             qual,
             read: read.vars,
         }
@@ -755,7 +745,7 @@ impl PostFilter {
         ctes: impl Iterator<Item = *mut pg_sys::CommonTableExpr>,
     ) {
         for (&fetched, cte) in self.top_k.fetched.iter().zip(ctes) {
-            let best = columns.copy(QualSite::Where, self.expr, &self.null_tests);
+            let best = columns.copy(QualSite::Where, self.expr, &[]);
             let all = PgList::<pg_sys::TargetEntry>::from_pg((*columns.query).targetList);
             let copied = PgList::<pg_sys::TargetEntry>::from_pg((*best).targetList);
             let entries = all

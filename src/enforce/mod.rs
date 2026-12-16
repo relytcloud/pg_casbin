@@ -261,28 +261,20 @@ impl Rewrite<'_> {
     }
 
     /// The top-level checks of `query`'s WHERE as one qual of it, which post-filtering takes for
-    /// the check, with their NULL tests.
-    unsafe fn where_checks_as_one(
-        &self,
-        query: *mut pg_sys::Query,
-    ) -> (*mut pg_sys::Node, Vec<*mut pg_sys::Node>) {
+    /// the check.
+    unsafe fn where_checks_as_one(&self, query: *mut pg_sys::Query) -> *mut pg_sys::Node {
         let exprs = self
             .top_level_checks
             .iter()
             .map(|&(_, expr, _)| expr)
             .collect_vec();
-        let null_tests = self
-            .top_level_checks
-            .iter()
-            .flat_map(|(_, _, check)| check.null_tests())
-            .collect();
         let quals = &raw mut (*(*query).jointree).quals;
         let (checks, rest): (Vec<_>, Vec<_>) = inline::conjuncts(*quals, &exprs)
             .into_iter()
             .partition(|qual| exprs.contains(qual));
         let all = inline::make_and(checks);
         *quals = inline::make_and(rest.into_iter().chain([all]));
-        (all, null_tests)
+        all
     }
 }
 
