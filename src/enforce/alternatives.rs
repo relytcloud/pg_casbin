@@ -44,7 +44,7 @@ pub(super) fn register_gucs() {
     GucRegistry::define_int_guc(
         c"pgcasbin.overfetch",
         c"Best rows a top-k query checks first, as a multiple of its LIMIT.",
-        c"When a plain SELECT with enforce as a top-level WHERE condition, ORDER BY and LIMIT k would sort every allowed row, it instead checks the best k times this many rows of the rest of the query, then that many times more, before running as written. 0 disables it.",
+        c"When a plain SELECT with enforce as a top-level WHERE condition, ORDER BY and LIMIT k would sort every allowed row, it instead checks the best k times this many rows of the rest of the query, then that many times more, before running as written. 0 or 1 disables it.",
         &OVERFETCH,
         0,
         1000,
@@ -54,7 +54,7 @@ pub(super) fn register_gucs() {
 }
 
 pub(super) fn post_filter_enabled() -> bool {
-    OVERFETCH.get() > 0
+    OVERFETCH.get() > 1
 }
 
 /// The nodes of `plan`.
