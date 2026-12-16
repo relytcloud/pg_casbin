@@ -438,11 +438,20 @@ pub struct Matcher {
     /// [`Matcher::rules`]) and the correlated request fields, compiled on first use; enforce()
     /// runs them and the planner hook inlines them.
     decision_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
-    /// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads
-    /// and the request field, compiled on first use; None where the values cannot be listed.
-    candidates: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<CandidateQueries>>>,
-    /// [`Model::compile_exception_queries`], kept likewise.
-    exceptions: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<ExceptionQueries>>>,
+    /// [`FieldQueries`] by effect, the policy definition whose rules it reads and the request
+    /// field, compiled on first use.
+    field_queries: Memo<(Effect, Option<Key<'p'>>, usize), FieldQueries>,
+}
+
+/// What the rules tell of one request field, given the others as $1..$n.
+#[derive(Clone)]
+pub struct FieldQueries {
+    /// The values it may take to be allowed (see [`Model::compile_candidates_query`]); None if
+    /// they cannot be listed.
+    pub candidates: Option<Rc<CandidateQueries>>,
+    /// Its default decision and the values that may be decided otherwise (see
+    /// [`Model::compile_exception_queries`]); None if it has none.
+    pub exceptions: Option<Rc<ExceptionQueries>>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -731,8 +740,7 @@ impl Model {
                 r: None,
                 p: None,
                 decision_queries: Memo::default(),
-                candidates: Memo::default(),
-                exceptions: Memo::default(),
+                field_queries: Memo::default(),
             })
         });
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
@@ -937,53 +945,23 @@ impl Model {
         .expect("a matcher compiles with every effect and rules")
     }
 
-    /// The values request field `field` may take to be allowed in `enforce_context`, given the
-    /// other fields as $1..$n (see [`Model::compile_candidates_query`]); None if they cannot be
-    /// listed.
-    pub fn candidates(
-        &self,
-        enforce_context: Context,
-        field: usize,
-    ) -> Option<Rc<CandidateQueries>> {
+    /// The queries of request field `field` in `enforce_context`.
+    pub fn field_queries(&self, enforce_context: Context, field: usize) -> FieldQueries {
         let m = &self.matchers[enforce_context.m];
         let (effect, rules) = (self.effects[enforce_context.e], m.rules(enforce_context.p));
-        let Ok(queries) = m
-            .candidates
-            .get_or_try_insert_with::<std::convert::Infallible>(
-                (effect, rules, field),
-                |_| false,
-                || {
-                    Ok(self
-                        .compile_candidates_query(m, effect, rules, field)
-                        .expect("a matcher compiles")
-                        .map(Rc::from))
-                },
-            );
-        queries
-    }
-
-    /// The default decision of request field `field` in `enforce_context` and the values that
-    /// may be decided otherwise (see [`Model::compile_exception_queries`]); None if it has none.
-    pub fn exceptions(
-        &self,
-        enforce_context: Context,
-        field: usize,
-    ) -> Option<Rc<ExceptionQueries>> {
-        let m = &self.matchers[enforce_context.m];
-        let (effect, rules) = (self.effects[enforce_context.e], m.rules(enforce_context.p));
-        let Ok(queries) = m
-            .exceptions
-            .get_or_try_insert_with::<std::convert::Infallible>(
-                (effect, rules, field),
-                |_| false,
-                || {
-                    Ok(self
-                        .compile_exception_queries(m, effect, rules, field)
-                        .expect("a matcher compiles")
-                        .map(Rc::from))
-                },
-            );
-        queries
+        let compile = || {
+            Ok::<_, matcher::Error>(FieldQueries {
+                candidates: self
+                    .compile_candidates_query(m, effect, rules, field)?
+                    .map(Rc::new),
+                exceptions: self
+                    .compile_exception_queries(m, effect, rules, field)?
+                    .map(Rc::new),
+            })
+        };
+        m.field_queries
+            .get_or_try_insert_with((effect, rules, field), |_| false, compile)
+            .expect("a matcher compiles")
     }
 
     /// The model `name` from this backend's cache, compiled from pgcasbin.model on first use; None
@@ -1717,10 +1695,10 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
     #[test]
     fn lists_candidates_of_fields_read_by_rule_comparisons() {
         let c = compile(RBAC_DOM, 10, None).unwrap();
-        let candidates = |field| c.candidates(Context::default(), field);
+        let candidates = |m: &Model, field| m.field_queries(Context::default(), field).candidates;
         // r.obj through g2's closure and r.sub through g's in domain $2; only allow rules can
         // allow. r.dom is listed by its equality; g, where it is the domain, is taken as true.
-        let obj = candidates(2).unwrap();
+        let obj = candidates(&c, 2).unwrap();
         let obj = &obj.list_query;
         assert!(
             obj.starts_with("select listed.v from") && obj.contains("select c.member as v from"),
@@ -1730,19 +1708,19 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             obj.contains("c.role = p.v2") && obj.contains("p.v4 = 'allow'"),
             "{obj}"
         );
-        let dom = candidates(1).unwrap();
+        let dom = candidates(&c, 1).unwrap();
         let dom = &dom.list_query;
         assert!(dom.starts_with("select p.v1 from"), "{dom}");
-        assert!(candidates(0).unwrap().list_query.contains("c.dom = $2"));
+        assert!(candidates(&c, 0).unwrap().list_query.contains("c.dom = $2"));
         // The lists are the values allowed when only allow rules decide, except r.dom's.
-        assert!((0..3).all(|field| !candidates(field).unwrap().exact));
+        assert!((0..3).all(|field| !candidates(&c, field).unwrap().exact));
         let allow = compile(
             &RBAC_DOM.replace(" && !some(where (p.eft == deny))", ""),
             10,
             None,
         )
         .unwrap();
-        let exact = |field| allow.candidates(Context::default(), field).unwrap().exact;
+        let exact = |field| candidates(&allow, field).unwrap().exact;
         assert!(exact(0) && !exact(1) && exact(2));
         // In g(r.sub, p.sub, r.sub) the domain would compare with the listed field, NULL there.
         let own_domain = compile(
@@ -1751,7 +1729,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             None,
         )
         .unwrap();
-        assert!(own_domain.candidates(Context::default(), 0).is_none());
+        assert!(candidates(&own_domain, 0).is_none());
         // keyMatch lists a pattern without `*`; one with may allow any key.
         let keys = compile(
             &RBAC_DOM.replace("g2(r.obj, p.obj)", "keyMatch(r.obj, p.obj)"),
@@ -1759,7 +1737,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             None,
         )
         .unwrap();
-        let obj = keys.candidates(Context::default(), 2).unwrap();
+        let obj = candidates(&keys, 2).unwrap();
         assert!(
             obj.list_query.contains("strpos(p.v2, '*') = 0"),
             "{list_query}",
@@ -1786,7 +1764,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             None,
         )
         .unwrap();
-        let obj = or.candidates(Context::default(), 2).unwrap();
+        let obj = candidates(&or, 2).unwrap();
         assert!(
             obj.list_query.starts_with("select p.v2 from")
                 && obj.list_query.contains(" union all select listed.v from"),
@@ -1806,12 +1784,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             None,
         )
         .unwrap();
-        let open = any
-            .candidates(Context::default(), 2)
-            .unwrap()
-            .open_condition
-            .clone()
-            .unwrap();
+        let open = candidates(&any, 2).unwrap().open_condition.clone().unwrap();
         assert!(
             open.contains("($4 = p.v3)") && !open.contains("$3"),
             "{open}"
@@ -1826,7 +1799,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             None,
         )
         .unwrap();
-        assert!(deny.candidates(Context::default(), 2).is_none());
+        assert!(candidates(&deny, 2).is_none());
     }
 
     #[test]

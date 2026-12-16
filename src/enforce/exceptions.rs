@@ -79,7 +79,7 @@ pub(super) unsafe fn decision(
     if limit == 0 || !is_deterministic(key.expr) || looks_up(query, key.expr) {
         return None;
     }
-    model.exceptions(enforce_context, field)?;
+    model.field_queries(enforce_context, field).exceptions?;
     if !has_exceptions_function() {
         return None;
     }
@@ -127,7 +127,7 @@ pub(super) unsafe fn decision(
 /// prefix that are not decided as those no rule names, as the keys of a jsonb object. NULL if
 /// more values than the limit are named, or a rule tells the others apart.
 fn exceptions_query(model: &Model, enforce_context: Context, field: usize) -> Option<String> {
-    let queries = model.exceptions(enforce_context, field)?;
+    let queries = model.field_queries(enforce_context, field).exceptions?;
     let arity = model.requests[enforce_context.r].len();
     let (prefix, limit) = (arity + 1, arity + 2);
     let named_query = format!(
@@ -197,7 +197,8 @@ fn select_kept<T: FromDatum + IntoDatum>(
             match kept {
                 Prepared::Exceptions(..) => exceptions_query(&compiled, enforce_context, field),
                 _ => compiled
-                    .exceptions(enforce_context, field)
+                    .field_queries(enforce_context, field)
+                    .exceptions
                     .map(|queries| queries.default_decision_query.clone()),
             }
             .expect("enforce asks only for fields with a default decision")

@@ -312,7 +312,7 @@ impl Candidates {
         {
             return None;
         }
-        let queries = model.candidates(enforce_context, field)?;
+        let queries = model.field_queries(enforce_context, field).candidates?;
         // Whether values outside the candidates may be allowed is decided when the query runs.
         let at_plan_time = queries.open_condition.is_none()
             && known
