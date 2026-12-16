@@ -217,3 +217,29 @@ fn or_row_dependent(arms: Vec<Arm>) -> Vec<Arm> {
     });
     or.into_iter().chain(others).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::matcher::FieldSet;
+    use crate::model::Context;
+    use crate::model::tests::{RBAC_DOM, compile};
+
+    #[test]
+    fn drops_alternatives_a_role_call_implies() {
+        let either = compile(
+            &RBAC_DOM.replace(
+                "g2(r.obj, p.obj)",
+                "(keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))",
+            ),
+            10,
+            None,
+        )
+        .unwrap();
+        let decision_query = either.decision_query(Context::default(), FieldSet::ALL);
+        assert!(
+            decision_query.contains("p.v2 = any (array(select $3")
+                && !decision_query.contains("$3 = p.v2"),
+            "{decision_query}"
+        );
+    }
+}

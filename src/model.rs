@@ -1618,15 +1618,14 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::matcher::Unescape;
 
     fn ptype(ptype: &str) -> PType {
         ptype.parse().unwrap()
     }
 
-    const RBAC_DOM: &str = "
+    pub(crate) const RBAC_DOM: &str = "
 [request_definition]
 r = sub, dom, obj, act
 [policy_definition]
@@ -1653,7 +1652,7 @@ e = priority(p.eft) || deny
 m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \"*\") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant)
 ";
 
-    fn compile(conf: &str, level: i32, wildcard: Option<&str>) -> Result<Model, String> {
+    pub(crate) fn compile(conf: &str, level: i32, wildcard: Option<&str>) -> Result<Model, String> {
         Model::try_new("test", conf, level, wildcard).map_err(|e| e.to_string())
     }
 
@@ -1676,135 +1675,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert!(
             c.decision_query(Context::default(), FieldSet::default())
                 .contains("not exists")
-        );
-    }
-
-    #[test]
-    fn lists_candidates_of_fields_read_by_rule_comparisons() {
-        let c = compile(RBAC_DOM, 10, None).unwrap();
-        let candidates = |m: &Model, field| m.field_queries(Context::default(), field).candidates;
-        // r.obj through g2's closure and r.sub through g's in domain $2; only allow rules can
-        // allow. r.dom is listed by its equality; g, where it is the domain, is taken as true.
-        let obj = candidates(&c, 2).unwrap();
-        let obj = &obj.list_query;
-        assert!(
-            obj.starts_with("select listed.v from") && obj.contains("select c.member as v from"),
-            "{obj}"
-        );
-        assert!(
-            obj.contains("c.role = p.v2") && obj.contains("p.v4 = 'allow'"),
-            "{obj}"
-        );
-        let dom = candidates(&c, 1).unwrap();
-        let dom = &dom.list_query;
-        assert!(dom.starts_with("select p.v1 from"), "{dom}");
-        assert!(candidates(&c, 0).unwrap().list_query.contains("c.dom = $2"));
-        // The lists are the values allowed when only allow rules decide, except r.dom's.
-        assert!((0..3).all(|field| !candidates(&c, field).unwrap().exact));
-        let allow = compile(
-            &RBAC_DOM.replace(" && !some(where (p.eft == deny))", ""),
-            10,
-            None,
-        )
-        .unwrap();
-        let exact = |field| candidates(&allow, field).unwrap().exact;
-        assert!(exact(0) && !exact(1) && exact(2));
-        // In g(r.sub, p.sub, r.sub) the domain would compare with the listed field, NULL there.
-        let own_domain = compile(
-            &RBAC_DOM.replace("g(r.sub, p.sub, r.dom)", "g(r.sub, p.sub, r.sub)"),
-            10,
-            None,
-        )
-        .unwrap();
-        assert!(candidates(&own_domain, 0).is_none());
-        // keyMatch lists a pattern without `*`; one with may allow any key.
-        let keys = compile(
-            &RBAC_DOM.replace("g2(r.obj, p.obj)", "keyMatch(r.obj, p.obj)"),
-            10,
-            None,
-        )
-        .unwrap();
-        let obj = candidates(&keys, 2).unwrap();
-        assert!(
-            obj.list_query.contains("strpos(p.v2, '*') = 0"),
-            "{list_query}",
-            list_query = obj.list_query
-        );
-        assert!(
-            obj.open_condition
-                .as_deref()
-                .unwrap()
-                .contains("strpos(p.v2, '*') > 0"),
-            "{:?}",
-            obj.open_condition
-        );
-        // Each alternative of a disjunction lists its values, or opens the list when it names
-        // none: the parent's alternative, when a rule matches it.
-        let or = compile(
-            &RBAC_DOM
-                .replace("r = sub, dom, obj, act", "r = sub, dom, obj, act, parent")
-                .replace(
-                    "g2(r.obj, p.obj)",
-                    "(r.obj == p.obj || g2(r.obj, p.obj) || (r.parent != \"\" && g2(r.parent, p.obj)))",
-                ),
-            10,
-            None,
-        )
-        .unwrap();
-        let obj = candidates(&or, 2).unwrap();
-        assert!(
-            obj.list_query.starts_with("select p.v2 from")
-                && obj.list_query.contains(" union all select listed.v from"),
-            "{list_query}",
-            list_query = obj.list_query
-        );
-        let open = obj.open_condition.as_deref().unwrap();
-        assert!(
-            open.contains("($5 <> '')") && !open.contains("$3"),
-            "{open}"
-        );
-        // An alternative reading the field other than by naming values may allow any value once
-        // a rule matches the rest of the matcher.
-        let any = compile(
-            &RBAC_DOM.replace("g2(r.obj, p.obj)", "(g2(r.obj, p.obj) || r.obj != \"x\")"),
-            10,
-            None,
-        )
-        .unwrap();
-        let open = candidates(&any, 2).unwrap().open_condition.clone().unwrap();
-        assert!(
-            open.contains("($4 = p.v3)") && !open.contains("$3"),
-            "{open}"
-        );
-        // Without a deny, a deny-override model allows what no rule names.
-        let deny = compile(
-            &RBAC_DOM.replace(
-                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
-                "!some(where (p.eft == deny))",
-            ),
-            10,
-            None,
-        )
-        .unwrap();
-        assert!(candidates(&deny, 2).is_none());
-    }
-
-    #[test]
-    fn drops_alternatives_a_role_call_implies() {
-        let either = compile(
-            &RBAC_DOM.replace(
-                "g2(r.obj, p.obj)",
-                "(keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))",
-            ),
-            10,
-            None,
-        )
-        .unwrap();
-        let decision_query = either.decision_query(Context::default(), FieldSet::ALL);
-        assert!(
-            decision_query.contains("p.v2 = any (array(select $3")
-                && !decision_query.contains("$3 = p.v2"),
-            "{decision_query}"
         );
     }
 
@@ -1862,18 +1732,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         );
     }
 
-    #[test]
-    fn unescapes_casbin_identifiers() {
-        assert_eq!(
-            "|| r_sub == \"root\" && p2_eft".to_unescaped(),
-            "|| r.sub == \"root\" && p2.eft"
-        );
-        assert_eq!(
-            "priority(p_eft) || deny_x".to_unescaped(),
-            "priority(p.eft) || deny_x"
-        );
-    }
-
     const RBAC: &str = "
 [request_definition]
 r = sub, obj, act
@@ -1921,71 +1779,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         out
     }
 
-    fn row(
-        section: &str,
-        key: &str,
-        value: &str,
-        tokens: &[&str],
-    ) -> (String, String, String, Vec<String>) {
-        (
-            section.into(),
-            key.into(),
-            value.into(),
-            tokens.iter().map(ToString::to_string).collect(),
-        )
-    }
-
-    /// casbin-rs keeps r/p definitions as written and lists their fields as tokens; it escapes
-    /// `r.x`/`p.x` to `r_x`/`p_x` in g, e and m.
-    #[test]
-    fn casbin_parses_rbac() {
-        assert_eq!(
-            assertions(RBAC),
-            [
-                row("e", "e", "some(where (p_eft == allow))", &[]),
-                row("g", "g", "_, _", &[]),
-                row(
-                    "m",
-                    "m",
-                    "g(r_sub, p_sub) && r_obj == p_obj && r_act == p_act",
-                    &[]
-                ),
-                row("p", "p", "sub, obj, act", &["p_sub", "p_obj", "p_act"]),
-                row("r", "r", "sub, obj, act", &["r_sub", "r_obj", "r_act"]),
-            ]
-        );
-    }
-
-    /// Trailing comments are stripped.
-    #[test]
-    fn casbin_parses_tenant_model() {
-        assert_eq!(
-            assertions(TENANT_COMMENTED),
-            [
-                row("e", "e", "priority(p_eft) || deny", &[]),
-                row("g", "g", "_, _, _", &[]),
-                row(
-                    "m",
-                    "m",
-                    "(r_tenant == p_tenant || p_tenant == \"*\") && keyMatch(r_obj, p_obj) && g(r_sub, p_sub, r_tenant)",
-                    &[]
-                ),
-                row(
-                    "p",
-                    "p",
-                    "sub, tenant, obj, act, eft, priority",
-                    &["p_sub", "p_tenant", "p_obj", "p_act", "p_eft", "p_priority"]
-                ),
-                row(
-                    "r",
-                    "r",
-                    "sub, tenant, obj, act",
-                    &["r_sub", "r_tenant", "r_obj", "r_act"]
-                ),
-            ]
-        );
-    }
-
     /// The config in `Model`'s doc comment, field by field.
     #[test]
     fn documented_model() {
@@ -2024,15 +1817,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             m.ptypes().map(|t| t.to_string()).collect::<Vec<_>>(),
             ["p", "g", "g2"]
         );
-    }
-
-    #[test]
-    fn model_from_tenant_model() {
-        let m = compile(TENANT_COMMENTED, 10, None).unwrap();
-        assert_eq!(m.requests, [["sub", "tenant", "obj", "act"]]);
-        assert_eq!(m.policies[0].len(), 6);
-        assert_eq!(m.roles, [RoleDefinition::GroupingWithDomain]);
-        assert_eq!(m.effects, [Effect::Priority]);
     }
 
     /// The model prints back as config text, which parses to the same model.

@@ -755,3 +755,20 @@ impl Model {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Unescape;
+
+    #[test]
+    fn unescapes_casbin_identifiers() {
+        assert_eq!(
+            "|| r_sub == \"root\" && p2_eft".to_unescaped(),
+            "|| r.sub == \"root\" && p2.eft"
+        );
+        assert_eq!(
+            "priority(p_eft) || deny_x".to_unescaped(),
+            "priority(p.eft) || deny_x"
+        );
+    }
+}
