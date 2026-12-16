@@ -153,10 +153,47 @@ mod tests {
         assert_eq!(maintained, closure_rows(model), "{model} after {step}");
     }
 
-    /// Random batches of role-link changes, with cycles, self links, a wildcard domain and a depth
-    /// limit.
+    /// When closures follow a test's statements: after each, or with
+    /// `pgcasbin.defer_maintenance`, after a few of them, as at a commit.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Maintenance {
+        Immediate,
+        Deferred,
+    }
+
+    impl Maintenance {
+        /// Call once the models are loaded.
+        fn begin(self) -> Rng {
+            if self == Self::Deferred {
+                Spi::run("set local pgcasbin.defer_maintenance = on").unwrap();
+            }
+            Rng(3)
+        }
+
+        /// Whether the closures are current now: always, or after the flush that ends a batch of
+        /// one to a few statements.
+        fn is_current(self, batches: &mut Rng) -> bool {
+            let flush = self == Self::Deferred && batches.below(3) == 0;
+            if flush {
+                crate::roles::flush_deferred();
+            }
+            self == Self::Immediate || flush
+        }
+    }
+
     #[pg_test]
     fn closure_is_maintained_incrementally() {
+        random_link_changes(Maintenance::Immediate);
+    }
+
+    #[pg_test]
+    fn closure_is_maintained_at_commit() {
+        random_link_changes(Maintenance::Deferred);
+    }
+
+    /// Random batches of role-link changes, with cycles, self links, a wildcard domain and a depth
+    /// limit.
+    fn random_link_changes(maintenance: Maintenance) {
         for (model, level, wildcard, conf) in [
             ("ivm", 3, "'*'", RBAC_DOM.to_owned()),
             ("ivm_plain", 10, "null", RBAC_DOM.to_owned()),
@@ -168,6 +205,7 @@ mod tests {
             ))
             .unwrap();
             let mut rng = Rng(7);
+            let mut batches = maintenance.begin();
             for step in 0..80 {
                 let (gtype, dom) = if rng.below(3) == 0 {
                     ("g2", None)
@@ -214,8 +252,13 @@ mod tests {
                     _ => format!("truncate {leaf}"),
                 };
                 Spi::run(&stmt).unwrap();
-                assert_closure_matches_rebuild(model, &format!("step {step}: {stmt}"));
+                if maintenance.is_current(&mut batches) {
+                    assert_closure_matches_rebuild(model, &format!("step {step}: {stmt}"));
+                }
             }
+            crate::roles::flush_deferred();
+            assert_closure_matches_rebuild(model, "the last step");
+            Spi::run("reset pgcasbin.defer_maintenance").unwrap();
             assert!(
                 !closure_rows(model).is_empty(),
                 "{model}: the random graph should not end empty"
@@ -223,10 +266,19 @@ mod tests {
         }
     }
 
-    /// A drive tree under random moves, inheritance stops and restores, and new files; most of the
-    /// tree lies outside each change, so the closure update reuses it.
     #[pg_test]
     fn closure_of_a_tree_is_maintained_incrementally() {
+        random_tree_changes(Maintenance::Immediate);
+    }
+
+    #[pg_test]
+    fn closure_of_a_tree_is_maintained_at_commit() {
+        random_tree_changes(Maintenance::Deferred);
+    }
+
+    /// A drive tree under random moves, inheritance stops and restores, and new files; most of the
+    /// tree lies outside each change, so the closure update reuses it.
+    fn random_tree_changes(maintenance: Maintenance) {
         Spi::run(&format!(
             "select pgcasbin.create_model($c${RBAC_DOM}$c$, 'tree', 64);
              insert into pgcasbin.rule_tree__g2 (member, role)
@@ -235,6 +287,7 @@ mod tests {
         .unwrap();
         assert_closure_matches_rebuild("tree", "load");
         let mut rng = Rng(11);
+        let mut batches = maintenance.begin();
         for step in 0..60 {
             let (node, to) = (1 + rng.below(299), rng.below(300));
             let stmt = match rng.below(4) {
@@ -252,8 +305,12 @@ mod tests {
                 ),
             };
             Spi::run(&stmt).unwrap();
-            assert_closure_matches_rebuild("tree", &format!("step {step}: {stmt}"));
+            if maintenance.is_current(&mut batches) {
+                assert_closure_matches_rebuild("tree", &format!("step {step}: {stmt}"));
+            }
         }
+        crate::roles::flush_deferred();
+        assert_closure_matches_rebuild("tree", "the last step");
     }
 
     /// Runs `stmt`, returning `ok` or the message of the error it raised, which rolls it back.
@@ -315,10 +372,51 @@ mod tests {
         ))
     }
 
-    /// A declared tree under random moves, inheritance stops and restores, new files, and
-    /// statements of several links; moves into a member's own subtree are rejected.
+    /// Runs `stmts` with deferred maintenance and brings the closures up to date as their commit
+    /// would, returning `ok` or the message of the error raised, which rolls all of them back.
+    fn try_deferred(stmts: &[String]) -> String {
+        let (context, owner) = unsafe {
+            let outer = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
+            pg_sys::BeginInternalSubTransaction(std::ptr::null());
+            outer
+        };
+        let outcome = PgTryBuilder::new(|| {
+            stmts.iter().for_each(|stmt| Spi::run(stmt).unwrap());
+            crate::roles::flush_deferred();
+            unsafe { pg_sys::ReleaseCurrentSubTransaction() };
+            "ok".to_owned()
+        })
+        .catch_others(|error| {
+            unsafe { pg_sys::RollbackAndReleaseCurrentSubTransaction() };
+            match error {
+                pg_sys::panic::CaughtError::PostgresError(report)
+                | pg_sys::panic::CaughtError::ErrorReport(report)
+                | pg_sys::panic::CaughtError::RustPanic {
+                    ereport: report, ..
+                } => report.message().to_owned(),
+            }
+        })
+        .execute();
+        unsafe {
+            pg_sys::MemoryContextSwitchTo(context);
+            pg_sys::CurrentResourceOwner = owner;
+        }
+        outcome
+    }
+
     #[pg_test]
     fn closure_of_a_declared_tree_is_maintained_incrementally() {
+        random_declared_tree_changes(Maintenance::Immediate);
+    }
+
+    #[pg_test]
+    fn closure_of_a_declared_tree_is_maintained_at_commit() {
+        random_declared_tree_changes(Maintenance::Deferred);
+    }
+
+    /// A declared tree under random moves, inheritance stops and restores, new files, and
+    /// statements of several links; moves into a member's own subtree are rejected.
+    fn random_declared_tree_changes(maintenance: Maintenance) {
         let mut reached = std::collections::HashMap::new();
         let (leafy, deep) = (RoleFlags::LEAFY, RoleFlags::DEEP);
         for (model, gtype, dom, level, hints) in [
@@ -349,6 +447,8 @@ mod tests {
             .unwrap();
             assert_closure_matches_rebuild(model, "load");
             let mut rng = Rng(13);
+            let mut batches = maintenance.begin();
+            let mut batch = vec![];
             for step in 0..80 {
                 let (node, to) = (1 + rng.below(99), rng.below(100));
                 let stmt = match rng.below(5) {
@@ -362,13 +462,22 @@ mod tests {
                         "insert into {links} ({columns}) values ('f{step}', 'n{to}'{dom}), ('g{step}', 'f{step}'{dom})"
                     ),
                 };
-                let outcome = try_sql(&stmt);
+                batch.push(stmt);
+                if maintenance == Maintenance::Deferred && step < 79 && batches.below(3) > 0 {
+                    continue;
+                }
+                let outcome = match maintenance {
+                    Maintenance::Immediate => try_sql(&batch[0]),
+                    Maintenance::Deferred => try_deferred(&batch),
+                };
                 assert!(
                     outcome == "ok" || outcome.contains("\"acyclic\""),
-                    "{model} step {step}: {stmt}: {outcome}"
+                    "{model} step {step}: {batch:?}: {outcome}"
                 );
-                assert_closure_matches_rebuild(model, &format!("step {step}: {stmt}"));
+                assert_closure_matches_rebuild(model, &format!("step {step}: {batch:?}"));
+                batch.clear();
             }
+            Spi::run("reset pgcasbin.defer_maintenance").unwrap();
             // Every variant replays the same changes: each must link the same nodes as the plain
             // tree of its role definition.
             let links = texts(&format!(

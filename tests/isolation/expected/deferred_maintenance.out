@@ -1,0 +1,84 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_link s2_begin s2_link s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_link: insert into pgcasbin.rule_iso__g (member, role) values ('a', 'b');
+step s2_begin: begin;
+step s2_link: insert into pgcasbin.rule_iso__g (member, role) values ('b', 'root');
+step s1_commit: commit;
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root, pgcasbin.has_link('f2', 'root', model => 'iso') as f2_reaches_root;
+closure_ok|a_reaches_root|f2_reaches_root
+----------+--------------+---------------
+t         |t             |f              
+(1 row)
+
+
+starting permutation: s1_begin s1_link s2_begin s2_link s2_commit s1_commit s3_check
+step s1_begin: begin;
+step s1_link: insert into pgcasbin.rule_iso__g (member, role) values ('a', 'b');
+step s2_begin: begin;
+step s2_link: insert into pgcasbin.rule_iso__g (member, role) values ('b', 'root');
+step s2_commit: commit;
+step s1_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root, pgcasbin.has_link('f2', 'root', model => 'iso') as f2_reaches_root;
+closure_ok|a_reaches_root|f2_reaches_root
+----------+--------------+---------------
+t         |t             |f              
+(1 row)
+
+
+starting permutation: s1_begin s1_unlink s2_begin s2_file s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_unlink: delete from pgcasbin.rule_iso__g where (member, role) = ('d', 'root');
+step s2_begin: begin;
+step s2_file: insert into pgcasbin.rule_iso__g (member, role) values ('f2', 'f');
+step s1_commit: commit;
+step s2_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root, pgcasbin.has_link('f2', 'root', model => 'iso') as f2_reaches_root;
+closure_ok|a_reaches_root|f2_reaches_root
+----------+--------------+---------------
+t         |f             |f              
+(1 row)
+
+
+starting permutation: s1_begin s1_unlink s2_begin s2_file s2_commit s1_commit s3_check
+step s1_begin: begin;
+step s1_unlink: delete from pgcasbin.rule_iso__g where (member, role) = ('d', 'root');
+step s2_begin: begin;
+step s2_file: insert into pgcasbin.rule_iso__g (member, role) values ('f2', 'f');
+step s2_commit: commit;
+step s1_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root, pgcasbin.has_link('f2', 'root', model => 'iso') as f2_reaches_root;
+closure_ok|a_reaches_root|f2_reaches_root
+----------+--------------+---------------
+t         |f             |f              
+(1 row)
+
+
+starting permutation: s1_begin s1_link s3_link s1_commit s3_check
+step s1_begin: begin;
+step s1_link: insert into pgcasbin.rule_iso__g (member, role) values ('a', 'b');
+step s3_link: insert into pgcasbin.rule_iso__g (member, role) values ('b', 'd');
+step s1_commit: commit;
+step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root, pgcasbin.has_link('f2', 'root', model => 'iso') as f2_reaches_root;
+closure_ok|a_reaches_root|f2_reaches_root
+----------+--------------+---------------
+t         |t             |f              
+(1 row)
+
+
+starting permutation: s1_begin s1_link s2_rr s2_link s1_commit s2_commit s3_check
+step s1_begin: begin;
+step s1_link: insert into pgcasbin.rule_iso__g (member, role) values ('a', 'b');
+step s2_rr: begin isolation level repeatable read;
+step s2_link: insert into pgcasbin.rule_iso__g (member, role) values ('b', 'root');
+step s1_commit: commit;
+step s2_commit: commit;
+ERROR:  could not serialize access due to concurrent update
+step s3_check: select closure_ok(), pgcasbin.has_link('a', 'root', model => 'iso') as a_reaches_root, pgcasbin.has_link('f2', 'root', model => 'iso') as f2_reaches_root;
+closure_ok|a_reaches_root|f2_reaches_root
+----------+--------------+---------------
+t         |f             |f              
+(1 row)
+

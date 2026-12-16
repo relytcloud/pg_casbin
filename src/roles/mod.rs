@@ -5,9 +5,11 @@
 //! A statement trigger on the rule tables reads the changed links from its transition tables and
 //! recomputes only the rows those changes can affect, at a cost that follows the rows recomputed
 //! rather than the size of the model. Concurrent updates lock the nodes they touch (`lock`), so
-//! only overlapping ones wait for each other.
+//! only overlapping ones wait for each other. With `pgcasbin.defer_maintenance` the trigger only logs
+//! the changes, and the tables catch up at commit (`deferred`).
 
 mod closure;
+mod deferred;
 mod levels;
 mod lock;
 mod paths;
@@ -419,6 +421,17 @@ pub fn register_gucs() {
         GucContext::Userset,
         GucFlags::default(),
     );
+    deferred::register_gucs();
+}
+
+pub fn register_xact_callbacks() {
+    deferred::register_xact_callbacks();
+}
+
+/// Brings the derived tables up to date as a commit would; tests run inside one transaction.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn flush_deferred() {
+    deferred::flush();
 }
 
 /// Keeps role closures and subject levels current after a statement on the rule table of the
@@ -444,6 +457,34 @@ fn rule_changed<'a>(
         trigger.new_transition_table_name()?,
         trigger.old_transition_table_name()?,
     );
+    let trigger_data = trigger.trigger_data() as *const pg_sys::TriggerData;
+    let count = |rows: *mut pg_sys::Tuplestorestate| {
+        if rows.is_null() {
+            0
+        } else {
+            unsafe { pg_sys::tuplestore_tuple_count(rows) }
+        }
+    };
+    let (new_count, old_count) = unsafe {
+        (
+            count((*trigger_data).tg_newtable),
+            count((*trigger_data).tg_oldtable),
+        )
+    };
+    if new_count + old_count == 0 && (new_rows.is_some() || old_rows.is_some()) {
+        return Ok(None);
+    }
+    if deferred::is_deferring() {
+        deferred::log_changes(
+            trigger_data as *mut pg_sys::TriggerData,
+            &compiled,
+            ptype,
+            new_rows,
+            old_rows,
+            (new_count + old_count) as usize,
+        )?;
+        return Ok(None);
+    }
     // An UPDATE that leaves rows' fields as they were, of extra columns say, changes nothing that
     // checks read.
     let fields = compiled.field_columns(ptype).join(", ");
@@ -459,20 +500,6 @@ fn rule_changed<'a>(
         .flatten()
         .map(String::as_str)
         .collect();
-    let trigger_data = trigger.trigger_data() as *const pg_sys::TriggerData;
-    let count = |rows: *mut pg_sys::Tuplestorestate| {
-        if rows.is_null() {
-            0
-        } else {
-            unsafe { pg_sys::tuplestore_tuple_count(rows) }
-        }
-    };
-    let (new_count, old_count) = unsafe {
-        (
-            count((*trigger_data).tg_newtable),
-            count((*trigger_data).tg_oldtable),
-        )
-    };
     let truncated = Changes {
         ptype,
         tables: &[],
@@ -481,9 +508,6 @@ fn rule_changed<'a>(
         new_count: 0,
         old_count: 0,
     };
-    if !tables.is_empty() && new_count + old_count == 0 {
-        return Ok(None);
-    }
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
         if tables.is_empty() {
             return refresh(client, model, Some(truncated));
