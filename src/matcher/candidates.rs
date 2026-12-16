@@ -1,7 +1,7 @@
 //! Candidates of a request field, listed from the rules by a matcher's disjunctive normal form:
 //! each disjunct names the values it allows the field, or allows any.
 
-use super::{Bound, Deparse, Error, MAX_DISJUNCTS, Operand, equality, parse};
+use super::{Bound, Deparse, Error, MAX_DISJUNCTS, Operand, equality};
 use crate::model::{Effect, Field, Key, Matcher, Model};
 use itertools::Itertools;
 use rhai::Expr;
@@ -211,12 +211,7 @@ impl Model {
         if rules.is_none() || effect == Effect::DenyOverride {
             return Ok(None);
         }
-        let bound = Bound {
-            model: self,
-            r: m.r,
-            p: m.p,
-        };
-        let Some(disjuncts) = bound.disjuncts(&*parse(&m.expr)?, field)? else {
+        let Some(disjuncts) = self.bound(m).disjuncts(&m.root, field)? else {
             return Ok(None);
         };
         let (listed, open): (Vec<Disjunct>, Vec<Disjunct>) =

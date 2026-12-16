@@ -215,13 +215,8 @@ impl Model {
             let Some(p) = m.p else {
                 return;
             };
-            let root = matcher::parse(&m.expr).expect("compiled matcher parses");
-            let bound = Bound {
-                model: self,
-                r: m.r,
-                p: m.p,
-            };
-            let columns = bound.bound_columns(&root);
+            let bound = self.bound(m);
+            let columns = bound.bound_columns(&m.root);
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
             // The primary key, on the fields in order, serves the one led by the first field if
@@ -238,7 +233,7 @@ impl Model {
             }
             // A pattern with `*` matches keys no index finds it by, so every check reads the
             // rules that have one, few among a subject's many.
-            for pattern in bound.pattern_columns(&root).iter() {
+            for pattern in bound.pattern_columns(&m.root).iter() {
                 yield Suggested::Bound(p, columns, BoundKind::Patterns { pattern });
             }
         }

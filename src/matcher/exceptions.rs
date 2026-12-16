@@ -3,7 +3,7 @@
 //! exceptions among them tell a row's decision.
 
 use super::candidates::list_query;
-use super::{Bound, Deparse, Error, MAX_DISJUNCTS, Operand, RuleScan, parse};
+use super::{Bound, Deparse, Error, MAX_DISJUNCTS, Operand, RuleScan};
 use crate::model::{Effect, Key, Matcher, Model};
 use itertools::Itertools;
 use rhai::Expr;
@@ -139,16 +139,11 @@ impl Model {
         if rules.is_none() || !matches!(effect, Effect::Priority | Effect::SubjectPriority) {
             return Ok(None);
         }
-        let bound = Bound {
-            model: self,
-            r: m.r,
-            p: m.p,
-        };
-        let root = parse(&m.expr)?;
+        let bound = self.bound(m);
         let prefix = format!("${n}", n = self.requests[m.r.unwrap_or_default()].len() + 1);
         let (Some(unnamed), Some(disjuncts)) = (
-            bound.unnamed(&root, field, &prefix)?,
-            bound.disjuncts(&root, field)?,
+            bound.unnamed(&m.root, field, &prefix)?,
+            bound.disjuncts(&m.root, field)?,
         ) else {
             return Ok(None);
         };

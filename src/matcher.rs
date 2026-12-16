@@ -620,6 +620,15 @@ impl Model {
         Some(format!("p.v{i}"))
     }
 
+    /// The model with the definitions matcher `m` reads.
+    pub(crate) fn bound(&self, m: &Matcher) -> Bound<'_> {
+        Bound {
+            model: self,
+            r: m.r,
+            p: m.p,
+        }
+    }
+
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
     /// the planner hook inlines in its place as a subquery correlated with the enclosing query by
@@ -631,15 +640,10 @@ impl Model {
         rules: Option<Key<'p'>>,
         correlated: FieldSet,
     ) -> Result<String, Error> {
-        let bound = Bound {
-            model: self,
-            r: m.r,
-            p: m.p,
-        };
-        let root = parse(&m.expr)?;
         let fields = rules.map_or(0, |p| self.policies[p].len());
         let (joins, scans) =
-            bound.rule_scans(&root, &self.rules_from_item(rules), fields, correlated)?;
+            self.bound(m)
+                .rule_scans(&m.root, &self.rules_from_item(rules), fields, correlated)?;
         Ok(format!(
             "select {decision}",
             decision = self.decision(effect, rules, &joins, &scans)

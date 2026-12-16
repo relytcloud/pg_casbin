@@ -426,8 +426,10 @@ pub enum Effect {
 /// `m = g(r.sub, p.sub) && r.obj == p.obj` gives `Matcher { expr: "g(r_sub, p_sub) && r_obj ==
 /// p_obj", r: Some(r), p: Some(p), .. }`.
 pub struct Matcher {
-    /// The expression as casbin-rs escapes it (see [`matcher::parse`]).
+    /// The expression as casbin-rs escapes it.
     pub expr: String,
+    /// `expr` parsed.
+    pub root: matcher::Parsed,
     /// The request definition whose fields it reads, which an enforce context must name.
     pub r: Option<Key<'r'>>,
     /// The policy definition whose fields it reads, which an enforce context must name.
@@ -722,16 +724,17 @@ impl Model {
             return Err(Error::SubjectPriorityWithoutRoles);
         }
 
-        let matchers = required::<'m'>(value)?
-            .map(|(_, value)| Matcher {
+        let matchers = required::<'m'>(value)?.map(|(_, value)| {
+            Ok(Matcher {
                 expr: value.to_owned(),
+                root: matcher::parse(value)?,
                 r: None,
                 p: None,
                 decision_queries: Memo::default(),
                 candidates: Memo::default(),
                 exceptions: Memo::default(),
             })
-            .collect();
+        });
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
             return Err(Error::WildcardWithoutDomain);
         }
@@ -744,7 +747,7 @@ impl Model {
             policies,
             roles,
             effects,
-            matchers,
+            matchers: matchers.collect::<Result<_, Error>>()?,
             name: name.to_owned(),
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
@@ -783,7 +786,7 @@ impl Model {
         let reads = Key::<'m'>::all()
             .zip(&model.matchers)
             .map(|(k, matcher)| {
-                let (rs, ps) = model.definitions_read(&*matcher::parse(&matcher.expr)?);
+                let (rs, ps) = model.definitions_read(&matcher.root);
                 let unbindable = |first: String, second: String| Error::UnbindableMatcher {
                     matcher: k.to_string(),
                     first,
@@ -904,8 +907,7 @@ impl Model {
         if matcher.r.is_some_and(|r| r != enforce_context.r)
             || matcher.p.is_some_and(|p| p != enforce_context.p)
         {
-            let root = matcher::parse(&matcher.expr).expect("compiled matcher parses");
-            let unbound = matcher::variables(&root)
+            let unbound = matcher::variables(&matcher.root)
                 .find(|v| {
                     self.token(v).is_some_and(|token| match token {
                         Token::R(r, _) => r != enforce_context.r,
@@ -1074,18 +1076,13 @@ impl Model {
     fn find_reflexive_columns(&self, g: Key<'g'>) -> Vec<(Key<'p'>, usize)> {
         self.matchers
             .iter()
-            .filter_map(|m| Some((m, m.p?, matcher::parse(&m.expr).ok()?)))
-            .flat_map(|(m, p, root)| {
-                let bound = matcher::Bound {
-                    model: self,
-                    r: m.r,
-                    p: m.p,
-                };
-                matcher::conjuncts(&root)
-                    .filter_map(|term| bound.role_join(term))
-                    .filter(|&(_, role, _, _)| role == g)
-                    .map(|(_, _, _, j)| (p, j))
-                    .collect::<Vec<_>>()
+            .filter_map(|m| Some((m, m.p?)))
+            .flat_map(|(m, p)| {
+                let bound = self.bound(m);
+                matcher::conjuncts(&m.root)
+                    .filter_map(move |term| bound.role_join(term))
+                    .filter(move |&(_, role, _, _)| role == g)
+                    .map(move |(_, _, _, j)| (p, j))
             })
             .unique()
             .collect()
