@@ -1,8 +1,7 @@
 //! Alternatives of a plain SELECT with an inlined check as a top-level qual, of its WHERE or of a
 //! table's row-level security policy: versions of it with the same result, of which only the
-//! executor can tell the best. They replace the
-//! query as a choose-plan operator would, each under a gating qual that holds when none before it
-//! does, and the query as written the last:
+//! executor can tell the best. They replace the query as a choose-plan operator would, each under
+//! a gating qual that holds when none before it does, and the query as written the last:
 //!
 //! ```sql
 //! with g as materialized (select <few> as few),
@@ -19,9 +18,9 @@
 //! - With few candidates (see `Candidates`), the query starts from the rows they match.
 //! - A top-k, `ORDER BY .. LIMIT k OFFSET o`, is post-filtered: it checks the best rows of the
 //!   rest of the query, a bounded number per round, and a round with k + o allowed rows holds the
-//!   first k + o of all. The checks of its WHERE, if several, are post-filtered as one. A policy's check is not, as the rest of the query would read rows the
-//!   policy hides. An index that ranks only directly under a LIMIT, such as a BM25 index,
-//!   then ranks and reads those rows alone.
+//!   first k + o of all. The checks of its WHERE, if several, are post-filtered as one. A policy's
+//!   check is not, as the rest of the query would read rows the policy hides. An index that ranks
+//!   only directly under a LIMIT, such as a BM25 index, then ranks and reads those rows alone.
 //!
 //! One branch returns rows, so the union is the query's result. The planner turns each gating
 //! qual into a one-time filter, plans each alternative for itself and merges their ordered rows.
@@ -731,9 +730,6 @@ impl PostFilter {
     /// An alternative per round: CTE best<n>, the allowed among the best n rows, when it has the
     /// rows the query returns.
     unsafe fn alternatives(&self, columns: &Columns) -> impl Iterator<Item = Alternative> {
-        let Columns {
-            names, placeholder, ..
-        } = columns;
         let TopK { limit, offset, .. } = self.top_k;
         let returned = self.top_k.returned();
         let read_placeholder = self
@@ -752,6 +748,8 @@ impl PostFilter {
                 "best{fetched} AS MATERIALIZED (SELECT {names} \
                  FROM (SELECT {placeholder}{read_placeholder}) a WHERE true{order_by} \
                  LIMIT {returned})",
+                names = columns.names,
+                placeholder = columns.placeholder,
                 order_by = columns.order_by_clause("a")
             ),
             gating_qual: format!(

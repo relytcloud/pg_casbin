@@ -27,7 +27,7 @@ pub(super) fn register_gucs() {
     GucRegistry::define_int_guc(
         c"pgcasbin.candidate_limit",
         c"Values of a per-row request field that an inlined enforce lists, at most.",
-        c"When one request field varies per row and the others are known when planning, and at most this many values of it can be allowed, enforce is inlined with a condition that the field is one of them, so the planner can start from the rows they match. 0 disables it.",
+        c"When one request field varies per row and at most this many values of it can be allowed, enforce is inlined with a condition that the field is one of them, so the planner can start from the rows they match. 0 disables it.",
         &CANDIDATE_LIMIT,
         0,
         i32::MAX,
@@ -80,16 +80,12 @@ enum Known {
     Set(Vec<String>),
 }
 
-/// The queries listing the candidates of request field `field` in `enforce_context` (see
-/// `Model::candidates`), given the other fields: a value is parameter $i+1, a set is unnested and
-/// joined. None if they cannot be listed.
+/// `queries`, which list the candidates of a request field (see `Model::candidates`), given the
+/// other fields: a value is parameter $i+1, a set is unnested and joined.
 fn candidate_queries(
-    model: &Model,
-    enforce_context: Context,
-    field: usize,
+    queries: Rc<CandidateQueries>,
     known: &[Option<Known>],
-) -> Option<Rc<CandidateQueries>> {
-    let queries = model.candidates(enforce_context, field)?;
+) -> Rc<CandidateQueries> {
     let sets: Vec<(usize, &[String])> = known
         .iter()
         .enumerate()
@@ -99,7 +95,7 @@ fn candidate_queries(
         })
         .collect();
     if sets.is_empty() {
-        return Some(queries);
+        return queries;
     }
     let bind = |sql: &str| {
         bind_params(sql, |k| {
@@ -117,7 +113,7 @@ fn candidate_queries(
             )
         })
         .join(" CROSS JOIN ");
-    Some(Rc::new(CandidateQueries {
+    Rc::new(CandidateQueries {
         list_query: format!(
             "SELECT candidates.* FROM {known_from_clause} CROSS JOIN LATERAL ({body}) candidates",
             body = bind(&queries.list_query)
@@ -130,7 +126,7 @@ fn candidate_queries(
         }),
         // The candidates of all the values, of which a row has one.
         exact: false,
-    }))
+    })
 }
 
 /// What request field `e` reads per row, under a prefix that is the same for every row
@@ -332,12 +328,9 @@ impl Candidates {
         {
             return None;
         }
+        let queries = model.candidates(enforce_context, field)?;
         // Whether values outside the candidates may be allowed is decided when the query runs.
-        let open = model
-            .candidates(enforce_context, field)?
-            .open_condition
-            .is_some();
-        let at_plan_time = !open
+        let at_plan_time = queries.open_condition.is_none()
             && known
                 .iter()
                 .enumerate()
@@ -346,7 +339,7 @@ impl Candidates {
             return None;
         }
         // Values are parameters either way, so only the sets change the queries.
-        let queries = candidate_queries(model, enforce_context, field, &known)?;
+        let queries = candidate_queries(queries, &known);
         let candidates_query = &queries.list_query;
         let key_type_name = CStr::from_ptr(pg_sys::format_type_be(key.type_oid)).to_string_lossy();
         let key_param = format!("${n}", n = fields.len() + 1);
@@ -438,8 +431,6 @@ pub(super) unsafe fn is_deterministic(key: *mut pg_sys::Node) -> bool {
 /// What the planner knows of request field `e`: a text constant, a parameter bound as a constant
 /// for this plan, or a column of `unnest` over constants or of a VALUES list of constants, with
 /// at most `limit` values.
-// TODO: evaluate expressions reading no column and calling no volatile function, such as
-// current_setting(..), to decide when planning rather than count candidates on every run.
 unsafe fn known_value(
     e: *mut pg_sys::Node,
     queries: &[*mut pg_sys::Query],

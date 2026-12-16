@@ -10,7 +10,7 @@ use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
-use pgrx::{FromDatum, IntoDatum, PgBox, PgList};
+use pgrx::{IntoDatum, PgBox, PgList};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -67,8 +67,8 @@ unsafe fn positional_args(call: *mut pg_sys::FuncExpr) -> PgList<pg_sys::Node> {
 }
 
 /// An inlinable pgcasbin.enforce() call: its model and context, an expression per request field,
-/// and for a request that is neither ARRAY[...] nor a constant array, a guard sending arrays of
-/// another shape (or NULL) to the function itself.
+/// and for a request that is not ARRAY[...], a guard sending arrays of another shape (or NULL) to
+/// the function itself.
 struct Inlinable {
     model: Rc<Model>,
     enforce_context: Context,
@@ -139,16 +139,6 @@ unsafe fn request_fields(
         let elements =
             PgList::<pg_sys::Node>::from_pg((*request.cast::<pg_sys::ArrayExpr>()).elements);
         return Ok((elements.iter_ptr().collect(), None));
-    }
-    if is_node(request, NodeTag::T_Const) && !(*request.cast::<pg_sys::Const>()).constisnull {
-        let values =
-            Vec::<Option<String>>::from_datum((*request.cast::<pg_sys::Const>()).constvalue, false)
-                .expect("a text[] constant");
-        let fields = values
-            .iter()
-            .map(|v| make_text_const(v.as_deref()))
-            .collect();
-        return Ok((fields, None));
     }
     // ARRAY[..] of another type cast to text[], as `current_user` makes it one of name: each
     // element, cast.
