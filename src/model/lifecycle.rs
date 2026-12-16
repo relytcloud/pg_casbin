@@ -29,7 +29,7 @@ fn check_name(name: &str) -> Result<(), crate::Error> {
     valid.ok_or_else(|| crate::Error::InvalidModelName(name.to_owned()))
 }
 
-/// Parses and compiles a Casbin model; creates its rule tables, views, closure partitions, indexes,
+/// Parses and compiles a Casbin model; creates its rule tables, views, derived tables, indexes,
 /// statistics and triggers. Matchers are parsed by casbin-rs and translated to SQL: `&&`,
 /// `||`, `!`, comparisons and `in` on r/p fields and literals, role calls (g, g2, ...),
 /// keyMatch, and keyMatch2..5, regexMatch, globMatch, ipMatch (evaluated by casbin-rs through
