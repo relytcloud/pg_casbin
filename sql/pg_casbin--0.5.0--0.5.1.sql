@@ -5,3 +5,6 @@ create function @extschema@._exceptions(
   default_decision bool
 ) returns jsonb
   stable parallel safe strict language c as 'MODULE_PATHNAME', 'exceptions_wrapper';
+
+-- 0.5.1 also indexes the rules whose keyMatch pattern has a `*`, for new models; refresh_model
+-- creates the index for an existing one.

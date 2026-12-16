@@ -155,9 +155,8 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                                        ->  Seq Scan on _role_closure_ctx__g c_7
                                              Filter: (member = 'alice'::text)
                                ->  Bitmap Heap Scan on rule_ctx__p2 rule_ctx__p2_7
-                                     Recheck Cond: (sub = ANY ((InitPlan 22).col1))
-                                     Filter: (strpos(obj, '*'::text) > 0)
-                                     ->  Bitmap Index Scan on rule_ctx__p2_pkey
+                                     Recheck Cond: ((sub = ANY ((InitPlan 22).col1)) AND (strpos(obj, '*'::text) > 0))
+                                     ->  Bitmap Index Scan on rule_ctx__p2_casbin1
                                            Index Cond: (sub = ANY ((InitPlan 22).col1))
                                ->  Subquery Scan on "*SELECT* 2_5"
                                      ->  Result
@@ -192,9 +191,8 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                                        ->  Seq Scan on _role_closure_ctx__g c_4
                                              Filter: (member = 'alice'::text)
                                ->  Bitmap Heap Scan on rule_ctx__p2 rule_ctx__p2_5
-                                     Recheck Cond: (sub = ANY ((InitPlan 14).col1))
-                                     Filter: (strpos(obj, '*'::text) > 0)
-                                     ->  Bitmap Index Scan on rule_ctx__p2_pkey
+                                     Recheck Cond: ((sub = ANY ((InitPlan 14).col1)) AND (strpos(obj, '*'::text) > 0))
+                                     ->  Bitmap Index Scan on rule_ctx__p2_casbin1
                                            Index Cond: (sub = ANY ((InitPlan 14).col1))
                                ->  Subquery Scan on "*SELECT* 2_3"
                                      ->  Result
@@ -233,9 +231,8 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                                        ->  Seq Scan on _role_closure_ctx__g c_14
                                              Filter: (member = 'alice'::text)
                                ->  Bitmap Heap Scan on rule_ctx__p2 rule_ctx__p2_14
-                                     Recheck Cond: (sub = ANY ((InitPlan 45).col1))
-                                     Filter: (strpos(obj, '*'::text) > 0)
-                                     ->  Bitmap Index Scan on rule_ctx__p2_pkey
+                                     Recheck Cond: ((sub = ANY ((InitPlan 45).col1)) AND (strpos(obj, '*'::text) > 0))
+                                     ->  Bitmap Index Scan on rule_ctx__p2_casbin1
                                            Index Cond: (sub = ANY ((InitPlan 45).col1))
                                ->  Subquery Scan on "*SELECT* 2_10"
                                      ->  Result
@@ -270,14 +267,13 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
                                        ->  Seq Scan on _role_closure_ctx__g c_11
                                              Filter: (member = 'alice'::text)
                                ->  Bitmap Heap Scan on rule_ctx__p2 rule_ctx__p2_12
-                                     Recheck Cond: (sub = ANY ((InitPlan 37).col1))
-                                     Filter: (strpos(obj, '*'::text) > 0)
-                                     ->  Bitmap Index Scan on rule_ctx__p2_pkey
+                                     Recheck Cond: ((sub = ANY ((InitPlan 37).col1)) AND (strpos(obj, '*'::text) > 0))
+                                     ->  Bitmap Index Scan on rule_ctx__p2_casbin1
                                            Index Cond: (sub = ANY ((InitPlan 37).col1))
                                ->  Subquery Scan on "*SELECT* 2_8"
                                      ->  Result
                                            One-Time Filter: false
-(210 rows)
+(206 rows)
 
 select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
   path   
