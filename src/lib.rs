@@ -33,6 +33,7 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 pub extern "C-unwind" fn _PG_init() {
     model::register_gucs();
     roles::register_gucs();
+    roles::register_xact_callbacks();
     model::register_relcache_callback();
     enforce::init();
 }
