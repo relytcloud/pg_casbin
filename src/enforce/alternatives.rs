@@ -508,7 +508,20 @@ unsafe fn place_candidates(
     cte: *mut pg_sys::CommonTableExpr,
     branch: *mut pg_sys::Query,
 ) {
+    // With exact candidates, the copy keeps the check's quals that read its rows, not its
+    // decision; the others gate it.
+    let (site_quals, constant_quals): (Vec<_>, Vec<_>) = if candidates.exact {
+        check
+            .quals
+            .iter()
+            .copied()
+            .partition(|&qual| pg_sys::contain_var_clause(qual))
+    } else {
+        (vec![expr], vec![])
+    };
     let gating_qual = candidates.gating_qual.expect("a gating qual");
+    let gating_qual = make_and(constant_quals.into_iter().chain([gating_qual]));
+    let gating_qual = pg_sys::copyObjectImpl(gating_qual.cast()).cast();
     let g = (*cte).ctequery.cast::<pg_sys::Query>();
     // The gating qual moves one level down, into g.
     pg_sys::IncrementVarSublevelsUp(gating_qual, 1, 0);
@@ -517,18 +530,6 @@ unsafe fn place_candidates(
         .expect("few"))
     .expr = gating_qual.cast();
     (*g).hasSubLinks = true;
-    // With exact candidates, the copy keeps the check's quals, not its decision. The
-    // pseudoconstant ones of a WHERE go around it, off the scan; a table's security quals filter
-    // its rows, not the query's, so they stay.
-    let (site_quals, pseudoconstant_quals): (Vec<_>, Vec<_>) = match (candidates.exact, site) {
-        (false, _) => (vec![expr], vec![]),
-        (true, QualSite::Security { .. }) => (check.quals.clone(), vec![]),
-        (true, QualSite::Where) => check
-            .quals
-            .iter()
-            .copied()
-            .partition(|&qual| pg_sys::contain_var_clause(qual)),
-    };
     let copy = columns.copy(site, expr, &site_quals);
     let site_qual = site.qual_mut(copy);
     let quals = *site_qual;
@@ -541,18 +542,10 @@ unsafe fn place_candidates(
     );
     Columns::place(copy, branch);
     // (SELECT few FROM g), at the level of the copy.
-    let jointree = (*branch).jointree;
-    let few = (*jointree).quals.cast::<pg_sys::Node>();
-    let few_in_copy = pg_sys::copyObjectImpl(few.cast()).cast();
+    let few_in_copy = pg_sys::copyObjectImpl((*(*branch).jointree).quals.cast()).cast();
     pg_sys::IncrementVarSublevelsUp(few_in_copy, 1, 0);
     (*cte).cterefcount += 1;
     gate_candidates(candidates.qual, few_in_copy);
-    let pseudoconstant_quals = pseudoconstant_quals.into_iter().map(|qual| {
-        let qual = pg_sys::copyObjectImpl(qual.cast()).cast();
-        pg_sys::IncrementVarSublevelsUp(qual, 2, 0);
-        qual
-    });
-    (*jointree).quals = make_and(pseudoconstant_quals.chain([few])).cast();
 }
 
 /// Makes the candidates of `qual`, `<field> = any(<candidates>)`, `case when <few> then

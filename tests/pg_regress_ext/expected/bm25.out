@@ -774,7 +774,7 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
          Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: quicksort  Memory: 25kB
          ->  Result (actual rows=4 loops=1)
-               One-Time Filter: (($1 IS NOT NULL) AND (InitPlan 8).col1)
+               One-Time Filter: (InitPlan 8).col1
                InitPlan 8
                  ->  CTE Scan on g (actual rows=1 loops=1)
                ->  Limit (actual rows=4 loops=1)
