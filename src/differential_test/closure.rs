@@ -507,7 +507,7 @@ mod tests {
         let indexes = || {
             texts(
                 "select indexdef from pg_indexes where schemaname = 'pgcasbin' \
-                 and (tablename like 'rule\\_refresh%' or tablename like 'role\\_closure\\_refresh%') \
+                 and (tablename like 'rule\\_refresh%' or tablename like '\\_role\\_closure\\_refresh%') \
                  order by 1",
             )
         };

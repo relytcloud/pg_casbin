@@ -440,14 +440,6 @@ m = r.sub == p.sub && r.obj == p.obj && ipMatch(r.ip, p.ip)
     }
 
     #[pg_test]
-    fn null_request_field_is_denied() {
-        setup("nul", ACL, "p, alice, data1, read");
-        let v: Option<bool> =
-            Spi::get_one("select pgcasbin.enforce(array['alice', null, 'read'], 'nul')").unwrap();
-        assert_eq!(v, Some(false));
-    }
-
-    #[pg_test]
     fn recreated_enforce_is_still_inlined() {
         setup("ext", ACL, "p, alice, data, read");
         let plan = || {

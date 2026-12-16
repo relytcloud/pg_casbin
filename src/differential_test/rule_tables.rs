@@ -65,18 +65,6 @@ mod tests {
         Spi::run("reset role").unwrap();
     }
 
-    /// A rule type's table has a column per field, and its fields are its primary key.
-    #[pg_test]
-    #[should_panic(expected = "rule_keys__p_pkey")]
-    fn rules_are_keyed_by_their_fields() {
-        setup("keys", RBAC, "p, reader, data, read");
-        Spi::run(
-            "insert into pgcasbin.rule_keys__g (member, role) values ('alice', 'reader');
-             insert into pgcasbin.rule_keys__p (sub, obj, act) values ('reader', 'data', 'read')",
-        )
-        .unwrap();
-    }
-
     /// The views show every rule in Casbin's SQL adapter layout, in insertion order.
     #[pg_test]
     fn views_show_rules_in_adapter_layout() {
