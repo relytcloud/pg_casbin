@@ -329,12 +329,9 @@ unsafe fn rewrite_query(
         .iter()
         .find(|(_, _, check)| rewrite.takes_alternatives(check))
     {
-        // Candidates counted while planning bound the rows a check reads.
-        let listed = checks.iter().any(|(_, _, check)| {
-            matches!(&check.candidates, Some(candidates) if candidates.gating_qual.is_none())
-        });
-        let post_filtered =
-            (rewrite.post_filters() && !listed).then(|| rewrite.where_checks_as_one(query));
+        let post_filtered = rewrite
+            .post_filters()
+            .then(|| rewrite.where_checks_as_one(query));
         alternatives::replace(query, *site, *expr, check, post_filtered);
     }
     if rewrite.sublinks {
