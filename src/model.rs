@@ -573,8 +573,8 @@ struct Directives {
 /// ```
 ///
 /// gives extra columns `{p: "product text not null, created_at timestamptz default now()"}` and
-/// role flags `{g2: TREE | LEAFY}`.
-fn parse_directives(conf: &str) -> Result<Directives, Error> {
+/// role flags `{g2: TREE | LEAFY}`. `loaded` tells whether Casbin loads a definition.
+fn parse_directives(conf: &str, loaded: impl Fn(PType) -> bool) -> Result<Directives, Error> {
     let mut directives = Directives::default();
     let mut flagged = HashSet::new();
     let (mut section, mut key) = (None, None);
@@ -586,11 +586,12 @@ fn parse_directives(conf: &str) -> Result<Directives, Error> {
         {
             let misplaced = || Error::MisplacedDirective(directive, line.to_owned());
             let key: &str = key.ok_or_else(misplaced)?;
-            let unloaded = |()| Error::DirectiveOfUnloadedDefinition(directive, key.to_owned());
+            let unloaded = || Error::DirectiveOfUnloadedDefinition(directive, key.to_owned());
             let duplicate = || Error::DuplicateDirective(directive, key.to_owned());
             match (directive.role_flags(), section) {
                 (Some(names), Some(Section::RoleDefinition)) => {
-                    let gtype: Key<'g'> = key.parse().map_err(unloaded)?;
+                    let gtype: Key<'g'> = key.parse().map_err(|()| unloaded())?;
+                    loaded(gtype.into()).ok_or_else(unloaded)?;
                     if !flagged.insert((directive, gtype)) {
                         return Err(duplicate());
                     }
@@ -615,7 +616,8 @@ fn parse_directives(conf: &str) -> Result<Directives, Error> {
                         Section::PolicyDefinition => key.parse().map(PType::P),
                         _ => key.parse().map(PType::G),
                     }
-                    .map_err(unloaded)?;
+                    .map_err(|()| unloaded())?;
+                    loaded(ptype).ok_or_else(unloaded)?;
                     if directives
                         .extra_columns
                         .insert(ptype, value.trim().to_owned())
@@ -633,6 +635,13 @@ fn parse_directives(conf: &str) -> Result<Directives, Error> {
         {
             key = Some(name.trim());
         }
+    }
+    if let Some((gtype, _)) = directives
+        .role_flags
+        .iter()
+        .find(|(_, flags)| flags.contains(RoleFlags::DEEP) && !flags.contains(RoleFlags::TREE))
+    {
+        return Err(Error::DeepWithoutTree(gtype.to_string()));
     }
     Ok(directives)
 }
@@ -749,7 +758,10 @@ impl Model {
         let Directives {
             extra_columns,
             role_flags,
-        } = parse_directives(conf)?;
+        } = parse_directives(conf, |ptype| match ptype {
+            PType::P(p) => p.offset() < policies.len(),
+            PType::G(g) => g.offset() < roles.len(),
+        })?;
         let mut model = Model {
             requests,
             policies,
@@ -765,31 +777,6 @@ impl Model {
             ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
         };
-        if let Some(ptype) = model.extra_columns.keys().find(|&&t| match t {
-            PType::P(p) => model.policies.get(p.offset()).is_none(),
-            PType::G(g) => model.role(g).is_none(),
-        }) {
-            return Err(Error::DirectiveOfUnloadedDefinition(
-                Directive::ExtraColumns,
-                ptype.to_string(),
-            ));
-        }
-        for (&gtype, &flags) in &model.role_flags {
-            if model.role(gtype).is_none() {
-                let directive = if flags.contains(RoleFlags::TREE) {
-                    Directive::Constraints
-                } else {
-                    Directive::Hints
-                };
-                return Err(Error::DirectiveOfUnloadedDefinition(
-                    directive,
-                    gtype.to_string(),
-                ));
-            }
-            if flags.contains(RoleFlags::DEEP) && !flags.contains(RoleFlags::TREE) {
-                return Err(Error::DeepWithoutTree(gtype.to_string()));
-            }
-        }
         // Casbin binds one r and one p definition per enforce context.
         let reads = Key::<'m'>::all()
             .zip(&model.matchers)
