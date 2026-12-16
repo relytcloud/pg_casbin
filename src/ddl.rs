@@ -4,7 +4,7 @@
 //! with `_`, as they are not for users to write.
 
 use crate::EXTSCHEMA;
-use crate::matcher::{self, Bound, FieldSet, Operand, equality};
+use crate::matcher::{self, Bound, FieldSet, Operand, equality, key_match_call};
 use crate::model::{Key, MAX_RULE_COLUMNS, Matcher, Model, PType};
 use crate::pg::Quote;
 use crate::roles::{DerivedKind, DerivedTable};
@@ -325,17 +325,12 @@ impl Bound<'_> {
     /// Rule columns that are the pattern of a `keyMatch` of a request field.
     fn pattern_columns(&self, root: &Expr) -> FieldSet {
         matcher::walk(root)
-            .filter_map(|e| match e {
-                Expr::FnCall(call, _)
-                    if call.op_token.is_none()
-                        && call.name == "keyMatch"
-                        && let [key, pattern] = &call.args[..]
-                        && let Some(Operand::R(_)) = self.resolve(key)
-                        && let Some(Operand::P(pattern)) = self.resolve(pattern) =>
-                {
-                    Some(pattern)
+            .filter_map(|e| {
+                let (key, pattern) = key_match_call(e)?;
+                match (self.resolve(key)?, self.resolve(pattern)?) {
+                    (Operand::R(_), Operand::P(pattern)) => Some(pattern),
+                    _ => None,
                 }
-                _ => None,
             })
             .collect()
     }

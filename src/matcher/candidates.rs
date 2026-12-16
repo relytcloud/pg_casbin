@@ -1,7 +1,7 @@
 //! Candidates of a request field, listed from the rules by a matcher's disjunctive normal form:
 //! each disjunct names the values it allows the field, or allows any.
 
-use super::{Bound, Deparse, Error, MAX_DISJUNCTS, Operand, equality};
+use super::{Bound, Deparse, Error, MAX_DISJUNCTS, Operand, equality, key_match_call};
 use crate::model::{Effect, Field, Key, Matcher, Model};
 use itertools::Itertools;
 use rhai::Expr;
@@ -138,10 +138,7 @@ impl Bound<'_> {
             && i == field
         {
             return Ok(vec![listed(o.deparse(self)?.sql, None, None)]);
-        } else if let Expr::FnCall(call, _) = e
-            && call.name == "keyMatch"
-            && call.op_token.is_none()
-            && let [key, pattern] = &call.args[..]
+        } else if let Some((key, pattern)) = key_match_call(e)
             && self.resolve(key) == Some(Operand::R(field))
             && let Some(o @ Operand::P(_)) = self.resolve(pattern)
         {

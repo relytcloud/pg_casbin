@@ -101,6 +101,16 @@ pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
+/// `keyMatch(key, pattern)`: its key and pattern.
+pub fn key_match_call(e: &Expr) -> Option<(&Expr, &Expr)> {
+    match e {
+        Expr::FnCall(call, _) if call.op_token.is_none() && call.name == "keyMatch" => {
+            call.args.iter().collect_tuple()
+        }
+        _ => None,
+    }
+}
+
 /// Why a matcher cannot be translated to SQL.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -475,7 +485,7 @@ impl Deparse for FnCallExpr {
                     exact,
                     has_wildcard,
                     prefixed,
-                } = KeyMatch::new(&text_arg(0)?, &text_arg(1)?);
+                } = KeyMatch::try_new(bound, &args[0], &args[1])?;
                 Ok(Sql::new(
                     format!("({exact} or ({has_wildcard} and {prefixed}))"),
                     SqlType::Bool,
@@ -503,12 +513,14 @@ struct KeyMatch {
 }
 
 impl KeyMatch {
-    fn new(key: &str, pattern: &str) -> Self {
-        KeyMatch {
+    fn try_new(bound: &Bound, key: &Expr, pattern: &Expr) -> Result<Self, Error> {
+        let key = key.deparse(bound)?.into_text()?;
+        let pattern = pattern.deparse(bound)?.into_text()?;
+        Ok(KeyMatch {
             exact: format!("{key} = {pattern}"),
             has_wildcard: format!("strpos({pattern}, '*') > 0"),
             prefixed: format!("starts_with({key}, left({pattern}, strpos({pattern}, '*') - 1))"),
-        }
+        })
     }
 }
 
