@@ -408,7 +408,7 @@ pub(super) unsafe fn looks_up(query: *mut pg_sys::Query, key: *mut pg_sys::Node)
         |e: *mut pg_sys::Node| !reads_column(e) && !pg_sys::contain_volatile_functions(e);
     QualSite::all(query)
         .into_iter()
-        .flat_map(|site| conjuncts(*site.qual_mut(query), None))
+        .flat_map(|site| conjuncts(*site.qual_mut(query), &[]))
         .filter(|&qual| is_node(qual, NodeTag::T_OpExpr))
         .any(|qual| {
             let op = qual.cast::<pg_sys::OpExpr>();

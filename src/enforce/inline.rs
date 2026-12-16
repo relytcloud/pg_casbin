@@ -459,18 +459,18 @@ pub(super) unsafe fn make_and(
     pg_sys::make_ands_explicit(quals).cast()
 }
 
-/// The quals that `quals` is the AND of, not looking into `leaf`.
+/// The quals that `quals` is the AND of, not looking into `leaves`.
 pub(super) unsafe fn conjuncts(
     quals: *mut pg_sys::Node,
-    leaf: Option<*mut pg_sys::Node>,
+    leaves: &[*mut pg_sys::Node],
 ) -> Vec<*mut pg_sys::Node> {
-    if Some(quals) != leaf
+    if !leaves.contains(&quals)
         && is_node(quals, NodeTag::T_BoolExpr)
         && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR
     {
         PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args)
             .iter_ptr()
-            .flat_map(|arg| conjuncts(arg, leaf))
+            .flat_map(|arg| conjuncts(arg, leaves))
             .collect()
     } else {
         vec![quals]

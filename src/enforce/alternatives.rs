@@ -358,7 +358,7 @@ impl Columns {
     ) -> *mut pg_sys::Query {
         let site_qual = site.qual_mut(self.query);
         let written = *site_qual;
-        let replaced = conjuncts(written, Some(expr))
+        let replaced = conjuncts(written, &[expr])
             .into_iter()
             .flat_map(|qual| {
                 if qual == expr {
