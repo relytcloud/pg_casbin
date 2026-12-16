@@ -15,3 +15,6 @@ create function @extschema@._default_decision(
 -- 0.5.1 lists candidates as an array only.
 drop function @extschema@._candidates(text, text[], int, jsonb, text, bigint);
 drop function @extschema@._candidates_support(internal);
+
+-- 0.5.1 removes usage_guide(), deprecated since 0.4.1 for guide().
+drop function @extschema@.usage_guide();

@@ -144,15 +144,3 @@ fn guide(name: default!(&str, "'usage'")) -> Result<&'static str, Error> {
             names: GUIDES.keys().join(", "),
         })
 }
-
-#[pg_extern(immutable, parallel_safe)]
-fn usage_guide() -> &'static str {
-    pgrx::pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_WARNING_DEPRECATED_FEATURE,
-        "usage_guide() is deprecated",
-        "usage_guide",
-    )
-    .set_hint("Use pgcasbin.guide(), and pgcasbin.guides() for the other guides.")
-    .report(PgLogLevel::NOTICE);
-    GUIDES["usage"]
-}
