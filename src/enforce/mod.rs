@@ -16,6 +16,7 @@
 
 mod alternatives;
 mod candidates;
+mod exceptions;
 mod inline;
 mod wrappers;
 
@@ -182,6 +183,7 @@ thread_local! {
 
 unsafe extern "C-unwind" fn on_syscache(_arg: pg_sys::Datum, _cacheid: c_int, _hashvalue: u32) {
     ENFORCE_OID.take();
+    exceptions::forget();
     wrappers::forget();
 }
 

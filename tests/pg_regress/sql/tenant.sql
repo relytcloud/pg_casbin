@@ -58,6 +58,33 @@ where tenant in ('t1', '*') and act in ('read', '*') and obj like 'drive:%'
   and pgcasbin.has_link('bob', p.sub, 't1', model => 'saas')
 order by id;
 
+-- Checked per row, documents that no rule names are all decided alike, so the rules decide the
+-- named ones alone, once: a row is decided by whether its document is one decided otherwise.
+create table docs (name text);
+insert into docs values ('public'), ('secret'), ('draft'), ('pubs'), (null);
+insert into pgcasbin.rule_saas__p (sub, tenant, obj, act, eft, priority) values
+  ('dan', 't1', 'doc:secret', 'read', 'deny', '5'),
+  ('erin', 't1', 'doc:pub*', 'read', 'allow', '5');
+insert into pgcasbin.rule_saas__g (member, role, dom) values ('dan', 'tenant_admin', 't1');
+-- bob reads the one named, dan all but the one named, carol all in t2, alice and erin, whose
+-- rule tells documents no rule names apart, as the rules decide per row.
+select u, t,
+  (select string_agg(name, ' ' order by name) from docs d
+   where pgcasbin.enforce(array[u, t, 'doc:' || d.name, 'read'], 'saas')) as inlined,
+  (select string_agg(name, ' ' order by name) from docs d
+   where pgcasbin.enforce(array[u, t, 'doc:' || d.name, 'read'], 'saas' || '')) as called
+from (values ('bob', 't1'), ('dan', 't1'), ('carol', 't2'), ('carol', 't1'), ('alice', 't1'), ('erin', 't1')) v(u, t);
+select u, pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:', 1000, d)
+from (values ('bob', false), ('bob', true), ('dan', true), ('erin', false), ('erin', true)) v(u, d);
+-- Without the prefix, 'doc:*' tells documents apart.
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], '', 1000, true);
+-- More documents are named than listed.
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], 'doc:', 0, true);
+set pgcasbin.candidate_limit = 0;
+select name from docs d where pgcasbin.enforce(array['dan', 't1', 'doc:' || d.name, 'read'], 'saas') order by name;
+reset pgcasbin.candidate_limit;
+drop table docs;
+
 select ptype, count(*) from pgcasbin.rule where model = 'saas' group by ptype order by ptype;
 
 select pgcasbin.drop_model('saas');

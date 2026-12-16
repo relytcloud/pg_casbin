@@ -4,7 +4,7 @@
 //! run as the extension owner for role pgcasbin_admin.
 
 use crate::EXTSCHEMA;
-use crate::matcher::{self, CandidateQueries, FieldSet, Unescape};
+use crate::matcher::{self, CandidateQueries, ExceptionQueries, FieldSet, Unescape};
 use crate::pg::UnwrapOrPgError;
 use casbin::Model as _;
 use itertools::{Either, Itertools};
@@ -148,6 +148,9 @@ pub struct Model {
     prepared_decisions: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
     /// The queries counting candidates while planning, prepared on first use.
     prepared_counts: Memo<PreparedCount, Rc<spi::OwnedPreparedStatement>>,
+    /// The query listing the exceptions of a context's request field (see
+    /// `pgcasbin._exceptions()`), prepared on first use.
+    prepared_exceptions: Memo<(Context, usize), Rc<spi::OwnedPreparedStatement>>,
     /// The has_link query of each role definition, prepared on its first has_link().
     prepared_has_links: Memo<Key<'g'>, Rc<spi::OwnedPreparedStatement>>,
     /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
@@ -450,6 +453,8 @@ pub struct Matcher {
     /// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads
     /// and the request field, compiled on first use; None where the values cannot be listed.
     candidates: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<CandidateQueries>>>,
+    /// [`Model::compile_exception_queries`], kept likewise.
+    exceptions: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<ExceptionQueries>>>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -738,6 +743,7 @@ impl Model {
                 p: None,
                 decision_queries: Memo::default(),
                 candidates: Memo::default(),
+                exceptions: Memo::default(),
             })
             .collect();
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
@@ -760,6 +766,7 @@ impl Model {
             role_flags,
             prepared_decisions: Memo::default(),
             prepared_counts: Memo::default(),
+            prepared_exceptions: Memo::default(),
             prepared_has_links: Memo::default(),
             ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
@@ -970,6 +977,30 @@ impl Model {
         queries
     }
 
+    /// The default decision of request field `field` in `enforce_context` and the values that
+    /// may be decided otherwise (see [`Model::compile_exception_queries`]); None if it has none.
+    pub fn exceptions(
+        &self,
+        enforce_context: Context,
+        field: usize,
+    ) -> Option<Rc<ExceptionQueries>> {
+        let m = &self.matchers[enforce_context.m];
+        let (effect, rules) = (self.effects[enforce_context.e], m.rules(enforce_context.p));
+        let Ok(queries) = m
+            .exceptions
+            .get_or_try_insert_with::<std::convert::Infallible>(
+                (effect, rules, field),
+                |_| false,
+                || {
+                    Ok(self
+                        .compile_exception_queries(m, effect, rules, field)
+                        .expect("a matcher compiles")
+                        .map(Rc::from))
+                },
+            );
+        queries
+    }
+
     /// The model `name` from this backend's cache, compiled from pgcasbin.model on first use; None
     /// if there is no such model.
     pub fn cached(name: &str) -> Result<Option<Rc<Self>>, crate::Error> {
@@ -1010,6 +1041,16 @@ impl Model {
     ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
         self.prepared_counts
             .get_or_try_insert_with(count, |_| false, prepare)
+    }
+
+    /// The query listing the exceptions of `field`, prepared by `prepare` on first use.
+    pub(crate) fn prepared_exceptions<E>(
+        &self,
+        field: (Context, usize),
+        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
+    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
+        self.prepared_exceptions
+            .get_or_try_insert_with(field, |_| false, prepare)
     }
 
     /// The has_link query of role definition `g`, prepared by `prepare` on first use.

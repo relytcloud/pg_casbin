@@ -290,11 +290,11 @@ pub(super) unsafe fn check(
         .iter()
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
-    let decision = inline_expr(
-        &model.decision_query(enforce_context, correlated),
-        &types,
-        &fields,
-    );
+    let decision_query = model.decision_query(enforce_context, correlated);
+    let query = *queries.last().expect("the call's query");
+    let decision =
+        super::exceptions::decision(&model, enforce_context, &fields, query, &decision_query)
+            .unwrap_or_else(|| inline_expr(&decision_query, &types, &fields));
     let candidates = Candidates::new(
         &model,
         enforce_context,
@@ -428,7 +428,7 @@ unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
 }
 
 /// A text constant; NULL for None.
-unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
+pub(super) unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
     let datum = value.and_then(IntoDatum::into_datum);
     pg_sys::makeConst(
         pg_sys::TEXTOID,

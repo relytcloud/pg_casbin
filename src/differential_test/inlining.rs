@@ -140,6 +140,105 @@ mod tests {
         assert_eq!(texts(&query("alice")), alice);
     }
 
+    /// With a priority effect, documents no rule names are decided alike, so rows are decided by
+    /// the exceptions among the named ones, listed once: as the function call decides them,
+    /// whether the default is to allow or to deny, and by the rules per row when a pattern tells
+    /// unnamed documents apart or more are named than `pgcasbin.candidate_limit`.
+    #[pg_test]
+    fn enforce_decides_rows_by_the_default_decision() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))
+";
+        setup(
+            "byd",
+            CONF,
+            "p, owner, doc:*, read, allow, 9\np, reader, folder:1, read, allow, 5\n\
+             p, reader, doc:7, read, allow, 5\np, reader, doc:8, read, deny, 1\n\
+             p, bob, doc:11, read, deny, 1\np, bob, folder:2, read, deny, 2\n\
+             p, carol, doc:1*, read, allow, 5\np, dave, *, read, allow, 5\n\
+             p, dave, doc:3, write, deny, 1\np, dave, folder:2, read, deny, 1\n\
+             g, alice, reader\ng, bob, owner\ng, bob, reader",
+        );
+        Spi::run(
+            "create table byd_docs as select g as id from generate_series(1, 40) g;
+             insert into pgcasbin.rule_byd__g2 (member, role)
+               select 'doc:' || id, 'folder:' || id % 4 from byd_docs;",
+        )
+        .unwrap();
+        let query = |user: &str, model: &str| {
+            format!(
+                "select id::text from byd_docs d \
+                 where pgcasbin.enforce(array['{user}', 'doc:' || d.id, 'read'], {model}) \
+                 order by d.id"
+            )
+        };
+        let users = ["alice", "bob", "carol", "dave", "erin"];
+        let agree = || {
+            for user in users {
+                assert_eq!(
+                    texts(&query(user, "'byd'")),
+                    texts(&query(user, "'byd' || ''")),
+                    "{user}"
+                );
+            }
+        };
+        let exceptions = |user: &str, default_decision: bool| {
+            Spi::get_one::<pgrx::JsonB>(&format!(
+                "select pgcasbin._exceptions('byd', '{{\"\",r,p,e,m}}', 1, \
+                 array['{user}', null, 'read'], 'doc:', 1000, {default_decision})"
+            ))
+            .unwrap()
+            .map(|exceptions| exceptions.0.to_string())
+        };
+        let plan = texts(&format!(
+            "explain (verbose, costs off) {q}",
+            q = query("bob", "'byd'")
+        ))
+        .join("\n");
+        assert!(plan.contains("_exceptions"), "{plan}");
+        agree();
+        assert_eq!(texts(&query("alice", "'byd'")).len(), 11);
+        assert_eq!(texts(&query("bob", "'byd'")).len(), 28);
+        // alice is denied but for folder 1's documents and 7, bob allowed but for folder 2's, 8 and 11.
+        let allowed = exceptions("alice", false).unwrap();
+        assert!(
+            allowed.contains("doc:7") && !allowed.contains("doc:8"),
+            "{allowed}"
+        );
+        assert_eq!(exceptions("alice", true), None);
+        let denied = exceptions("bob", true).unwrap();
+        assert!(
+            denied.contains("doc:11") && denied.contains("doc:2\""),
+            "{denied}"
+        );
+        // carol's pattern goes on after the prefix; nothing is named for erin.
+        assert_eq!(
+            (exceptions("carol", false), exceptions("carol", true)),
+            (None, None)
+        );
+        assert_eq!(exceptions("erin", false).as_deref(), Some("{}"));
+        Spi::run("set local pgcasbin.candidate_limit = 5").unwrap();
+        agree();
+        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
+        let plan = texts(&format!(
+            "explain (verbose, costs off) {q}",
+            q = query("bob", "'byd'")
+        ))
+        .join("\n");
+        assert!(!plan.contains("_exceptions"), "{plan}");
+        agree();
+    }
+
     /// Subjects from `unnest` over literals or from VALUES are a known set: the objects any of
     /// them may read are listed, and the plan looks them up by key. A set allowing too many is
     /// not listed.

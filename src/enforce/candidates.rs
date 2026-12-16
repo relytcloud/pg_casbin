@@ -60,6 +60,11 @@ pub(super) fn register_gucs() {
     );
 }
 
+/// `pgcasbin.candidate_limit`.
+pub(super) fn candidate_limit() -> i64 {
+    i64::from(CANDIDATE_LIMIT.get())
+}
+
 /// A count query and its arguments.
 type Counted = (String, Vec<Option<String>>);
 
@@ -311,7 +316,7 @@ fn query_args(known: &[Option<Known>]) -> impl Iterator<Item = Option<&str>> {
 }
 
 /// `sql` with each parameter $k outside quotes replaced by `replace(k)`, where that is given.
-fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) -> String {
+pub(super) fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut quote = None;
     let mut chars = sql.chars().peekable();
@@ -387,7 +392,7 @@ impl Candidates {
         plan_time: &PlanTime,
         at_run_time: bool,
     ) -> Option<Self> {
-        let limit = i64::from(CANDIDATE_LIMIT.get());
+        let limit = candidate_limit();
         if limit == 0 || !pg_sys::ActiveSnapshotSet() {
             return None;
         }
@@ -493,7 +498,7 @@ impl Candidates {
 /// Whether a top-level qual of `query` equates `key` with a value that is the same for every row:
 /// the query then starts from the rows of that key, and candidates would cost it more than they
 /// save.
-unsafe fn looks_up(query: *mut pg_sys::Query, key: *mut pg_sys::Node) -> bool {
+pub(super) unsafe fn looks_up(query: *mut pg_sys::Query, key: *mut pg_sys::Node) -> bool {
     let is_key = |e: *mut pg_sys::Node| pg_sys::equal(e.cast(), key.cast());
     let is_value =
         |e: *mut pg_sys::Node| !reads_column(e) && !pg_sys::contain_volatile_functions(e);
@@ -514,7 +519,7 @@ unsafe fn looks_up(query: *mut pg_sys::Query, key: *mut pg_sys::Node) -> bool {
 
 /// Whether equality on `key` is that of the check: not by a nondeterministic collation, which may
 /// equate it with other values.
-unsafe fn is_deterministic(key: *mut pg_sys::Node) -> bool {
+pub(super) unsafe fn is_deterministic(key: *mut pg_sys::Node) -> bool {
     let collation = pg_sys::exprCollation(key);
     collation == pg_sys::InvalidOid || pg_sys::get_collation_isdeterministic(collation)
 }
