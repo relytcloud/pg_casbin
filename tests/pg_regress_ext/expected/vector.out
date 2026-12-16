@@ -182,30 +182,6 @@ limit 10;
                Index Cond: (id = ANY ((InitPlan 2).col1))
 (26 rows)
 
--- With pgcasbin.candidate_form = 'srf', the items come from pgcasbin._candidates(), whose row
--- count the planner knows.
-set pgcasbin.candidate_form = 'srf';
-explain (analyze, costs off, timing off, summary off)
-select id from item
-where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
-order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
-limit 10;
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
- Limit (actual rows=10 loops=1)
-   ->  Sort (actual rows=10 loops=1)
-         Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
-         Sort Method: quicksort  Memory: 25kB
-         ->  Nested Loop (actual rows=10 loops=1)
-               ->  HashAggregate (actual rows=10 loops=1)
-                     Group Key: candidates.v
-                     Batches: 1  Memory Usage: 24kB
-                     ->  Function Scan on _candidates candidates (actual rows=10 loops=1)
-               ->  Index Scan using item_pkey on item (actual rows=1 loops=10)
-                     Index Cond: (id = candidates.v)
-(11 rows)
-
-reset pgcasbin.candidate_form;
 -- Every result is permitted, and the results are the exact top 10 of the permitted items, up to
 -- the index's approximation.
 create table ann as

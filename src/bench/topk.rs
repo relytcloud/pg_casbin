@@ -1,6 +1,6 @@
 //! Top-k search over the items a user may read: 10000 items in 100 folders (g2), ranked by a
 //! btree-indexed score standing in for a vector or BM25 index, for users reading 50%, 10%, 1% and
-//! 0.1% of the items, among 2000 other users reading 5 folders each; `_srf` list few allowed items with pgcasbin.candidate_form = 'srf',
+//! 0.1% of the items, among 2000 other users reading 5 folders each;
 //! `known_set` asks for items u01 or u1 may read, and `generic` runs a generic plan taking the user
 //! as a parameter. `bm25_` rank by a ParadeDB (pg_search) BM25 score, which pg_search computes inside
 //! its index only when LIMIT sits right above its scan; they need pg_search installed.
@@ -50,20 +50,17 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
         .unwrap();
     }
 
-    /// The 10 best-scored items `user` may read, with enforce listing few allowed items as
-    /// pgcasbin.candidate_form `form`.
-    fn topk(b: &mut Bencher, user: &str, form: &str) {
+    /// The 10 best-scored items `user` may read.
+    fn topk(b: &mut Bencher, user: &str) {
         topk_where(
             b,
             &format!("pgcasbin.enforce(array['{user}', item.id, 'read'], 'topk')"),
-            form,
         );
     }
 
     /// The 10 best-scored items for which `where_clause` holds.
-    fn topk_where(b: &mut Bencher, where_clause: &str, form: &str) {
+    fn topk_where(b: &mut Bencher, where_clause: &str) {
         items();
-        Spi::run(&format!("set pgcasbin.candidate_form = '{form}'")).unwrap();
         let stmt = prepare(
             &format!("select id from item where {where_clause} order by score limit 10"),
             &[],
@@ -76,27 +73,19 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
 
     bench! {
         fn topk_50pct_10k_items(b) {
-            topk(b, "u50", "array");
+            topk(b, "u50");
         }
 
         fn topk_10pct_10k_items(b) {
-            topk(b, "u10", "array");
+            topk(b, "u10");
         }
 
         fn topk_1pct_10k_items(b) {
-            topk(b, "u1", "array");
+            topk(b, "u1");
         }
 
         fn topk_01pct_10k_items(b) {
-            topk(b, "u01", "array");
-        }
-
-        fn topk_1pct_10k_items_srf(b) {
-            topk(b, "u1", "srf");
-        }
-
-        fn topk_01pct_10k_items_srf(b) {
-            topk(b, "u01", "srf");
+            topk(b, "u01");
         }
 
         /// u01 and u1 together, given as a set of subjects.
@@ -105,7 +94,6 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
                 b,
                 "exists (select 1 from unnest(array['u01', 'u1']) s \
                  where pgcasbin.enforce(array[s, item.id, 'read'], 'topk'))",
-                "array",
             );
         }
     }

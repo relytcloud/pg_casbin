@@ -308,15 +308,6 @@ execute prefixed(null);
 
 reset plan_cache_mode;
 deallocate prefixed;
-set pgcasbin.candidate_form = 'srf';
-select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card') order by id;
- id 
-----
-  7
-  9
-(2 rows)
-
-reset pgcasbin.candidate_form;
 set pgcasbin.candidate_limit = 0;
 select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
  id 

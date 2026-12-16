@@ -6,7 +6,6 @@
 
 use super::alternatives::QualSite;
 use super::inline::{conjuncts, inline_expr, reads_column};
-use crate::EXTSCHEMA;
 use crate::matcher::CandidateQueries;
 use crate::model::{Context, Model, PreparedCount};
 use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
@@ -14,7 +13,7 @@ use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag};
 use pgrx::prelude::*;
-use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, Internal, JsonB, PgList};
+use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, PgList};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -24,21 +23,6 @@ use std::rc::Rc;
 /// `pgcasbin.candidate_limit`: the most candidate values an inlined check lists.
 static CANDIDATE_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(1000);
 
-/// `pgcasbin.candidate_form`: how an inlined check lists candidate values.
-#[derive(Clone, Copy, PartialEq, pgrx::PostgresGucEnum)]
-enum CandidateForm {
-    /// `field = any(array(<values>))`, which index scans and pg_search take as a key filter;
-    /// the planner assumes 10 values.
-    #[name = c"array"]
-    Array,
-    /// `field in (select from pgcasbin._candidates(...))`, whose row count the planner knows.
-    #[name = c"srf"]
-    Srf,
-}
-
-static CANDIDATE_FORM: GucSetting<CandidateForm> =
-    GucSetting::<CandidateForm>::new(CandidateForm::Array);
-
 pub(super) fn register_gucs() {
     GucRegistry::define_int_guc(
         c"pgcasbin.candidate_limit",
@@ -47,14 +31,6 @@ pub(super) fn register_gucs() {
         &CANDIDATE_LIMIT,
         0,
         i32::MAX,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_enum_guc(
-        c"pgcasbin.candidate_form",
-        c"How an inlined enforce lists the values of a per-row request field: array or srf.",
-        c"array compares the field with an array, which index scans and pg_search use as a key filter, but whose length the planner guesses as 10. srf joins pgcasbin._candidates(), whose row count the planner knows.",
-        &CANDIDATE_FORM,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -85,10 +61,9 @@ impl PlanTime {
 }
 
 /// The few values of the one request field read per row that can be allowed: with them, a check
-/// starts from the rows they match (see `candidates`).
+/// starts from the rows they match.
 pub(super) struct Candidates {
-    /// That the field is one of them: `field = any(array(<candidates>))`, or with
-    /// `pgcasbin.candidate_form` srf, `field in (<candidates>)`.
+    /// That the field is one of them: `field = any(array(<candidates>))`.
     pub(super) qual: *mut pg_sys::Node,
     /// That they are few, a pseudoconstant qual where only the executor can tell (see
     /// `alternatives::replace`); None when they were counted while planning, and are.
@@ -234,57 +209,6 @@ fn any_candidate_condition(key: &str, candidates_query: &str, key_type_name: &st
         "{key} = ANY (ARRAY(SELECT key FROM ({key_candidates_query}) candidates))",
         key_candidates_query = key_candidates_query(candidates_query, key_type_name)
     )
-}
-
-/// `{key} IN (SELECT .. FROM pgcasbin._candidates(..))`: the candidates of request field `field`
-/// given the `known` others, of which the planner expects `count` rows; without `prefix`, if the
-/// field has one.
-#[allow(clippy::too_many_arguments)]
-fn srf_candidate_condition(
-    key: &str,
-    key_type_name: &str,
-    prefix: Option<&str>,
-    model: &Model,
-    enforce_context: Context,
-    field: usize,
-    known: &[Option<Known>],
-    count: i64,
-) -> String {
-    let Context { r, p, e, m } = enforce_context;
-    let context = [r.to_string(), p.to_string(), e.to_string(), m.to_string()]
-        .into_iter()
-        .map(|k| k.quote_literal())
-        .join(", ");
-    let candidates_from_item = |valid_for: &str| {
-        format!(
-            "{EXTSCHEMA}._candidates({model}, ARRAY['', {context}], {field}, {request}::jsonb, \
-             {valid_for}, {count}) candidates(v)",
-            model = model.name.quote_literal(),
-            request = request_json(known).quote_literal(),
-            valid_for = valid_for.quote_literal()
-        )
-    };
-    let Some(prefix) = prefix else {
-        return format!(
-            "{key} IN (SELECT v::{key_type_name} FROM {candidates})",
-            candidates = candidates_from_item(key_type_name)
-        );
-    };
-    let keys_query = without_prefix_query(
-        &format!(
-            "SELECT v FROM {candidates}",
-            candidates = candidates_from_item("text")
-        ),
-        prefix,
-    );
-    if key_type_name == "text" {
-        format!("{key} IN ({keys_query})")
-    } else {
-        format!(
-            "{key} IN (SELECT key FROM ({key_candidates_query}) candidates)",
-            key_candidates_query = key_candidates_query(&keys_query, key_type_name)
-        )
-    }
 }
 
 /// The one field of request `fields` to list candidates of: the only one that reads a column and
@@ -434,7 +358,7 @@ impl Candidates {
         let any_candidate_condition =
             any_candidate_condition(&key_param, &keys_query, &key_type_name);
         let over_limit = limit + 1;
-        let (gating_qual, qual) = if at_plan_time {
+        let gating_qual = if at_plan_time {
             let count_query =
                 format!("SELECT count(*) FROM ({candidates_query} LIMIT {over_limit}) candidates");
             // Sets are written into the query, which then is of this request alone.
@@ -452,20 +376,7 @@ impl Candidates {
             if count > limit {
                 return None;
             }
-            let qual = match CANDIDATE_FORM.get() {
-                CandidateForm::Array => any_candidate_condition,
-                CandidateForm::Srf => srf_candidate_condition(
-                    &key_param,
-                    &key_type_name,
-                    prefix_param.as_deref(),
-                    model,
-                    enforce_context,
-                    field,
-                    &known,
-                    count,
-                ),
-            };
-            (None, qual)
+            None
         } else {
             let few_condition = format!(
                 "(SELECT count(*) <= {limit} FROM ({candidates_query} LIMIT {over_limit}) candidates)"
@@ -474,7 +385,7 @@ impl Candidates {
                 Some(open) => format!("(NOT ({open}) AND {few_condition})"),
                 None => few_condition,
             };
-            (Some(gating_qual), any_candidate_condition)
+            Some(gating_qual)
         };
         let types = std::iter::repeat_n(pg_sys::TEXTOID, fields.len())
             .chain([key.type_oid])
@@ -489,7 +400,7 @@ impl Candidates {
         let inline_qual = |qual: &str| inline_expr(&format!("SELECT {qual}"), &types, &elements);
         Some(Candidates {
             gating_qual: gating_qual.as_deref().map(inline_qual),
-            qual: inline_qual(&qual),
+            qual: inline_qual(&any_candidate_condition),
             exact: queries.exact && is_deterministic(key.expr),
         })
     }
@@ -522,42 +433,6 @@ pub(super) unsafe fn looks_up(query: *mut pg_sys::Query, key: *mut pg_sys::Node)
 pub(super) unsafe fn is_deterministic(key: *mut pg_sys::Node) -> bool {
     let collation = pg_sys::exprCollation(key);
     collation == pg_sys::InvalidOid || pg_sys::get_collation_isdeterministic(collation)
-}
-
-/// `known` as pgcasbin._candidates takes it: a value, an array for a set, null otherwise.
-fn request_json(known: &[Option<Known>]) -> String {
-    let fields: Vec<serde_json::Value> = known
-        .iter()
-        .map(|k| match k {
-            Some(Known::Value(v)) => v.as_str().into(),
-            Some(Known::Set(vs)) => vs.as_slice().into(),
-            None => serde_json::Value::Null,
-        })
-        .collect();
-    serde_json::Value::from(fields).to_string()
-}
-
-/// The fields `request_json` wrote.
-fn request_from_json(request: JsonB) -> Vec<Option<Known>> {
-    let serde_json::Value::Array(fields) = request.0 else {
-        return vec![];
-    };
-    fields
-        .into_iter()
-        .map(|f| match f {
-            serde_json::Value::String(v) => Some(Known::Value(v)),
-            serde_json::Value::Array(values) => Some(Known::Set(
-                values
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        serde_json::Value::String(v) => Some(v),
-                        _ => None,
-                    })
-                    .collect(),
-            )),
-            _ => None,
-        })
-        .collect()
 }
 
 /// What the planner knows of request field `e`: a text constant, a parameter bound as a constant
@@ -684,103 +559,6 @@ unsafe fn known_text(e: *mut pg_sys::Node, params: pg_sys::ParamListInfo) -> Opt
         _ => return None,
     };
     String::from_datum(value, isnull)
-}
-
-/// ```sql
-/// pgcasbin._candidates(
-///   model text, context text[], field int, request jsonb, valid_for text, estimate bigint
-/// ) returns setof text
-/// ```
-///
-/// The values that request field `field` (from 0) may take to be allowed in enforce context
-/// `context` (`[context, r, p, e, m]` as enforce takes them), listed from the rules (see
-/// `compile_candidates_query`), given the other fields in `request`: a string for a value, an array
-/// for one of a few values. With `valid_for` other than 'text', only those a value of that type
-/// is written as.
-/// Inlined enforce reads it when pgcasbin.candidate_form is 'srf'. The planner expects `estimate`
-/// rows, the count when the query was planned.
-#[pg_extern(stable, parallel_safe, name = "_candidates", support = candidates_support)]
-fn candidates(
-    model: &str,
-    context: Vec<String>,
-    field: i32,
-    request: JsonB,
-    valid_for: &str,
-    estimate: i64,
-) -> Result<SetOfIterator<'static, String>, crate::Error> {
-    let _ = estimate;
-    let known = request_from_json(request);
-    let values = crate::pg::privileged(|| {
-        let compiled =
-            Model::cached(model)?.ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        let names: Vec<&str> = context.iter().map(String::as_str).collect();
-        let [context, r, p, e, m] = names[..] else {
-            panic!("context lists context, r, p, e and m");
-        };
-        let enforce_context = compiled.context(context, [r, p, e, m])?;
-        let field = usize::try_from(field).expect("a field index");
-        let queries = candidate_queries(&compiled, enforce_context, field, &known)
-            .expect("enforce lists only fields it can list");
-        let candidates_query = queries.list_query.as_str();
-        let candidates_query = if valid_for == "text" {
-            Cow::Borrowed(candidates_query)
-        } else {
-            Cow::Owned(format!(
-                "SELECT v FROM ({key_candidates_query}) candidates",
-                key_candidates_query = key_candidates_query(candidates_query, valid_for)
-            ))
-        };
-        Spi::connect(|client| {
-            let args: Vec<DatumWithOid> = query_args(&known).map(Into::into).collect();
-            client
-                .select(&*candidates_query, None, &args)?
-                .map(|row| row.get::<String>(1))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(crate::Error::from)
-    })?;
-    Ok(SetOfIterator::new(values.into_iter().flatten()))
-}
-
-/// Planner support for pgcasbin._candidates: its rows are its constant `estimate` argument.
-#[pg_extern(immutable, parallel_safe, name = "_candidates_support")]
-fn candidates_support(request: Internal) -> Internal {
-    // SAFETY: Postgres passes a planner support request node.
-    let handled = unsafe {
-        request
-            .unwrap()
-            .and_then(|d| set_candidate_rows(d.cast_mut_ptr()))
-    };
-    // A null pointer, not SQL NULL, tells Postgres the request is not handled.
-    Internal::from(Some(pg_sys::Datum::from(
-        handled.unwrap_or(std::ptr::null_mut()),
-    )))
-}
-
-/// The arguments of pgcasbin._candidates(), by position.
-#[derive(Clone, Copy)]
-enum CandidatesArg {
-    Estimate = 5,
-}
-
-/// Sets the rows of a SupportRequestRows for a pgcasbin._candidates call to its constant
-/// `estimate` argument; returns the request if it did.
-unsafe fn set_candidate_rows(node: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
-    if (*node).type_ != pg_sys::NodeTag::T_SupportRequestRows {
-        return None;
-    }
-    let request = node.cast::<pg_sys::SupportRequestRows>();
-    let call = (*request).node;
-    if (*call).type_ != pg_sys::NodeTag::T_FuncExpr {
-        return None;
-    }
-    let args = PgList::<pg_sys::Node>::from_pg((*call.cast::<pg_sys::FuncExpr>()).args);
-    let estimate = args
-        .get_ptr(CandidatesArg::Estimate as usize)
-        .filter(|a| (**a).type_ == pg_sys::NodeTag::T_Const)?
-        .cast::<pg_sys::Const>();
-    (*request).rows = i64::from_datum((*estimate).constvalue, (*estimate).constisnull)? as f64;
-    Some(node)
 }
 
 #[cfg(test)]

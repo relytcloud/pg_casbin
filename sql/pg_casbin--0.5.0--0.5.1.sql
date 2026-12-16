@@ -11,3 +11,7 @@ create function @extschema@._default_decision(
 
 -- 0.5.1 also indexes the rules whose keyMatch pattern has a `*`, for new models; refresh_model
 -- creates the index for an existing one.
+
+-- 0.5.1 lists candidates as an array only.
+drop function @extschema@._candidates(text, text[], int, jsonb, text, bigint);
+drop function @extschema@._candidates_support(internal);

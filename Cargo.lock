@@ -1324,7 +1324,6 @@ dependencies = [
  "phf 0.14.0",
  "pollster",
  "rhai",
- "serde_json",
  "strum",
  "thiserror 2.0.21",
 ]
