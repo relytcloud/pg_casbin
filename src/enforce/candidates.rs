@@ -429,8 +429,7 @@ pub(super) unsafe fn is_deterministic(key: *mut pg_sys::Node) -> bool {
 }
 
 /// What the planner knows of request field `e`: a text constant, a parameter bound as a constant
-/// for this plan, or a column of `unnest` over constants or of a VALUES list of constants, with
-/// at most `limit` values.
+/// for this plan, or a column of `unnest` over constants, with at most `limit` values.
 unsafe fn known_value(
     e: *mut pg_sys::Node,
     queries: &[*mut pg_sys::Query],
@@ -446,73 +445,46 @@ unsafe fn known_value(
     }
 }
 
-/// The non-NULL text values of `var` when it is a column of `unnest(<constant array>)` or of a
-/// VALUES list of constants, possibly through subqueries.
+/// The non-NULL text values of `var` when it is the column of `unnest(<constant array>)`.
 unsafe fn column_values(
     var: *mut pg_sys::Var,
     queries: &[*mut pg_sys::Query],
 ) -> Option<Vec<String>> {
-    if (*var).vartype != pg_sys::TEXTOID {
+    if (*var).vartype != pg_sys::TEXTOID || (*var).varattno != 1 {
         return None;
     }
     let query = *queries.iter().rev().nth((*var).varlevelsup as usize)?;
     let rte = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable)
         .get_ptr((*var).varno as usize - 1)?;
-    let column = (*var).varattno as usize;
-    let consts: Vec<*mut pg_sys::Node> = match (*rte).rtekind {
-        pg_sys::RTEKind::RTE_FUNCTION if column == 1 => {
-            let functions = PgList::<pg_sys::RangeTblFunction>::from_pg((*rte).functions);
-            let f = functions.iter_ptr().exactly_one().ok()?;
-            let call = (*f).funcexpr;
-            if !is_node(call, NodeTag::T_FuncExpr)
-                || (*call.cast::<pg_sys::FuncExpr>()).funcid
-                    != pg_sys::Oid::from(pg_sys::F_UNNEST_ANYARRAY)
-            {
+    if (*rte).rtekind != pg_sys::RTEKind::RTE_FUNCTION {
+        return None;
+    }
+    let functions = PgList::<pg_sys::RangeTblFunction>::from_pg((*rte).functions);
+    let call = (*functions.iter_ptr().exactly_one().ok()?).funcexpr;
+    if !is_node(call, NodeTag::T_FuncExpr)
+        || (*call.cast::<pg_sys::FuncExpr>()).funcid != pg_sys::Oid::from(pg_sys::F_UNNEST_ANYARRAY)
+    {
+        return None;
+    }
+    let arg =
+        PgList::<pg_sys::Node>::from_pg((*call.cast::<pg_sys::FuncExpr>()).args).get_ptr(0)?;
+    let values: Vec<Option<String>> = match (*arg).type_ {
+        NodeTag::T_Const => {
+            let c = arg.cast::<pg_sys::Const>();
+            if (*c).consttype != pg_sys::TEXTARRAYOID {
                 return None;
             }
-            let arg = PgList::<pg_sys::Node>::from_pg((*call.cast::<pg_sys::FuncExpr>()).args)
-                .get_ptr(0)?;
-            match (*arg).type_ {
-                NodeTag::T_Const => {
-                    let c = arg.cast::<pg_sys::Const>();
-                    if (*c).consttype != pg_sys::TEXTARRAYOID {
-                        return None;
-                    }
-                    let values =
-                        Vec::<Option<String>>::from_datum((*c).constvalue, (*c).constisnull)?;
-                    return Some(values.into_iter().flatten().collect());
-                }
-                NodeTag::T_ArrayExpr => {
-                    PgList::<pg_sys::Node>::from_pg((*arg.cast::<pg_sys::ArrayExpr>()).elements)
-                        .iter_ptr()
-                        .collect()
-                }
-                _ => return None,
-            }
+            Vec::from_datum((*c).constvalue, (*c).constisnull)?
         }
-        // `FROM (VALUES ...) v`: the subquery's output column; its values are at most those of
-        // its source.
-        pg_sys::RTEKind::RTE_SUBQUERY => {
-            let subquery = (*rte).subquery;
-            let entry = PgList::<pg_sys::TargetEntry>::from_pg((*subquery).targetList)
-                .get_ptr(column - 1)?;
-            let expr = (*entry).expr.cast::<pg_sys::Node>();
-            if !is_node(expr, NodeTag::T_Var) || (*expr.cast::<pg_sys::Var>()).varlevelsup != 0 {
-                return None;
-            }
-            return column_values(expr.cast(), &[subquery]);
+        NodeTag::T_ArrayExpr => {
+            PgList::<pg_sys::Node>::from_pg((*arg.cast::<pg_sys::ArrayExpr>()).elements)
+                .iter_ptr()
+                .map(|c| is_node(c, NodeTag::T_Const).then(|| text_const(c)))
+                .collect::<Option<_>>()?
         }
-        pg_sys::RTEKind::RTE_VALUES => PgList::<pg_sys::List>::from_pg((*rte).values_lists)
-            .iter_ptr()
-            .map(|row| PgList::<pg_sys::Node>::from_pg(row).get_ptr(column - 1))
-            .collect::<Option<_>>()?,
         _ => return None,
     };
-    consts
-        .into_iter()
-        .map(|c| is_node(c, NodeTag::T_Const).then(|| text_const(c)))
-        .collect::<Option<Vec<Option<String>>>>()
-        .map(|values| values.into_iter().flatten().collect())
+    Some(values.into_iter().flatten().collect())
 }
 
 /// The value of request field `e` when known at planning: a text constant, or one of `params`

@@ -236,9 +236,8 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         agree();
     }
 
-    /// Subjects from `unnest` over literals or from VALUES are a known set: the objects any of
-    /// them may read are listed, and the plan looks them up by key. A set allowing too many is
-    /// not listed.
+    /// Subjects from `unnest` over literals are a known set: the objects any of them may read are
+    /// listed, and the plan looks them up by key. A set allowing too many is not listed.
     #[pg_test]
     fn enforce_lists_objects_of_a_known_subject_set() {
         setup(
@@ -275,13 +274,9 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
             .filter(|i| i % 20 == 1 || i % 20 == 2)
             .map(|i| i.to_string())
             .collect();
-        for subjects in [
-            "unnest(array['alice', 'bob']) s",
-            "(values ('alice'), ('bob')) v(s)",
-        ] {
-            assert!(plan(subjects).contains(listed), "{}", plan(subjects));
-            assert_eq!(texts(&query(subjects)), want, "{subjects}");
-        }
+        let few = "unnest(array['alice', 'bob']) s";
+        assert!(plan(few).contains(listed), "{}", plan(few));
+        assert_eq!(texts(&query(few)), want);
         let all = "unnest(array['alice', 'root']) s";
         assert!(!plan(all).contains(listed), "{}", plan(all));
         assert_eq!(texts(&query(all)).len(), 2000);

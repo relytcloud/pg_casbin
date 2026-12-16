@@ -138,7 +138,7 @@ fn pg_enforce_in(model: &str, enforce_context: &str, request: &[&str]) -> bool {
         )
     };
     let n = request.len();
-    // A subquery of constants, unlike VALUES, is no known set.
+    // A subquery of constants is no known set.
     let row = (0..n)
         .map(|i| format!("{value} as f{i}", value = literal(request[i])))
         .join(", ");
