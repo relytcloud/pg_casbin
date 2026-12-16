@@ -3,7 +3,7 @@
 //! commits, as `SET CONSTRAINTS ... DEFERRED` postpones checks. Until then the transaction's own
 //! checks read the role links as they were.
 
-use super::Changes;
+use super::{Changed, Changes};
 use crate::Error;
 use crate::model::{Model, PType};
 use crate::pg::UnwrapOrPgError;
@@ -263,14 +263,6 @@ fn refresh_table(
     old_rows: &[&[String]],
 ) -> Result<(), Error> {
     let ptype = stale.ptype;
-    let rebuilt = Changes {
-        ptype,
-        tables: &[],
-        new_rows: None,
-        old_rows: None,
-        new_count: 0,
-        old_count: 0,
-    };
     // The model may have been dropped since, or created again with other definitions.
     let Some(model) = Model::cached(&stale.model)? else {
         return Ok(());
@@ -285,7 +277,7 @@ fn refresh_table(
     }
     crate::pg::Spi::privileged_connect_mut(|client| {
         if rebuild {
-            return super::refresh(client, &stale.model, Some(rebuilt));
+            return super::refresh(client, &model, Changed::RuleType(ptype));
         }
         let registered = [(NEW_ROWS, new_rows), (OLD_ROWS, old_rows)].map(|(name, rows)| {
             (!rows.is_empty()).then(|| {
@@ -293,16 +285,14 @@ fn refresh_table(
                 name.to_str().expect("ASCII name")
             })
         });
-        let tables = registered.iter().flatten().copied().collect_vec();
         let changes = Changes {
-            tables: &tables,
+            ptype,
             new_rows: registered[0],
             old_rows: registered[1],
             new_count: new_rows.len() as i64,
             old_count: old_rows.len() as i64,
-            ..rebuilt
         };
-        super::refresh(client, &stale.model, Some(changes))
+        super::refresh(client, &model, Changed::Rows(changes))
     })
 }
 

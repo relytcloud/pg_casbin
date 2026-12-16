@@ -368,7 +368,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
                 },
             )
         }?;
-        crate::roles::refresh(client, model, None)
+        crate::roles::refresh(client, &compiled, crate::roles::Changed::Model)
     })?;
     invalidate_model_relcache();
     Ok(())

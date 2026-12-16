@@ -405,7 +405,7 @@ pub(super) fn update(
     gtype: Key<'g'>,
     changes: Changes,
 ) -> Result<(), Error> {
-    let tables = changes.tables;
+    let tables = &changes.tables();
     model.run_ivm_stmt(client, IvmStmt::Update, gtype, tables, || {
         model.path_update_stmt(gtype, tables, changes.new_rows)
     })
