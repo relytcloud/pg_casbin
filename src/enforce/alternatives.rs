@@ -57,19 +57,32 @@ pub(super) fn post_filter_enabled() -> bool {
     OVERFETCH.get() > 0
 }
 
+/// The nodes of `plan`.
+unsafe fn plan_nodes(plan: *mut pg_sys::Plan) -> Vec<*mut pg_sys::Plan> {
+    let Some(node) = plan.as_ref() else {
+        return vec![];
+    };
+    let list =
+        |plans: *mut pg_sys::List| PgList::<pg_sys::Plan>::from_pg(plans).iter_ptr().collect();
+    let inputs: Vec<_> = match node.type_ {
+        NodeTag::T_Append => list((*plan.cast::<pg_sys::Append>()).appendplans),
+        NodeTag::T_MergeAppend => list((*plan.cast::<pg_sys::MergeAppend>()).mergeplans),
+        NodeTag::T_SubqueryScan => vec![(*plan.cast::<pg_sys::SubqueryScan>()).subplan],
+        _ => vec![],
+    };
+    let inputs = inputs.into_iter().chain([node.lefttree, node.righttree]);
+    std::iter::once(plan)
+        .chain(inputs.flat_map(|input| plan_nodes(input)))
+        .collect()
+}
+
 /// Whether `plan` sorts more rows than the last round would check, to return the first few.
 pub(super) unsafe fn sorts_all_for_limit(plan: *mut pg_sys::Plan) -> bool {
-    let Some(node) = plan.as_ref() else {
-        return false;
-    };
-    let any = |plans: *mut pg_sys::List| {
-        PgList::<pg_sys::Plan>::from_pg(plans)
-            .iter_ptr()
-            .any(|child| sorts_all_for_limit(child))
-    };
-    let below = match node.type_ {
-        NodeTag::T_Limit => {
-            let mut input = node.lefttree;
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|&node| (*node).type_ == NodeTag::T_Limit)
+        .any(|limit| {
+            let mut input = (*limit).lefttree;
             while matches!((*input).type_, NodeTag::T_Result | NodeTag::T_GatherMerge)
                 && !(*input).lefttree.is_null()
             {
@@ -77,47 +90,25 @@ pub(super) unsafe fn sorts_all_for_limit(plan: *mut pg_sys::Plan) -> bool {
             }
             (*input).type_ == NodeTag::T_Sort
                 && (*input).plan_rows
-                    > node.plan_rows * f64::from(OVERFETCH.get()).powi(ROUNDS as i32)
-        }
-        NodeTag::T_Append => any((*plan.cast::<pg_sys::Append>()).appendplans),
-        NodeTag::T_MergeAppend => any((*plan.cast::<pg_sys::MergeAppend>()).mergeplans),
-        NodeTag::T_SubqueryScan => {
-            sorts_all_for_limit((*plan.cast::<pg_sys::SubqueryScan>()).subplan)
-        }
-        _ => false,
-    };
-    below || sorts_all_for_limit(node.lefttree) || sorts_all_for_limit(node.righttree)
+                    > (*limit).plan_rows * f64::from(OVERFETCH.get()).powi(ROUNDS as i32)
+        })
 }
 
 /// The cost of the filters of `plan`'s custom scans that their costs leave out: an index access
 /// method's scan may take the planner's quals as its filter without charging for them, which
 /// makes a check of every row look free.
 pub(super) unsafe fn uncharged_filter_cost(plan: *mut pg_sys::Plan) -> f64 {
-    let Some(node) = plan.as_ref() else {
-        return 0.0;
-    };
-    let sum = |plans: *mut pg_sys::List| {
-        PgList::<pg_sys::Plan>::from_pg(plans)
-            .iter_ptr()
-            .map(|child| uncharged_filter_cost(child))
-            .sum::<f64>()
-    };
-    let here = match node.type_ {
-        NodeTag::T_CustomScan if !node.qual.is_null() => {
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|&node| (*node).type_ == NodeTag::T_CustomScan && !(*node).qual.is_null())
+        .map(|scan| {
             let mut filter = pg_sys::QualCost::default();
-            pg_sys::cost_qual_eval(&mut filter, node.qual, null_mut());
-            let charged = node.total_cost - node.startup_cost;
-            let uncharged = filter.startup + filter.per_tuple * node.plan_rows - charged;
+            pg_sys::cost_qual_eval(&mut filter, (*scan).qual, null_mut());
+            let charged = (*scan).total_cost - (*scan).startup_cost;
+            let uncharged = filter.startup + filter.per_tuple * (*scan).plan_rows - charged;
             uncharged.max(0.0)
-        }
-        NodeTag::T_Append => sum((*plan.cast::<pg_sys::Append>()).appendplans),
-        NodeTag::T_MergeAppend => sum((*plan.cast::<pg_sys::MergeAppend>()).mergeplans),
-        NodeTag::T_SubqueryScan => {
-            uncharged_filter_cost((*plan.cast::<pg_sys::SubqueryScan>()).subplan)
-        }
-        _ => 0.0,
-    };
-    here + uncharged_filter_cost(node.lefttree) + uncharged_filter_cost(node.righttree)
+        })
+        .sum()
 }
 
 /// Where a query keeps top-level quals: its WHERE, or the security quals of one of its tables,
