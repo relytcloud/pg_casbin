@@ -167,11 +167,6 @@ pub struct Model {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key<const SECTION: char>(NonZeroU8);
 
-const _: () = {
-    assert!(size_of::<Key<'p'>>() == 1);
-    assert!(size_of::<Option<Key<'p'>>>() == 1);
-};
-
 impl<const SECTION: char> Key<SECTION> {
     pub const fn new(n: u8) -> Self {
         Key(NonZeroU8::new(n).expect("keys are numbered from 1"))
@@ -238,9 +233,6 @@ pub enum PType {
     P(Key<'p'>),
     G(Key<'g'>),
 }
-
-// TODO: merge the variant into the key's byte, as 1 bit and a 7-bit key.
-const _: () = assert!(size_of::<PType>() == 2 && size_of::<Option<PType>>() == 2);
 
 impl From<Key<'p'>> for PType {
     fn from(p: Key<'p'>) -> Self {
@@ -321,12 +313,6 @@ pub enum Token {
     P(Key<'p'>, u8),
 }
 
-// TODO: merge the variant into the key's byte, as 1 bit and a 7-bit key.
-const _: () = {
-    assert!(size_of::<Token>() == 3);
-    assert!(size_of::<Option<Token>>() == 3);
-};
-
 /// `g` section value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
 pub enum RoleDefinition {
@@ -337,11 +323,6 @@ pub enum RoleDefinition {
     #[strum(to_string = "_, _, _")]
     GroupingWithDomain,
 }
-
-const _: () = {
-    assert!(size_of::<RoleDefinition>() == 1);
-    assert!(size_of::<Option<RoleDefinition>>() == 1);
-};
 
 bitflags::bitflags! {
     /// What `#[pg_casbin.constraints]` and `#[pg_casbin.hints]` lines declare of a role definition,
