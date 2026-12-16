@@ -1,5 +1,5 @@
 //! `cargo pgrx bench`: pg_casbin against casbin-rs, and pg_casbin alone on file trees, groups,
-//! top-k searches, row-level security, wrapper functions and bulk loads; each file says what its
+//! top-k searches, recall, row-level security, wrapper functions and bulk loads; each file says what its
 //! benches time.
 //!
 //! Compare fitting in memory with spilling out of shared_buffers:
@@ -25,6 +25,7 @@ mod drive;
 mod folder;
 mod groups;
 mod rbac;
+mod recall;
 mod rls;
 mod topk;
 mod udf;
