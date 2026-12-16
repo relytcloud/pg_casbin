@@ -208,9 +208,9 @@ impl Model {
         rules: Option<Key<'p'>>,
         field: usize,
     ) -> Result<Option<CandidateQueries>, Error> {
-        let Some(p) = rules.filter(|_| effect != Effect::DenyOverride) else {
+        if rules.is_none() || effect == Effect::DenyOverride {
             return Ok(None);
-        };
+        }
         let bound = Bound {
             model: self,
             r: m.r,
@@ -224,10 +224,9 @@ impl Model {
         if listed.is_empty() || open.iter().any(|a| a.terms.is_empty()) {
             return Ok(None);
         }
-        let allow_condition = self.policies[p]
-            .iter()
-            .position(|f| matches!(f, Field::Eft))
-            .map_or_else(String::new, |eft| format!("p.v{eft} = 'allow' and "));
+        let allow_condition = self
+            .rule_column(rules, &Field::Eft)
+            .map_or_else(String::new, |eft| format!("{eft} = 'allow' and "));
         let from = self.rules_from_item(rules);
         let list_query = list_query(&listed, &from, &allow_condition);
         let open_condition = (!open.is_empty()).then(|| {

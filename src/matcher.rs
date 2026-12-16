@@ -614,6 +614,12 @@ impl Model {
         )
     }
 
+    /// Column `p.vN` of `field`, found by name, in the rules of policy definition `rules`.
+    fn rule_column(&self, rules: Option<Key<'p'>>, field: &Field) -> Option<String> {
+        let i = self.policies[rules?].iter().position(|f| f == field)?;
+        Some(format!("p.v{i}"))
+    }
+
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
     /// the planner hook inlines in its place as a subquery correlated with the enclosing query by
@@ -649,15 +655,7 @@ impl Model {
         joins: &str,
         scans: &[RuleScan],
     ) -> String {
-        let policy = rules.map_or(&[][..], |p| &self.policies[p][..]);
-        // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
-        // SetFieldIndex; they are found by name only.
-        let column = |field: Field| {
-            policy
-                .iter()
-                .position(|f| *f == field)
-                .map(|i| format!("p.v{i}"))
-        };
+        let column = |field: Field| self.rule_column(rules, &field);
         let exists_matching = |eft_value: &str| {
             let eft_condition = column(Field::Eft).map_or_else(String::new, |eft_column| {
                 format!(
