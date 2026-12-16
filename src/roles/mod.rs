@@ -16,7 +16,7 @@ mod paths;
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::model::{Effect, Key, Model, PType};
+use crate::model::{Effect, Key, Model, PType, Prepared};
 use closure::TreeLinkMode;
 use itertools::{Either, Itertools};
 use lock::IvmMode;
@@ -688,21 +688,10 @@ fn has_link(
             gtype: gtype.to_owned(),
         })?;
     let wildcard = compiled.wildcard(g).unwrap_or(dom);
-    let allowed = Spi::connect(|client| {
-        let statement = compiled.prepared_has_link(g, || {
-            let types = [PgOid::BuiltIn(PgBuiltInOids::TEXTOID); 4];
-            Ok::<_, pgrx::spi::SpiError>(Rc::new(
-                client.prepare(&*compiled.has_link_query(g), &types)?.keep(),
-            ))
-        })?;
-        client
-            .select(
-                &*statement,
-                Some(1),
-                &[member.into(), role.into(), dom.into(), wildcard.into()],
-            )?
-            .first()
-            .get_one::<bool>()
-    })?;
+    let allowed = compiled.select_prepared(
+        Some(Prepared::HasLink(g)),
+        &[member.into(), role.into(), dom.into(), wildcard.into()],
+        || compiled.has_link_query(g),
+    )?;
     Ok(allowed.unwrap_or(false))
 }

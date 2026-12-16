@@ -17,13 +17,12 @@
 mod alternatives;
 mod candidates;
 mod exceptions;
-pub(crate) use exceptions::Kept;
 mod inline;
 mod wrappers;
 
 use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
-use crate::model::{Context, Model};
+use crate::model::{Context, Model, Prepared};
 use crate::pg::{any_node, is_node};
 use alternatives::QualSite;
 use candidates::PlanTime;
@@ -96,22 +95,13 @@ fn enforce(
 impl Model {
     /// Decides a request (fields $1..$n, none NULL) with the prepared decision query of `enforce_context`.
     fn enforce(&self, enforce_context: Context, request: &[&str]) -> Result<bool, crate::Error> {
-        Spi::connect(|client| {
-            let statement = self.prepared_decision(enforce_context, || {
-                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
-                // Request fields are parameters, the same for the whole statement.
-                let sql = self.decision_query(enforce_context, FieldSet::default());
-                Ok::<_, pgrx::spi::SpiError>(std::rc::Rc::new(
-                    client.prepare(&*sql, &types)?.keep(),
-                ))
+        let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
+        // Request fields are parameters, the same for the whole statement.
+        let allowed =
+            self.select_prepared(Some(Prepared::Decision(enforce_context)), &args, || {
+                self.decision_query(enforce_context, FieldSet::default())
             })?;
-            let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
-            let allowed = client
-                .select(&*statement, Some(1), &args)?
-                .first()
-                .get_one::<bool>()?;
-            Ok(allowed.unwrap_or(false))
-        })
+        Ok(allowed.unwrap_or(false))
     }
 }
 

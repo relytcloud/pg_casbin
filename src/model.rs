@@ -8,6 +8,7 @@ use crate::matcher::{self, CandidateQueries, ExceptionQueries, FieldSet, Unescap
 use crate::pg::UnwrapOrPgError;
 use casbin::Model as _;
 use itertools::{Either, Itertools};
+use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiTupleTable};
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
@@ -144,16 +145,8 @@ pub struct Model {
     role_flags: BTreeMap<Key<'g'>, RoleFlags>,
 
     // Per-backend state, not stored in pgcasbin.model.
-    /// The decision query of each [`Context`], prepared on its first enforce().
-    prepared_decisions: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
-    /// The queries counting candidates while planning, prepared on first use.
-    prepared_counts: Memo<PreparedCount, Rc<spi::OwnedPreparedStatement>>,
-    /// The exceptions and default decision queries of a context's request field (see
-    /// `pgcasbin._exceptions()`), prepared on first use.
-    prepared_exceptions:
-        Memo<(Context, usize, crate::enforce::Kept), Rc<spi::OwnedPreparedStatement>>,
-    /// The has_link query of each role definition, prepared on its first has_link().
-    prepared_has_links: Memo<Key<'g'>, Rc<spi::OwnedPreparedStatement>>,
+    /// The statements kept prepared, each on first use.
+    prepared: Memo<Prepared, Rc<spi::OwnedPreparedStatement>>,
     /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
     /// `pgcasbin.cache_ivm_plans`.
     ivm_plans: Memo<crate::roles::IvmPlanKey, Rc<crate::roles::IvmPlan>>,
@@ -278,9 +271,20 @@ pub struct Context {
     pub m: Key<'m'>,
 }
 
-/// A kept query counting candidates: its context, the request field listed, and the limit it
-/// counts up to.
-pub(crate) type PreparedCount = (Context, usize, i64);
+/// A statement a model keeps prepared.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Prepared {
+    /// The decision query of a context.
+    Decision(Context),
+    /// The query counting the candidates of a context's request field up to a limit.
+    Count(Context, usize, i64),
+    /// The exceptions query of a context's request field (see `pgcasbin._exceptions()`).
+    Exceptions(Context, usize),
+    /// The default decision query of a context's request field.
+    DefaultDecision(Context, usize),
+    /// The has_link query of a role definition.
+    HasLink(Key<'g'>),
+}
 
 /// `r2, p, e, m2`
 impl fmt::Display for Context {
@@ -746,10 +750,7 @@ impl Model {
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             extra_columns,
             role_flags,
-            prepared_decisions: Memo::default(),
-            prepared_counts: Memo::default(),
-            prepared_exceptions: Memo::default(),
-            prepared_has_links: Memo::default(),
+            prepared: Memo::default(),
             ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
         };
@@ -1005,44 +1006,30 @@ impl Model {
         Ok(Some(model))
     }
 
-    /// The decision query of `enforce_context`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_decision<E>(
+    /// The value that `query` selects for `args`, with the plan the model keeps as `kept`, if
+    /// given, prepared on first use.
+    pub(crate) fn select_prepared<T: FromDatum + IntoDatum, Q: AsRef<str>>(
         &self,
-        enforce_context: Context,
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_decisions
-            .get_or_try_insert_with(enforce_context, |_| false, prepare)
-    }
-
-    /// The query counting the candidates of `count`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_count<E>(
-        &self,
-        count: PreparedCount,
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_counts
-            .get_or_try_insert_with(count, |_| false, prepare)
-    }
-
-    /// A kept statement of `field`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_exceptions<E>(
-        &self,
-        field: (Context, usize, crate::enforce::Kept),
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_exceptions
-            .get_or_try_insert_with(field, |_| false, prepare)
-    }
-
-    /// The has_link query of role definition `g`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_has_link<E>(
-        &self,
-        g: Key<'g'>,
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_has_links
-            .get_or_try_insert_with(g, |_| false, prepare)
+        kept: Option<Prepared>,
+        args: &[DatumWithOid],
+        query: impl FnOnce() -> Q,
+    ) -> spi::Result<Option<T>> {
+        Spi::connect(|client| {
+            let prepare = || {
+                let types = args.iter().map(|arg| PgOid::from(arg.oid())).collect_vec();
+                Ok::<_, spi::Error>(Rc::new(client.prepare(query().as_ref(), &types)?.keep()))
+            };
+            let statement = match kept {
+                Some(kept) => self
+                    .prepared
+                    .get_or_try_insert_with(kept, |_| false, prepare)?,
+                None => prepare()?,
+            };
+            client
+                .select(&*statement, Some(1), args)?
+                .first()
+                .get_one::<T>()
+        })
     }
 
     /// Maintenance plan `key`, kept by an earlier call unless `stale`, or else from `prepare`.

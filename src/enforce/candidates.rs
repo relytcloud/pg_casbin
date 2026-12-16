@@ -7,12 +7,11 @@
 use super::alternatives::QualSite;
 use super::inline::{conjuncts, inline_expr, reads_column};
 use crate::matcher::CandidateQueries;
-use crate::model::{Context, Model, PreparedCount};
+use crate::model::{Context, Model, Prepared};
 use crate::pg::{Quote, UnwrapOrPgError, is_node, text_const};
 use itertools::Itertools;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag};
-use pgrx::prelude::*;
 use pgrx::{FromDatum, GucContext, GucFlags, GucRegistry, GucSetting, PgList};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -265,7 +264,7 @@ pub(super) fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) 
 fn count_candidates(
     plan_time: &PlanTime,
     model: &Model,
-    kept: Option<PreparedCount>,
+    kept: Option<Prepared>,
     count_query: String,
     values: &[Option<&str>],
 ) -> i64 {
@@ -276,25 +275,10 @@ fn count_candidates(
     if let Some(&count) = plan_time.counts.borrow().get(&counted) {
         return count;
     }
-    let count = crate::pg::privileged(|| {
-        Spi::connect(|client| {
-            let prepare = || {
-                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); values.len()];
-                Ok::<_, pgrx::spi::SpiError>(Rc::new(client.prepare(&*counted.0, &types)?.keep()))
-            };
-            let statement = match kept {
-                Some(kept) => model.prepared_count(kept, prepare)?,
-                None => prepare()?,
-            };
-            let args: Vec<DatumWithOid> = values.iter().map(|&v| v.into()).collect();
-            client
-                .select(&*statement, Some(1), &args)?
-                .first()
-                .get_one::<i64>()
-        })
-    })
-    .unwrap_or_pg_error()
-    .unwrap_or_default();
+    let args: Vec<DatumWithOid> = values.iter().map(|&v| v.into()).collect();
+    let count = crate::pg::privileged(|| model.select_prepared(kept, &args, || &counted.0))
+        .unwrap_or_pg_error()
+        .unwrap_or_default();
     plan_time.counts.borrow_mut().insert(counted, count);
     count
 }
@@ -358,7 +342,7 @@ impl Candidates {
             let kept = known
                 .iter()
                 .all(|k| !matches!(k, Some(Known::Set(_))))
-                .then_some((enforce_context, field, limit));
+                .then_some(Prepared::Count(enforce_context, field, limit));
             let count = count_candidates(
                 plan_time,
                 model,
