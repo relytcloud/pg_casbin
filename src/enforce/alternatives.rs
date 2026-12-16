@@ -30,7 +30,7 @@ use super::inline::{Check, conjuncts, make_and, parse_query};
 use crate::pg::is_node;
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
-use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PgBox, PgList};
+use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PgList};
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
 
@@ -539,39 +539,6 @@ unsafe fn place_candidates(
             .chain([candidates.qual]),
     );
     Columns::place(copy, branch);
-    // (SELECT few FROM g), at the level of the copy.
-    let few_in_copy = pg_sys::copyObjectImpl((*(*branch).jointree).quals.cast()).cast();
-    pg_sys::IncrementVarSublevelsUp(few_in_copy, 1, 0);
-    (*cte).cterefcount += 1;
-    gate_candidates(candidates.qual, few_in_copy);
-}
-
-/// Makes the candidates of `qual`, `<field> = any(<candidates>)`, `case when <few> then
-/// <candidates> end`: an index scan evaluates its key array when the copy is rescanned for g,
-/// also when `few` turns the copy off.
-unsafe fn gate_candidates(qual: *mut pg_sys::Node, few: *mut pg_sys::Node) {
-    let op = qual.cast::<pg_sys::ScalarArrayOpExpr>();
-    let mut args = PgList::<pg_sys::Node>::from_pg((*op).args);
-    let candidates = args.get_ptr(1).expect("the candidates");
-    let (type_oid, collation) = (
-        pg_sys::exprType(candidates),
-        pg_sys::exprCollation(candidates),
-    );
-    let mut when = PgBox::<pg_sys::CaseWhen>::alloc_node(NodeTag::T_CaseWhen);
-    when.expr = few.cast();
-    when.result = candidates.cast();
-    when.location = -1;
-    let mut case = PgBox::<pg_sys::CaseExpr>::alloc_node(NodeTag::T_CaseExpr);
-    case.casetype = type_oid;
-    case.casecollid = collation;
-    let mut whens = PgList::<pg_sys::CaseWhen>::new();
-    whens.push(when.into_pg());
-    case.args = whens.into_pg();
-    case.defresult = pg_sys::makeNullConst(type_oid, -1, collation).cast();
-    case.location = -1;
-    args.pop();
-    args.push(case.into_pg().cast());
-    (*op).args = args.into_pg();
 }
 
 /// A top-k, `ORDER BY .. LIMIT k OFFSET o` with constant k and o.

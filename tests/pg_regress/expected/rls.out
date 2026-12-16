@@ -63,7 +63,7 @@ create function calls_enforce(query text) returns bool language sql
   return plan_has(query, '%pgcasbin.enforce(%');
 -- Whether the plan of `query` can look the documents the subject may read up by key.
 create function starts_from_allowed(query text) returns bool language sql
-  return plan_has(query, '%Index Cond: (id = ANY (CASE WHEN %');
+  return plan_has(query, '%Index Cond: (id = ANY ((InitPlan %');
 -- Tells which rows it is called on, and is cheap enough to run before any other qual.
 create function leak(id text) returns bool language plpgsql cost 0.0001 as $$
 begin

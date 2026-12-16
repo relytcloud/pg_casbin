@@ -666,8 +666,8 @@ order by pdb.score(id) desc, id
 limit 10;
 explain (analyze, costs off, timing off, summary off) execute search('u01');
 WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
-                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                      
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge Append (actual rows=4 loops=1)
    Sort Key: (pdb.score(item.id)) DESC, item.id
    CTE g
@@ -778,13 +778,11 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                InitPlan 8
                  ->  CTE Scan on g (actual rows=1 loops=1)
                ->  Limit (actual rows=4 loops=1)
-                     InitPlan 9
-                       ->  CTE Scan on g g_1 (actual rows=1 loops=1)
-                     InitPlan 11
+                     InitPlan 10
                        ->  Subquery Scan on valid (actual rows=10 loops=1)
                              Filter: ((valid.key)::text = valid.v)
                              ->  Nested Loop (actual rows=10 loops=1)
-                                   InitPlan 10
+                                   InitPlan 9
                                      ->  Append (actual rows=2 loops=1)
                                            ->  Result (actual rows=1 loops=1)
                                            ->  Seq Scan on _role_closure_docs__g c_4 (actual rows=1 loops=1)
@@ -792,7 +790,7 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                                                  Rows Removed by Filter: 5
                                    ->  Append (actual rows=10 loops=1)
                                          ->  Seq Scan on rule_docs__p rule_docs__p_4 (actual rows=10 loops=1)
-                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 10).col1)))
+                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 9).col1)))
                                                Rows Removed by Filter: 1161
                                          ->  Subquery Scan on "*SELECT* 2_4" (actual rows=0 loops=1)
                                                ->  Result (actual rows=0 loops=1)
@@ -816,43 +814,43 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                               TopK Order By: pdb.score() desc, id asc
                               TopK Limit: 10
                               Queries: 1
-                           Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, CASE WHEN $14 THEN $17 ELSE NULL::integer[] END, false)"}}}]}}
+                           Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $16, false)"}}}]}}
    ->  Limit (actual rows=0 loops=1)
+         InitPlan 11
+           ->  CTE Scan on g g_1 (actual rows=1 loops=1)
          InitPlan 12
-           ->  CTE Scan on g g_2 (actual rows=1 loops=1)
-         InitPlan 13
            ->  Aggregate (never executed)
                  ->  CTE Scan on best100 best100_1 (never executed)
          ->  Result (actual rows=0 loops=1)
-               One-Time Filter: ((NOT (InitPlan 12).col1) AND ((InitPlan 13).col1 >= 10))
+               One-Time Filter: ((NOT (InitPlan 11).col1) AND ((InitPlan 12).col1 >= 10))
                ->  CTE Scan on best100 (never executed)
    ->  Limit (actual rows=0 loops=1)
+         InitPlan 13
+           ->  CTE Scan on g g_2 (actual rows=1 loops=1)
          InitPlan 14
-           ->  CTE Scan on g g_3 (actual rows=1 loops=1)
-         InitPlan 15
            ->  Aggregate (never executed)
                  ->  CTE Scan on best100 best100_2 (never executed)
-         InitPlan 16
+         InitPlan 15
            ->  Aggregate (never executed)
                  ->  CTE Scan on best1000 best1000_1 (never executed)
          ->  Result (actual rows=0 loops=1)
-               One-Time Filter: ((NOT (InitPlan 14).col1) AND ((InitPlan 15).col1 < 10) AND ((InitPlan 16).col1 >= 10))
+               One-Time Filter: ((NOT (InitPlan 13).col1) AND ((InitPlan 14).col1 < 10) AND ((InitPlan 15).col1 >= 10))
                ->  CTE Scan on best1000 (never executed)
    ->  Sort (actual rows=0 loops=1)
          Sort Key: (pdb.score(item_1.id)) DESC, item_1.id
          Sort Method: quicksort  Memory: 25kB
          ->  Result (actual rows=0 loops=1)
-               One-Time Filter: ((NOT (InitPlan 17).col1) AND ((InitPlan 18).col1 < 10) AND ((InitPlan 19).col1 < 10))
+               One-Time Filter: ((NOT (InitPlan 16).col1) AND ((InitPlan 17).col1 < 10) AND ((InitPlan 18).col1 < 10))
+               InitPlan 16
+                 ->  CTE Scan on g g_3 (actual rows=1 loops=1)
                InitPlan 17
-                 ->  CTE Scan on g g_4 (actual rows=1 loops=1)
-               InitPlan 18
                  ->  Aggregate (never executed)
                        ->  CTE Scan on best100 best100_3 (never executed)
-               InitPlan 19
+               InitPlan 18
                  ->  Aggregate (never executed)
                        ->  CTE Scan on best1000 best1000_2 (never executed)
                ->  Limit (never executed)
-                     InitPlan 20
+                     InitPlan 19
                        ->  Append (never executed)
                              ->  Result (never executed)
                              ->  Seq Scan on _role_closure_docs__g c_6 (never executed)
@@ -878,13 +876,13 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                                                    Hash Cond: (rule_docs__p.obj = c1.role)
                                                    ->  Append (never executed)
                                                          ->  Seq Scan on rule_docs__p (never executed)
-                                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 20).col1)))
+                                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 19).col1)))
                                                          ->  Subquery Scan on "*SELECT* 2" (never executed)
                                                                ->  Result (never executed)
                                                                      One-Time Filter: false
                                                    ->  Hash (never executed)
                                                          ->  Seq Scan on _role_closure_docs__g2 c1 (never executed)
-(216 rows)
+(214 rows)
 
 execute search('u50');
   id  
