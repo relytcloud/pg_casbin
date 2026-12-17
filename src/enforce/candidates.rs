@@ -70,6 +70,8 @@ pub(super) struct Candidates {
     /// Whether they are the values allowed and no others, so that `qual` can stand for the
     /// check's decision.
     pub(super) exact: bool,
+    /// What the field reads per row (see `Key`), which `qual` tells not to be NULL.
+    pub(super) key: *mut pg_sys::Node,
 }
 
 /// A request field whose value the planner knows: one value, or one of a few.
@@ -379,6 +381,7 @@ impl Candidates {
             gating_qual: gating_qual.as_deref().map(inline_qual),
             qual: inline_qual(&any_candidate_condition),
             exact: queries.exact && is_deterministic(key.expr),
+            key: key.expr,
         })
     }
 }

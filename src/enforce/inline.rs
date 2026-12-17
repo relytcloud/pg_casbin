@@ -209,23 +209,38 @@ pub(super) struct Check {
 }
 
 impl Check {
-    /// The expression to replace the call by. Candidates counted while planning come before the
-    /// decision, or stand for it if they are exact.
-    pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {
+    /// The conjuncts of the expression to replace the call by: the qual of candidates counted
+    /// while planning, if any, and the others, which decide the same without it. Exact candidates
+    /// stand for the decision.
+    pub(super) fn conjuncts(&self) -> (Option<*mut pg_sys::Node>, Vec<*mut pg_sys::Node>) {
         let (candidates_qual, decided) = match self.candidates {
             Some(Candidates {
                 qual,
                 gating_qual: None,
                 exact,
+                ..
             }) => (Some(qual), exact),
             _ => (None, false),
         };
+        let deciding = self
+            .quals
+            .iter()
+            .copied()
+            .chain((!decided).then_some(self.decision))
+            .collect();
+        (candidates_qual, deciding)
+    }
+
+    /// The expression to replace the call by.
+    pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {
+        let (candidates_qual, deciding) = self.conjuncts();
+        let (quals, decision) = deciding.split_at(self.quals.len());
         make_and(
-            self.quals
+            quals
                 .iter()
                 .copied()
                 .chain(candidates_qual)
-                .chain((!decided).then_some(self.decision)),
+                .chain(decision.iter().copied()),
         )
     }
 }

@@ -236,6 +236,107 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         agree();
     }
 
+    /// Post-filtered, a query checks the rows of the rest of it, whose scans keep the query's
+    /// quals alone: the rows the function call returns, in their order, whatever the query
+    /// sorts, limits, joins and selects, and whether keys are NULL.
+    #[pg_test]
+    fn enforce_post_filters_as_the_function_decides() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))
+";
+        setup(
+            "pf",
+            CONF,
+            "p, owner, doc:*, read, allow, 9\np, reader, folder:1, read, allow, 5\n\
+             p, reader, doc:7, read, allow, 5\np, reader, doc:8, read, deny, 1\n\
+             p, bob, doc:11, read, deny, 1\np, bob, folder:2, read, deny, 2\n\
+             p, carol, doc:1*, read, allow, 5\np, everyone, *, list, allow, 5\n\
+             p, everyone, folder:3, list, deny, 1\n\
+             g, alice, reader\ng, bob, owner\ng, bob, reader\n\
+             g, alice, everyone\ng, bob, everyone\ng, carol, everyone",
+        );
+        Spi::run(
+            "create table pf_docs as
+               select g as id, case when g % 9 > 0 then g::text end as key, g * 7 % 11 as rank
+               from generate_series(1, 60) g;
+             create table pf_folders as select g as id, g % 2 = 0 as open from generate_series(0, 3) g;
+             insert into pgcasbin.rule_pf__g2 (member, role)
+               select 'doc:' || id, 'folder:' || id % 4 from pf_docs;
+             analyze pf_docs;",
+        )
+        .unwrap();
+        let queries = |user: &str, model: &str| {
+            let checks = format!(
+                "pgcasbin.enforce(array['{user}', 'doc:' || d.key, 'read'], {model}) \
+                 and pgcasbin.enforce(array['{user}', 'doc:' || d.key, 'list'], {model})"
+            );
+            [
+                format!("select d.id::text from pf_docs d where {checks} order by d.id"),
+                format!(
+                    "select d.id::text from pf_docs d where d.rank > 1 and {checks} \
+                     order by d.rank desc, d.id limit 5"
+                ),
+                format!(
+                    "select d.id || ':' || d.rank from pf_docs d where {checks} \
+                     order by d.rank, d.id desc limit 4 offset 3"
+                ),
+                format!("select d.id::text from pf_docs d where {checks} order by d.id limit 3"),
+                format!(
+                    "select d.id || ':' || f.id from pf_docs d join pf_folders f on f.id = d.id % 4 \
+                     where f.open and {checks} order by d.rank, d.id limit 6"
+                ),
+                // A subquery reading the enclosing query, in its checks and its LIMIT.
+                format!(
+                    "select f.id || ':' || t.id from pf_folders f, lateral (\
+                       select d.id from pf_docs d \
+                       where d.id % 4 = f.id and {checks} order by d.id limit f.id + 1) t \
+                     order by f.id, t.id"
+                ),
+                format!(
+                    "select f.id || ':' || t.id from pf_folders f, lateral (\
+                       select d.id from pf_docs d \
+                       where pgcasbin.enforce(array['{user}', 'doc:' || d.key, \
+                         case when f.open then 'read' else 'list' end], {model})) t \
+                     order by f.id, t.id"
+                ),
+            ]
+        };
+        let agree = || {
+            for user in ["alice", "bob", "carol", "dave"] {
+                for (query, called) in queries(user, "'pf'")
+                    .iter()
+                    .zip(queries(user, "'pf' || ''"))
+                {
+                    let post_filtered = crate::enforce::post_filtered_sql(query);
+                    assert!(post_filtered.contains("WITH rows("), "{post_filtered}");
+                    assert_eq!(texts(&post_filtered), texts(&called), "{user}: {query}");
+                    assert_eq!(texts(query), texts(&called), "{user}: {query}");
+                }
+            }
+        };
+        agree();
+        // Without candidates, a query that is no top-k has the one alternative.
+        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
+        agree();
+        Spi::run("reset pgcasbin.candidate_limit").unwrap();
+        assert_eq!(texts(&queries("bob", "'pf'")[0]).len(), 26);
+        // A select list that is volatile is evaluated for the rows the checks allow alone.
+        let volatile = "select d.id || ':' || random() from pf_docs d \
+             where pgcasbin.enforce(array['bob', 'doc:' || d.key, 'read'], 'pf')";
+        let rewritten = crate::enforce::post_filtered_sql(volatile);
+        assert!(!rewritten.contains("WITH rows("), "{rewritten}");
+    }
+
     /// A domain no rule names matches none, also when a role call reads it, so domains are
     /// decided by their default decision as the function call decides them.
     #[pg_test]
