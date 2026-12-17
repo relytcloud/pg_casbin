@@ -3,6 +3,7 @@
 //! the query.
 
 use super::candidates::{Candidates, Key, PlanTime};
+use super::unnested::Unnested;
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Context, Model};
@@ -206,6 +207,8 @@ pub(super) struct Check {
     /// The decision of the context's rules.
     decision: *mut pg_sys::Node,
     pub(super) candidates: Option<Candidates>,
+    /// The decision for all rows at once, if an alternative of the query may take it.
+    pub(super) unnested: Option<Unnested>,
 }
 
 impl Check {
@@ -248,12 +251,13 @@ impl Check {
 /// The check that pgcasbin.enforce(request, 'model', ...) inlines as. A call that cannot be
 /// inlined is left to run as a function call per row, with a NOTICE saying why. `queries` are the
 /// call's query and those enclosing it, innermost last; `at_run_time` allows candidates that only
-/// the executor can tell to be few.
+/// the executor can tell to be few, and `unnest` a decision for all rows at once.
 pub(super) unsafe fn check(
     call: *mut pg_sys::FuncExpr,
     queries: &[*mut pg_sys::Query],
     plan_time: &PlanTime,
     at_run_time: bool,
+    unnest: bool,
 ) -> Option<Check> {
     // A call reading no column decides once per statement, which the function does with the plan
     // it keeps; a decision planned inline would cost a statement planned each time more.
@@ -268,6 +272,7 @@ pub(super) unsafe fn check(
             quals: vec![],
             decision: inline_expr("SELECT (SELECT $1)", &[pg_sys::BOOLOID], &[call.cast()]),
             candidates: None,
+            unnested: None,
         });
     }
     let Inlinable {
@@ -308,6 +313,10 @@ pub(super) unsafe fn check(
         plan_time,
         at_run_time,
     );
+    // Candidates counted while planning are few, and the rows they match with them.
+    let unnested = (unnest && candidates.as_ref().is_none_or(|c| c.gating_qual.is_some()))
+        .then(|| Unnested::new(&model, enforce_context, &fields, query, plan_time))
+        .flatten();
     // enforce() is false, never NULL, when a request field is NULL: when its key or the prefix
     // before it is, which a scan can test where it cannot test their concatenation.
     let not_null = fields
@@ -328,6 +337,7 @@ pub(super) unsafe fn check(
         quals: guard.into_iter().chain(not_null).collect(),
         decision,
         candidates,
+        unnested,
     })
 }
 
@@ -345,10 +355,18 @@ pub(super) unsafe fn inline_expr(
     types: &[Oid],
     elements: &[*mut pg_sys::Node],
 ) -> *mut pg_sys::Node {
-    let expr = parse_select(select_query, types)[0];
-    check_as_owner(expr);
+    inline_node(parse_select(select_query, types)[0], elements)
+}
+
+/// `node`, parsed with parameters, reading rule tables as their owner and with its parameters
+/// replaced by `elements`.
+pub(super) unsafe fn inline_node(
+    node: *mut pg_sys::Node,
+    elements: &[*mut pg_sys::Node],
+) -> *mut pg_sys::Node {
+    check_as_owner(node);
     let mut substitution = Substitution::new(elements);
-    substitute(expr, (&raw mut substitution).cast())
+    substitute(node, (&raw mut substitution).cast())
 }
 
 /// Rule tables read by the inserted subqueries are checked as role pgcasbin_owner, as

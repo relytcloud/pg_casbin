@@ -263,7 +263,7 @@ pub(super) fn bind_params(sql: &str, replace: impl Fn(usize) -> Option<String>) 
 
 /// The count of `count_query` for request field values `values`, run once per planned statement.
 /// The model keeps its plan as `kept`, if the query is the same whatever the request.
-fn count_candidates(
+pub(super) fn count_candidates(
     plan_time: &PlanTime,
     model: &Model,
     kept: Option<Prepared>,
@@ -283,6 +283,14 @@ fn count_candidates(
         .unwrap_or_default();
     plan_time.counts.borrow_mut().insert(counted, count);
     count
+}
+
+impl PlanTime {
+    /// The value of request field `e` when known at planning: a text constant, or a parameter
+    /// bound as a constant for this plan.
+    pub(super) unsafe fn known_text(&self, e: *mut pg_sys::Node) -> Option<String> {
+        known_text(e, self.bound_params)
+    }
 }
 
 impl Candidates {

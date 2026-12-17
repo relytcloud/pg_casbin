@@ -662,6 +662,81 @@ impl Model {
         ))
     }
 
+    /// How a priority `effect` orders rules `p` of policy definition `rules`, the first deciding:
+    /// ` left join <subject levels> l ..`, if it reads them, and the ORDER BY list.
+    fn priority_order(&self, effect: Effect, rules: Option<Key<'p'>>) -> (String, String) {
+        let subject_priority = effect == Effect::SubjectPriority;
+        let level_join = if subject_priority {
+            format!(
+                " left join {subject_levels} l on {level_dom} = {policy_dom} and l.name = p.v0",
+                subject_levels = self.subject_level_table(),
+                level_dom = self.dom_column(Key::default(), "l"),
+                policy_dom = self
+                    .rule_column(rules, &Field::Dom)
+                    .unwrap_or_else(|| "''".into()),
+            )
+        } else {
+            String::new()
+        };
+        let order = self
+            .rule_column(rules, &Field::Priority)
+            .map(|priority| format!("nullif({priority}, '')::int nulls last"))
+            .into_iter()
+            .chain(subject_priority.then(|| "coalesce(l.level, 0) desc".into()))
+            .chain(["p.id".into()])
+            .join(", ");
+        (level_join, order)
+    }
+
+    /// `select key from ..`: the keys, values of request field `field` in FROM item `keys(key)`,
+    /// that matcher `m` allows with `effect` over the rules of policy definition `rules`, given
+    /// the field as its parameter and the others as theirs. It is `compile_decision_query`
+    /// unnested: the keys join the rules each disjunct matches, and a key's first rule decides.
+    /// None unless the effect is by priority, or if no join serves the matcher (see
+    /// `Bound::keyed_rule_scans`).
+    pub(crate) fn compile_unnested_decision_query(
+        &self,
+        m: &Matcher,
+        effect: Effect,
+        rules: Option<Key<'p'>>,
+        field: usize,
+    ) -> Result<Option<String>, Error> {
+        let Some(eft) = self.rule_column(rules, &Field::Eft) else {
+            return Ok(None);
+        };
+        if !matches!(effect, Effect::Priority | Effect::SubjectPriority) {
+            return Ok(None);
+        }
+        let Some(scans) = self.bound(m).keyed_rule_scans(&m.root, field)? else {
+            return Ok(None);
+        };
+        let rules_from_item = self.rules_from_item(rules);
+        let (level_join, order) = self.priority_order(effect, rules);
+        let matching_rules = scans
+            .iter()
+            .map(|scan| {
+                let where_clause = &scan.where_clause;
+                if scan.reads_key {
+                    format!(
+                        "select keys.key, p.* from keys, {rules_from_item}{joins} where {where_clause}",
+                        joins = scan.joins
+                    )
+                } else {
+                    // The same rules match every key, of which the first alone can decide.
+                    format!(
+                        "select keys.key, p.* from keys, (select p.* from {rules_from_item}{level_join} \
+                         where {eft} in ('allow', 'deny') and {where_clause} order by {order} limit 1) p"
+                    )
+                }
+            })
+            .join(" union all ");
+        Ok(Some(format!(
+            "select key from (select distinct on (p.key collate \"C\") p.key, {eft} as eft \
+             from ({matching_rules}) p{level_join} where {eft} in ('allow', 'deny') \
+             order by p.key collate \"C\", {order}) decided where eft = 'allow'"
+        )))
+    }
+
     /// The decision of `effect` over the rules of policy definition `rules` that `scans` match,
     /// each joining the closures of `joins`.
     fn decision(
@@ -707,6 +782,7 @@ impl Model {
                 )
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
+                let (level_join, order) = self.priority_order(effect, rules);
                 // The first of the matching rules: those of the one scan, or the union of several.
                 let (rules, joins, matching_condition) = match scans {
                     [scan] => (
@@ -728,27 +804,9 @@ impl Model {
                         (format!("({matching_rules}) p"), "", String::new())
                     }
                 };
-                let subject_priority = effect == Effect::SubjectPriority;
-                let from_clause = if subject_priority {
-                    format!(
-                        "{rules} left join {subject_levels} l on {level_dom} = {policy_dom} \
-                         and l.name = p.v0{joins}",
-                        subject_levels = self.subject_level_table(),
-                        level_dom = self.dom_column(Key::default(), "l"),
-                        policy_dom = column(Field::Dom).unwrap_or_else(|| "''".into()),
-                    )
-                } else {
-                    format!("{rules}{joins}")
-                };
-                let order = column(Field::Priority)
-                    .map(|priority| format!("nullif({priority}, '')::int nulls last"))
-                    .into_iter()
-                    .chain(subject_priority.then(|| "coalesce(l.level, 0) desc".into()))
-                    .chain(["p.id".into()])
-                    .join(", ");
                 format!(
-                    "coalesce((select {eft} = 'allow' from {from_clause} where {eft} in ('allow', 'deny')\
-                     {matching_condition} order by {order} limit 1), false)"
+                    "coalesce((select {eft} = 'allow' from {rules}{level_join}{joins} \
+                     where {eft} in ('allow', 'deny'){matching_condition} order by {order} limit 1), false)"
                 )
             }
             _ => exists_matching("allow"),

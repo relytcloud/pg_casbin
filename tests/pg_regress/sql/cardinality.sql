@@ -108,5 +108,40 @@ explain (costs off)
 select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card')
 order by md5(id) limit 10;
 
+-- Decided by priority, a document takes the first matching rule's effect. frank may read every
+-- document but 2000 named ones, too many to list, so a query reading all its rows decides their
+-- distinct keys by joins with the rules, once, instead of looking the rules up for each row.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
+$$, 'ranked');
+insert into pgcasbin.rule_ranked__p (sub, obj, act, eft, priority) values ('staff', 'doc*', 'read', 'allow', '9');
+insert into pgcasbin.rule_ranked__p (sub, obj, act, eft, priority)
+  select 'staff', 'doc' || g, 'read', 'deny', '1' from generate_series(1, 2000) g;
+insert into pgcasbin.rule_ranked__g (member, role) values ('frank', 'staff');
+analyze pgcasbin.rule_ranked__p;
+do $$
+declare line text;
+begin
+  for line in explain (costs off)
+    select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
+  loop
+    if line ~ 'CTE (rows|keys)$|Scan on (docs|decided)' then raise notice '%', ltrim(line, ' ->'); end if;
+  end loop;
+end $$;
+select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked');
+select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked' || '');
+-- A query that looks documents up by key checks each.
+select id from docs d where id in ('doc7', 'doc20000') and pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked');
+select pgcasbin.drop_model('ranked');
+
 drop table docs;
 select pgcasbin.drop_model('card');

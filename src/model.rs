@@ -283,6 +283,8 @@ pub(crate) enum Prepared {
     Exceptions(Context, usize),
     /// The default decision query of a context's request field.
     DefaultDecision(Context, usize),
+    /// The query telling whether a context's request field has no exceptions within a limit.
+    Undecided(Context, usize, i64),
     /// The has_link query of a role definition.
     HasLink(Key<'g'>),
 }
@@ -422,6 +424,9 @@ pub struct FieldQueries {
     /// Its default decision and the values that may be decided otherwise (see
     /// [`Model::compile_exception_queries`]); None if it has none.
     pub exceptions: Option<Rc<ExceptionQueries>>,
+    /// The values of it allowed among a set of them (see
+    /// [`Model::compile_unnested_decision_query`]); None if they cannot be decided at once.
+    pub unnested_decision_query: Option<Rc<str>>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -759,6 +764,9 @@ impl Model {
                 exceptions: self
                     .compile_exception_queries(m, effect, rules, field)?
                     .map(Rc::new),
+                unnested_decision_query: self
+                    .compile_unnested_decision_query(m, effect, rules, field)?
+                    .map(Rc::from),
             })
         };
         m.field_queries

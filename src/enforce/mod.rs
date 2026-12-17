@@ -17,11 +17,15 @@
 //!   it is planned post-filtered as well, and the better plan runs. A query returning values of
 //!   an extension's scan, such as a BM25 score, is post-filtered from the start, which keeps the
 //!   checks out of that scan.
+//! - A query that reads every row of its FROM and WHERE decides them at once where a check per
+//!   row would cost more (`unnested`), also under aggregation, whose FROM and WHERE then become
+//!   a subquery for alternatives to replace.
 
 mod alternatives;
 mod candidates;
 mod exceptions;
 mod inline;
+mod unnested;
 mod wrappers;
 
 use crate::EXTSCHEMA;
@@ -142,8 +146,14 @@ unsafe extern "C-unwind" fn planner_hook(
         return plan(parse);
     }
     let plan_time = PlanTime::new(bound_params);
+    // A cursor may be closed before its last row.
+    let read_to_end = cursor_options & pg_sys::CURSOR_OPT_FAST_PLAN as c_int == 0;
     let rewrite = |parse, post_filtered| {
-        let rewritten = rewrite_query(parse, &[], true, post_filtered, &plan_time);
+        let statement = Consumer {
+            read_to_end,
+            ..Consumer::STATEMENT
+        };
+        let rewritten = rewrite_query(parse, &[], statement, post_filtered, &plan_time);
         if rewritten.calls && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
             let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
             debug1!(
@@ -178,13 +188,48 @@ unsafe extern "C-unwind" fn planner_hook(
     }
 }
 
+/// How a query's rows are used.
+#[derive(Clone, Copy)]
+struct Consumer {
+    /// Whether the query may be replaced by alternatives: it is the statement itself or a
+    /// subquery in FROM.
+    replaceable: bool,
+    /// Whether every row of it is read, once: up to the statement, it is in FROM, not LATERAL,
+    /// of a query without LIMIT.
+    read_to_end: bool,
+    /// Whether an alternative may start from candidates counted when the query runs.
+    candidates_at_run_time: bool,
+}
+
+impl Consumer {
+    /// Of a statement run to its end.
+    const STATEMENT: Self = Consumer {
+        replaceable: true,
+        read_to_end: true,
+        candidates_at_run_time: true,
+    };
+
+    /// Of a subquery that is not in FROM.
+    const EXPRESSION: Self = Consumer {
+        replaceable: false,
+        read_to_end: false,
+        candidates_at_run_time: false,
+    };
+}
+
 /// `sql`, a query, as it is rewritten with every alternative post-filtered.
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn post_filtered_sql(sql: &str) -> String {
     unsafe {
         let query = inline::parse_query(sql, &[]);
         let plan_time = PlanTime::new(null_mut());
-        rewrite_query(query, &[], true, PostFiltered::All, &plan_time);
+        rewrite_query(
+            query,
+            &[],
+            Consumer::STATEMENT,
+            PostFiltered::All,
+            &plan_time,
+        );
         CStr::from_ptr(pg_sys::pg_get_querydef(query, false))
             .to_string_lossy()
             .into_owned()
@@ -235,8 +280,12 @@ struct Rewrite<'statement> {
     /// replaced by alternatives: a plain SELECT that is the statement itself or a subquery in
     /// FROM.
     top_level: Vec<(*mut pg_sys::Node, QualSite)>,
-    /// The FROM subqueries of this query.
-    from_subqueries: Vec<*mut pg_sys::Node>,
+    /// The FROM subqueries of this query, and how it uses each.
+    from_subqueries: Vec<(*mut pg_sys::Node, Consumer)>,
+    /// Whether the query reads every row of its FROM and WHERE: its own rows are read to the
+    /// end, and it has no LIMIT or is post-filtered, which reads them all for one.
+    reads_all_rows: bool,
+    candidates_at_run_time: bool,
     /// Which alternatives of this query are post-filtered.
     post_filtered: PostFiltered,
     /// Which of its subqueries are, unless they return values of an extension's scan.
@@ -272,6 +321,11 @@ impl Rewrite<'_> {
                 .top_level
                 .iter()
                 .all(|&(_, site)| site == QualSite::Where)
+    }
+
+    /// Whether this query's alternatives may decide its checks for all rows at once.
+    fn may_unnest(&self) -> bool {
+        self.reads_all_rows && self.may_post_filter()
     }
 
     /// Whether top-level `check` is one this query's alternatives are for: only the executor can
@@ -311,15 +365,25 @@ impl Rewrite<'_> {
 
 /// Rewrites `query`, given the queries enclosing it (innermost last): each call becomes its
 /// check (see `inline::check`), and a query whose best form only the executor can tell becomes
-/// its alternatives (see `alternatives::replace`), if it is `replaceable`: the statement itself or
-/// a subquery in FROM.
+/// its alternatives (see `alternatives::replace`), if its `consumer` allows.
 unsafe fn rewrite_query(
     query: *mut pg_sys::Query,
     outer_queries: &[*mut pg_sys::Query],
-    replaceable: bool,
+    consumer: Consumer,
     post_filtered: PostFiltered,
     plan_time: &PlanTime,
 ) -> Rewritten {
+    let Consumer {
+        replaceable,
+        read_to_end,
+        candidates_at_run_time,
+    } = consumer;
+    let reads_to_end = read_to_end && (*query).limitCount.is_null();
+    // Aggregation over a check takes the alternative that decides all rows at once, no other.
+    let pushed_down = replaceable
+        && reads_to_end
+        && has_where_calls_alone(query)
+        && alternatives::push_down_from_where(query);
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
     let top_level = if replaceable && alternatives::is_plain_select(query) {
         QualSite::all(query)
@@ -343,12 +407,22 @@ unsafe fn rewrite_query(
     let from_subqueries = rtable
         .iter_ptr()
         .filter(|&rte| (*rte).rtekind == pg_sys::RTEKind::RTE_SUBQUERY)
-        .map(|rte| (*rte).subquery.cast())
+        .map(|rte| {
+            let consumer = Consumer {
+                replaceable: true,
+                read_to_end: reads_to_end && !(*rte).lateral,
+                candidates_at_run_time: !pushed_down,
+            };
+            ((*rte).subquery.cast(), consumer)
+        })
         .collect();
     let mut rewrite = Rewrite {
         queries: outer_queries.iter().copied().chain([query]).collect(),
         top_level,
         from_subqueries,
+        reads_all_rows: read_to_end
+            && ((*query).limitCount.is_null() || own_post_filtered != PostFiltered::None),
+        candidates_at_run_time,
         post_filtered: own_post_filtered,
         subquery_post_filtered: post_filtered,
         plan_time,
@@ -365,13 +439,14 @@ unsafe fn rewrite_query(
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
     let checks = &rewrite.top_level_checks;
+    let unnests = rewrite.may_unnest() && checks.iter().any(|(_, _, c)| c.unnested.is_some());
     if let Some((site, expr, check)) = checks
         .iter()
         .find(|(_, _, check)| rewrite.takes_alternatives(check))
+        .or(checks.first().filter(|_| unnests))
     {
-        let where_checks = rewrite
-            .post_filters()
-            .then(|| rewrite.where_checks_as_one(query));
+        let where_checks =
+            (rewrite.post_filters() || unnests).then(|| rewrite.where_checks_as_one(query));
         alternatives::replace(query, *site, *expr, check, where_checks);
     }
     if rewrite.sublinks {
@@ -391,11 +466,15 @@ unsafe extern "C-unwind" fn mutate(
     let rewrite = &mut *context.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
-            let replaceable = rewrite.from_subqueries.contains(&node);
+            let consumer = rewrite
+                .from_subqueries
+                .iter()
+                .find_map(|&(subquery, consumer)| (subquery == node).then_some(consumer))
+                .unwrap_or(Consumer::EXPRESSION);
             let subquery = rewrite_query(
                 node.cast(),
                 &rewrite.queries,
-                replaceable,
+                consumer,
                 rewrite.subquery_post_filtered,
                 rewrite.plan_time,
             );
@@ -410,6 +489,7 @@ unsafe extern "C-unwind" fn mutate(
                 .find_map(|&(call, site)| (call == node).then_some(site));
             // One check's candidates are left to the executor, the first's that can be.
             let at_run_time = top_level_site.is_some()
+                && rewrite.candidates_at_run_time
                 && !rewrite
                     .top_level_checks
                     .iter()
@@ -419,6 +499,7 @@ unsafe extern "C-unwind" fn mutate(
                 &rewrite.queries,
                 rewrite.plan_time,
                 at_run_time,
+                top_level_site.is_some() && rewrite.may_unnest(),
             );
             check.map(|check| {
                 let expr = check.to_expr();
@@ -433,6 +514,22 @@ unsafe extern "C-unwind" fn mutate(
         _ => None,
     };
     new.unwrap_or_else(|| pg_sys::expression_tree_mutator_impl(node, Some(mutate), context))
+}
+
+/// Whether `query` is a SELECT that is not plain, as aggregation makes it, with calls as
+/// top-level quals of its WHERE, and of no policy.
+unsafe fn has_where_calls_alone(query: *mut pg_sys::Query) -> bool {
+    let has_calls = |site: QualSite| {
+        inline::conjuncts(*site.qual_mut(query), &[])
+            .into_iter()
+            .any(|qual| is_enforce(qual))
+    };
+    (*query).commandType == pg_sys::CmdType::CMD_SELECT
+        && !(*query).jointree.is_null()
+        && !alternatives::is_plain_select(query)
+        && QualSite::all(query)
+            .into_iter()
+            .all(|site| has_calls(site) == (site == QualSite::Where))
 }
 
 /// Whether `node` is a call of pgcasbin.enforce().

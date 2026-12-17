@@ -27,12 +27,16 @@
 //!   `with rows as materialized (<rest of q>) select .. from rows where <checks> order by ..
 //!   limit k offset o`. The planner plans a CTE for itself, so the rest is scanned as it would be
 //!   without the checks, with the quals of the query and of candidates alone.
+//! - Where every row of the rest of the query is read anyway, the checks that unnest are decided
+//!   for all rows at once (see `unnested`), over the same fence, before the query as written
+//!   decides them per row; in its place, if they are never decided otherwise.
 //!
 //! One branch returns rows, so the union is the query's result. The planner turns each gating
 //! qual into a one-time filter, plans each alternative for itself and merges their ordered rows.
 
-use super::candidates::Candidates;
-use super::inline::{Check, conjuncts, make_and, parse_query};
+use super::candidates::{Candidates, bind_params};
+use super::inline::{Check, conjuncts, inline_node, make_and, parse_query};
+use super::unnested::Unnested;
 use crate::pg::{any_node, is_node};
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag};
@@ -548,7 +552,10 @@ pub(super) unsafe fn replace(
     let from_candidates = candidates
         .map(|candidates| FromCandidates::new(site, expr, check, candidates, post_filter.as_mut()));
     let post_filter = post_filter.as_ref();
-    let as_written = match post_filter {
+    let unnested = post_filter.and_then(PostFilter::unnested_rows);
+    let gating_qual = post_filter.and_then(|post_filter| post_filter.unnested_gating_qual());
+    // Checks that are always unnested leave nothing to decide per row.
+    let as_written = (unnested.is_none() || gating_qual.is_some()).then(|| match post_filter {
         Some(post_filter) if post_filter.all => post_filter.all_rows(),
         _ => Rows {
             site,
@@ -556,8 +563,9 @@ pub(super) unsafe fn replace(
             quals: vec![expr],
             above: None,
             fenced: false,
+            unnested: false,
         },
-    };
+    });
     let alternatives = from_candidates
         .iter()
         .map(|from_candidates| from_candidates.rows.alternative(&columns, post_filter))
@@ -567,31 +575,69 @@ pub(super) unsafe fn replace(
             ..alternative
         })
         .chain(post_filter.into_iter().flat_map(|p| p.rounds(&columns)))
-        .chain([as_written.alternative(&columns, post_filter)])
+        .chain(unnested.iter().map(|rows| {
+            let alternative = rows.alternative(&columns, post_filter);
+            match gating_qual {
+                Some(_) => Alternative {
+                    cte: Some("d AS MATERIALIZED (SELECT NULL::boolean AS undecided)".to_owned()),
+                    gating_qual: "(SELECT undecided FROM d)".to_owned(),
+                    ..alternative
+                },
+                None => alternative,
+            }
+        }))
+        .chain(
+            as_written
+                .iter()
+                .map(|rows| rows.alternative(&columns, post_filter)),
+        )
         .collect_vec();
-    let new = parse_query(&union_stmt(&columns, &alternatives), &[]);
+    let types = post_filter.map_or_else(Vec::new, PostFilter::unnested_param_types);
+    let new = parse_query(&union_stmt(&columns, &alternatives), &types);
     let ctes = PgList::<pg_sys::CommonTableExpr>::from_pg((*new).cteList);
     let mut ctes = ctes.iter_ptr();
     let union = (*from_subquery(new)).subquery;
     let branches = PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable);
-    let mut branches = branches.iter_ptr().map(|rte| (*rte).subquery);
+    let mut branches = branches.iter_ptr().map(|rte| (*rte).subquery).collect_vec();
 
+    if let Some(rows) = &as_written {
+        let branch = branches.pop().expect("the query as written");
+        rows.place(&columns, post_filter, branch);
+    }
+    if let Some(rows) = &unnested {
+        rows.place(&columns, post_filter, branches.pop().expect("its branch"));
+    }
     if let Some(from_candidates) = &from_candidates {
-        from_candidates.place_gating_qual(ctes.next().expect("g"));
-        let branch = branches.next().expect("its branch");
-        from_candidates.rows.place(&columns, post_filter, branch);
+        place_gating_qual(from_candidates.gating_qual, ctes.next().expect("g"));
+        from_candidates
+            .rows
+            .place(&columns, post_filter, branches[0]);
     }
     if let Some(post_filter) = post_filter {
-        post_filter.place_rounds(&columns, ctes);
+        post_filter.place_rounds(&columns, ctes.by_ref());
     }
-    let branch = branches.last().expect("the query as written");
-    as_written.place(&columns, post_filter, branch);
+    if let Some(gating_qual) = gating_qual {
+        place_gating_qual(gating_qual, ctes.next().expect("d"));
+    }
 
     (*new).canSetTag = (*query).canSetTag;
     (*new).queryId = (*query).queryId;
     (*new).stmt_location = (*query).stmt_location;
     (*new).stmt_len = (*query).stmt_len;
     *query = *new;
+}
+
+/// Puts `gating_qual` in `cte`, which selects it for the branches to read.
+unsafe fn place_gating_qual(gating_qual: *mut pg_sys::Node, cte: *mut pg_sys::CommonTableExpr) {
+    let gating_qual = pg_sys::copyObjectImpl(gating_qual.cast()).cast();
+    let gate = (*cte).ctequery.cast::<pg_sys::Query>();
+    // The gating qual moves one level down, into the CTE.
+    pg_sys::IncrementVarSublevelsUp(gating_qual, 1, 0);
+    (*PgList::<pg_sys::TargetEntry>::from_pg((*gate).targetList)
+        .get_ptr(0)
+        .expect("a gating qual"))
+    .expr = gating_qual.cast();
+    (*gate).hasSubLinks = true;
 }
 
 /// The rows of a branch of the union: those of the query with `quals` in place of `expr`, a
@@ -606,6 +652,9 @@ struct Rows {
     /// would without the checks: the query, or with `above` the rest of it, which the branch
     /// then sorts and limits.
     fenced: bool,
+    /// Whether the rows are those of the rest of the query whose keys the unnested checks
+    /// allow.
+    unnested: bool,
 }
 
 impl Rows {
@@ -623,8 +672,17 @@ impl Rows {
             )
         };
         let (with_clause, from_clause, limit_clause) = match post_filter {
+            Some(post_filter) if self.unnested => (
+                format!(
+                    "WITH rows AS MATERIALIZED ({rest_placeholder}){allowed_ctes} ",
+                    rest_placeholder = post_filter.rest_placeholder(columns, true),
+                    allowed_ctes = post_filter.allowed_ctes()
+                ),
+                post_filter.allowed_rows(),
+                columns.order_by_clause("rows"),
+            ),
             Some(post_filter) if self.fenced && self.above.is_some() => fenced(
-                post_filter.rest_placeholder(columns),
+                post_filter.rest_placeholder(columns, false),
                 columns.order_by_clause("rows"),
             ),
             _ if self.fenced => fenced(
@@ -657,21 +715,24 @@ impl Rows {
             Columns::place(columns.copy(self.site, self.expr, &self.quals), branch);
             return;
         }
-        let rows = match (self.above, post_filter) {
-            (Some(_), Some(post_filter)) => post_filter.rest(columns, &self.quals, None),
-            _ => columns.copy(self.site, self.expr, &self.quals),
+        let rest = post_filter.filter(|_| self.above.is_some() || self.unnested);
+        let rows = match rest {
+            Some(post_filter) => post_filter.rest(columns, &self.quals, None, self.unnested),
+            None => columns.copy(self.site, self.expr, &self.quals),
         };
         (*rows).hasSubLinks = true;
         pg_sys::IncrementVarSublevelsUp(rows.cast(), 3, 1);
-        let cte = PgList::<pg_sys::CommonTableExpr>::from_pg((*branch).cteList)
-            .get_ptr(0)
-            .expect("rows");
+        let ctes = PgList::<pg_sys::CommonTableExpr>::from_pg((*branch).cteList);
+        let cte = ctes.get_ptr(0).expect("rows");
         (*cte).ctequery = rows.cast();
         (*cte).aliascolnames =
             pg_sys::copyObjectImpl((*(*from_subquery(branch)).eref).colnames.cast()).cast();
-        let Some(above) = self.above else {
+        let Some(post_filter) = rest else {
             return;
         };
+        if self.unnested {
+            post_filter.place_allowed(ctes.iter_ptr().skip(1));
+        }
         // The branch sits two levels below where the query was: its check one more than a
         // round's, its LIMIT two.
         let moved = |node: *mut pg_sys::Node, levels: c_int| {
@@ -680,7 +741,7 @@ impl Rows {
             node
         };
         let quals = &raw mut (*(*branch).jointree).quals;
-        *quals = make_and([*quals, moved(above, 1)]);
+        *quals = make_and(std::iter::once(*quals).chain(self.above.map(|above| moved(above, 1))));
         (*branch).limitCount = moved((*columns.query).limitCount, 2);
         (*branch).limitOffset = moved((*columns.query).limitOffset, 2);
         (*branch).limitOption = (*columns.query).limitOption;
@@ -754,6 +815,7 @@ impl FromCandidates {
                         .collect(),
                     above: post_filter.over_rows(above),
                     fenced: true,
+                    unnested: false,
                 }
             }
             None => Rows {
@@ -762,22 +824,10 @@ impl FromCandidates {
                 quals: row_quals.into_iter().chain([candidates.qual]).collect(),
                 above: None,
                 fenced: false,
+                unnested: false,
             },
         };
         FromCandidates { rows, gating_qual }
-    }
-
-    /// Puts the gating qual in `cte`, g.
-    unsafe fn place_gating_qual(&self, cte: *mut pg_sys::CommonTableExpr) {
-        let gating_qual = pg_sys::copyObjectImpl(self.gating_qual.cast()).cast();
-        let g = (*cte).ctequery.cast::<pg_sys::Query>();
-        // The gating qual moves one level down, into g.
-        pg_sys::IncrementVarSublevelsUp(gating_qual, 1, 0);
-        (*PgList::<pg_sys::TargetEntry>::from_pg((*g).targetList)
-            .get_ptr(0)
-            .expect("few"))
-        .expr = gating_qual.cast();
-        (*g).hasSubLinks = true;
     }
 }
 
@@ -881,6 +931,61 @@ unsafe extern "C-unwind" fn read_columns(
     }
 }
 
+/// Makes the FROM and WHERE of `query`, a SELECT that is not plain, a plain SELECT in its FROM,
+/// which alternatives may replace and the planner pulls up again otherwise:
+/// `select count(x0) .. from (select t.a as x0 .. from t where ..) rows group by ..`.
+/// `query` has no outer reference. False if it stays as it is: with what such a subquery cannot
+/// hold, or where it returns values of an extension's scan, which only that scan computes.
+pub(super) unsafe fn push_down_from_where(query: *mut pg_sys::Query) -> bool {
+    if !(*query).setOperations.is_null()
+        || !(*query).cteList.is_null()
+        || !(*query).rowMarks.is_null()
+        || returns_values_of_extension_scan(query)
+    {
+        return false;
+    }
+    // Its columns are those of the grouping, not of FROM.
+    #[cfg(feature = "pg18")]
+    if (*query).hasGroupRTE {
+        return false;
+    }
+    let mut read = ReadColumns {
+        vars: vec![],
+        first: 0,
+        depth: 0,
+    };
+    let context = (&raw mut read).cast();
+    let target_list = read_columns((*query).targetList.cast(), context);
+    let having_qual = read_columns((*query).havingQual, context);
+    let placeholder = read
+        .vars
+        .iter()
+        .enumerate()
+        .map(|(i, &var)| typed_null(var.cast(), &format!("x{i}")))
+        .join(", ");
+    let outer = parse_query(&format!("SELECT FROM (SELECT {placeholder}) rows"), &[]);
+    let subquery = (*from_subquery(outer)).subquery;
+    let entries = PgList::<pg_sys::TargetEntry>::from_pg((*subquery).targetList);
+    for (entry, &var) in entries.iter_ptr().zip(&read.vars) {
+        let var = pg_sys::copyObjectImpl(var.cast()).cast::<pg_sys::Var>();
+        (*var).varlevelsup = 0;
+        (*entry).expr = var.cast();
+    }
+    (*subquery).rtable = (*query).rtable;
+    (*subquery).rteperminfos = (*query).rteperminfos;
+    (*subquery).jointree = (*query).jointree;
+    (*subquery).hasSubLinks = (*query).hasSubLinks;
+    (*subquery).hasRowSecurity = (*query).hasRowSecurity;
+    // What it reads of the queries enclosing `query` is one level further up.
+    pg_sys::IncrementVarSublevelsUp(subquery.cast(), 1, 1);
+    (*query).rtable = (*outer).rtable;
+    (*query).rteperminfos = (*outer).rteperminfos;
+    (*query).jointree = (*outer).jointree;
+    (*query).targetList = target_list.cast();
+    (*query).havingQual = having_qual;
+    true
+}
+
 /// Post-filtering: the checks of a query's WHERE over rows of the rest of it, which returns the
 /// columns they read after its own. A round of a top-k checks its best rows, a multiple of those
 /// the round before did; the other alternatives, if they post-filter, all rows.
@@ -896,6 +1001,10 @@ struct PostFilter<'checks> {
     candidates_quals: Vec<*mut pg_sys::Node>,
     /// The other conjuncts of the checks, over the rows of the rest.
     qual: Option<*mut pg_sys::Node>,
+    /// The checks that unnest, whose keys the rest then returns after the columns read.
+    unnested: Vec<&'checks Unnested>,
+    /// `qual` without the decisions of those checks.
+    unnested_qual: Option<*mut pg_sys::Node>,
     read: ReadColumns,
 }
 
@@ -905,13 +1014,26 @@ impl<'checks> PostFilter<'checks> {
     unsafe fn new(columns: &Columns, checks: WhereChecks<'checks>) -> Option<Self> {
         let top_k = top_k(columns.query);
         let all = checks.post_filtered == PostFiltered::All;
+        let unnested = checks
+            .checks
+            .iter()
+            .filter_map(|check| check.unnested.as_ref())
+            .collect_vec();
         if pg_sys::contain_volatile_functions((*columns.query).targetList.cast())
-            || (top_k.is_none() && !all)
+            || (top_k.is_none() && !all && unnested.is_empty())
         {
             return None;
         }
         let (candidates_quals, deciding): (Vec<_>, Vec<_>) =
             checks.checks.iter().map(|check| check.conjuncts()).unzip();
+        let not_unnested = checks
+            .checks
+            .iter()
+            .flat_map(|check| match check.unnested {
+                Some(_) => check.quals.clone(),
+                None => check.conjuncts().1,
+            })
+            .collect();
         let mut post_filter = PostFilter {
             top_k,
             all,
@@ -919,6 +1041,8 @@ impl<'checks> PostFilter<'checks> {
             checks: checks.checks,
             candidates_quals: candidates_quals.into_iter().flatten().collect(),
             qual: None,
+            unnested,
+            unnested_qual: None,
             read: ReadColumns {
                 vars: vec![],
                 first: columns.outputs.len(),
@@ -926,6 +1050,7 @@ impl<'checks> PostFilter<'checks> {
             },
         };
         post_filter.qual = post_filter.over_rows(deciding.into_iter().flatten().collect());
+        post_filter.unnested_qual = post_filter.over_rows(not_unnested);
         Some(post_filter)
     }
 
@@ -934,33 +1059,35 @@ impl<'checks> PostFilter<'checks> {
         (!quals.is_empty()).then(|| read_columns(make_and(quals), (&raw mut self.read).cast()))
     }
 
-    /// The placeholder of the rest of the query.
-    unsafe fn rest_placeholder(&self, columns: &Columns) -> String {
-        let read_placeholder = self
+    /// The placeholder of the rest of the query, with the unnested checks' `keys` or without.
+    unsafe fn rest_placeholder(&self, columns: &Columns, keys: bool) -> String {
+        let read = self
             .read
             .vars
             .iter()
             .enumerate()
-            .map(|(i, &var)| {
-                format!(
-                    ", {typed_null}",
-                    typed_null = typed_null(var.cast(), &format!("x{i}"))
-                )
-            })
-            .join("");
-        format!(
-            "SELECT {placeholder}{read_placeholder}",
-            placeholder = columns.placeholder
-        )
+            .map(|(i, &var)| typed_null(var.cast(), &format!("x{i}")));
+        let keys = (0..self.unnested.len())
+            .filter(|_| keys)
+            .map(|i| format!("NULL::text AS key{i}"));
+        let placeholder = Some(columns.placeholder.clone())
+            .filter(|placeholder| !placeholder.is_empty())
+            .into_iter()
+            .chain(read)
+            .chain(keys)
+            .join(", ");
+        format!("SELECT {placeholder}")
     }
 
     /// The rest of the query: it with `quals` in place of the checks, returning its columns and
-    /// those the checks read; its best `fetched` rows, or all in no order.
+    /// those the checks read, then the unnested checks' `keys` or not; its best `fetched` rows,
+    /// or all in no order.
     unsafe fn rest(
         &self,
         columns: &Columns,
         quals: &[*mut pg_sys::Node],
         fetched: Option<i64>,
+        keys: bool,
     ) -> *mut pg_sys::Query {
         let rest = columns.copy(QualSite::Where, self.expr, quals);
         let all = PgList::<pg_sys::TargetEntry>::from_pg((*columns.query).targetList);
@@ -975,14 +1102,18 @@ impl<'checks> PostFilter<'checks> {
             (*var).varlevelsup = 0;
             pg_sys::makeTargetEntry(var.cast(), 0, null_mut(), false)
         });
-        (*rest).targetList =
-            entries
-                .chain(read_entries)
-                .enumerate()
-                .fold(null_mut(), |list, (i, e)| {
-                    (*e).resno = (i + 1) as pg_sys::AttrNumber;
-                    pg_sys::lappend(list, e.cast())
-                });
+        let key_entries = self.unnested.iter().filter(|_| keys).map(|unnested| {
+            let key = pg_sys::copyObjectImpl(unnested.key.cast()).cast();
+            pg_sys::makeTargetEntry(key, 0, null_mut(), false)
+        });
+        (*rest).targetList = entries
+            .chain(read_entries)
+            .chain(key_entries)
+            .enumerate()
+            .fold(null_mut(), |list, (i, e)| {
+                (*e).resno = (i + 1) as pg_sys::AttrNumber;
+                pg_sys::lappend(list, e.cast())
+            });
         (*rest).limitOption = pg_sys::LimitOption::LIMIT_OPTION_COUNT;
         (*rest).limitCount = fetched.map_or(null_mut(), |fetched| make_int8_const(fetched));
         (*rest).limitOffset = null_mut();
@@ -1000,6 +1131,93 @@ impl<'checks> PostFilter<'checks> {
             quals: self.candidates_quals.clone(),
             above: self.qual,
             fenced: true,
+            unnested: false,
+        }
+    }
+
+    /// The branch deciding the checks that unnest for all rows at once, if any does.
+    fn unnested_rows(&self) -> Option<Rows> {
+        (!self.unnested.is_empty()).then(|| Rows {
+            site: QualSite::Where,
+            expr: self.expr,
+            quals: self.candidates_quals.clone(),
+            above: self.unnested_qual,
+            fenced: true,
+            unnested: true,
+        })
+    }
+
+    /// That a check that unnests is left to its subquery, where only the executor can tell; None
+    /// when one always is, or none unnests.
+    unsafe fn unnested_gating_qual(&self) -> Option<*mut pg_sys::Node> {
+        let gating_quals: Vec<_> = self
+            .unnested
+            .iter()
+            .map(|unnested| unnested.gating_qual)
+            .collect::<Option<_>>()?;
+        let gating_quals = gating_quals
+            .into_iter()
+            .fold(null_mut(), |list, qual| pg_sys::lappend(list, qual.cast()));
+        (!gating_quals.is_null()).then(|| pg_sys::make_orclause(gating_quals).cast())
+    }
+
+    /// `, allowed0 AS (..) ..`: per check that unnests, the keys of the rows that it allows.
+    /// Its parameters come after those of the checks before it.
+    fn allowed_ctes(&self) -> String {
+        let first_params = self.unnested.iter().scan(0, |next, unnested| {
+            let first = *next;
+            *next += unnested.fields.len();
+            Some(first)
+        });
+        self.unnested
+            .iter()
+            .zip(first_params)
+            .enumerate()
+            .map(|(i, (unnested, first_param))| {
+                format!(
+                    ", allowed{i} AS (WITH keys AS MATERIALIZED \
+                     (SELECT DISTINCT key{i} AS key FROM rows) {allowed_query})",
+                    allowed_query = bind_params(&unnested.allowed_query, |k| Some(format!(
+                        "${param}",
+                        param = first_param + k
+                    )))
+                )
+            })
+            .join("")
+    }
+
+    /// `(..) rows`: the rows whose keys every check that unnests allows. A full join is hashed
+    /// or merged, never a nested loop, however the rows are estimated; it stays one as the
+    /// planner sees no qual rejecting NULLs at its level.
+    fn allowed_rows(&self) -> String {
+        let checks = 0..self.unnested.len();
+        format!(
+            "(SELECT rows.* FROM rows{joins} WHERE {matched} OFFSET 0) rows",
+            joins = checks
+                .clone()
+                .map(|i| format!(" FULL JOIN allowed{i} ON rows.key{i} = allowed{i}.key"))
+                .join(""),
+            matched = checks
+                .map(|i| format!("COALESCE(rows.key{i} = allowed{i}.key, false)"))
+                .join(" AND ")
+        )
+    }
+
+    /// The types of the parameters of `allowed_ctes`.
+    fn unnested_param_types(&self) -> Vec<pg_sys::Oid> {
+        let params = self.unnested.iter().map(|unnested| unnested.fields.len());
+        vec![pg_sys::TEXTOID; params.sum()]
+    }
+
+    /// Puts the request fields in `ctes`, those of `allowed_ctes`, in place of their parameters.
+    unsafe fn place_allowed(&self, ctes: impl Iterator<Item = *mut pg_sys::CommonTableExpr>) {
+        let fields = self
+            .unnested
+            .iter()
+            .flat_map(|unnested| unnested.fields.iter().copied())
+            .collect_vec();
+        for cte in ctes {
+            (*cte).ctequery = inline_node((*cte).ctequery, &fields);
         }
     }
 
@@ -1008,7 +1226,7 @@ impl<'checks> PostFilter<'checks> {
     unsafe fn rounds(&self, columns: &Columns) -> impl Iterator<Item = Alternative> {
         let from_clause = format!(
             "({rest_placeholder}) a",
-            rest_placeholder = self.rest_placeholder(columns)
+            rest_placeholder = self.rest_placeholder(columns, false)
         );
         self.top_k.iter().flat_map(move |top_k| {
             let TopK { limit, offset, .. } = *top_k;
@@ -1043,7 +1261,7 @@ impl<'checks> PostFilter<'checks> {
     ) {
         let fetched = self.top_k.iter().flat_map(|top_k| &top_k.fetched);
         for (&fetched, cte) in fetched.zip(ctes) {
-            let best = self.rest(columns, &self.candidates_quals, Some(fetched));
+            let best = self.rest(columns, &self.candidates_quals, Some(fetched), false);
             // It sits two levels below where the query was.
             pg_sys::IncrementVarSublevelsUp(best.cast(), 2, 1);
             let round = (*cte).ctequery.cast::<pg_sys::Query>();

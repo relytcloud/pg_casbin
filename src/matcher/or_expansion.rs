@@ -11,8 +11,9 @@ use super::{
     Bound, Deparse, Error, FieldSet, KeyMatch, MAX_DISJUNCTS, Operand, conjuncts, equality,
     key_match_call,
 };
+use crate::model::Key;
 use itertools::Itertools;
-use rhai::Expr;
+use rhai::{Expr, FnCallExpr};
 
 /// The rules matching a disjunct of a matcher: FROM item `p` and a WHERE clause over it.
 pub(super) struct RuleScan {
@@ -20,13 +21,25 @@ pub(super) struct RuleScan {
     pub(super) where_clause: String,
 }
 
+/// The rules matching a disjunct of a matcher for each key, a value of one request field: FROM
+/// item `p` joined with the keys, FROM item `keys(key)`, the field being a parameter.
+pub(super) struct KeyedRuleScan {
+    /// `, <closure> c1 ..`: the closures it joins.
+    pub(super) joins: String,
+    pub(super) where_clause: String,
+    /// Whether it reads the key; otherwise it matches the same rules for every key.
+    pub(super) reads_key: bool,
+}
+
 /// One of the conditions that a term of a matcher is the OR of, as SQL over rule row `p`.
-struct Arm {
+struct Arm<'expr> {
     sql: String,
     /// What it asks of a rule whatever the row of the enclosing query: the part of it that reads
     /// no correlated request field, if any.
     row_independent: Option<String>,
     comparison: Option<Comparison>,
+    /// The role call of a linked comparison.
+    role_call: Option<(&'expr FnCallExpr, Key<'g'>)>,
 }
 
 /// What an arm asks of request field `request` and rule field `rule`, if that is all it asks.
@@ -66,6 +79,7 @@ impl Bound<'_> {
                         sql: rows.where_clause,
                         row_independent: None,
                         comparison: None,
+                        role_call: None,
                     };
                     Ok::<_, Error>((
                         Some(format!(", {from}", from = rows.from_clause)),
@@ -119,7 +133,7 @@ impl Bound<'_> {
 
     /// The arms of matcher term `e`: the terms of an `||` and the two cases of a keyMatch, if `e`
     /// reads a `correlated` request field; otherwise `e` itself.
-    fn arms(&self, e: &Expr, correlated: FieldSet) -> Result<Vec<Arm>, Error> {
+    fn arms<'expr>(&self, e: &'expr Expr, correlated: FieldSet) -> Result<Vec<Arm<'expr>>, Error> {
         let reads_correlated = |e: &Expr| correlated.iter().any(|i| self.reads(e, i));
         match e {
             Expr::Or(terms, _) if reads_correlated(e) && self.any_of(terms).is_none() => {
@@ -143,18 +157,21 @@ impl Bound<'_> {
                         sql: format!("({exact})"),
                         row_independent: None,
                         comparison: self.equal_fields(key, pattern),
+                        role_call: None,
                     },
                     Arm {
                         sql: format!("({has_wildcard} and {prefixed})"),
                         row_independent: (!reads_correlated(pattern)).then_some(has_wildcard),
                         comparison: None,
+                        role_call: None,
                     },
                 ])
             }
             _ => {
                 let sql = e.deparse(self)?.into_bool()?;
                 let row_independent = (!reads_correlated(e)).then(|| sql.clone());
-                let comparison = match (self.role_join(e), equality(e)) {
+                let role_join = self.role_join(e);
+                let comparison = match (role_join, equality(e)) {
                     (Some((_, _, request, rule)), _) => Some(Comparison::Linked { request, rule }),
                     (None, Some((left, right))) => self.equal_fields(left, right),
                     (None, None) => None,
@@ -163,9 +180,87 @@ impl Bound<'_> {
                     sql,
                     row_independent,
                     comparison,
+                    role_call: role_join.map(|(call, g, ..)| (call, g)),
                 }])
             }
         }
+    }
+
+    /// The scans whose union is the rules matching `root` for each key, a value of request field
+    /// `field`, each a join that an index or a hash serves: an arm reading the field equates it
+    /// with a rule field, links the two through a closure, or matches a pattern's prefix. None
+    /// if an arm reads it otherwise, or if there are more than MAX_DISJUNCTS scans.
+    pub(super) fn keyed_rule_scans(
+        &self,
+        root: &Expr,
+        field: usize,
+    ) -> Result<Option<Vec<KeyedRuleScan>>, Error> {
+        let mut aliases = (1..).map(|n| format!("c{n}"));
+        let terms: Option<Vec<Vec<KeyedRuleScan>>> = conjuncts(root)
+            .map(|term| {
+                let arms = self.arms(term, FieldSet::from_iter([field]))?;
+                let scans: Option<Vec<_>> = arms
+                    .iter()
+                    .map(|arm| self.keyed_arm_scans(arm, field, &mut aliases))
+                    .try_collect()?;
+                Ok::<_, Error>(scans.map(|scans| scans.into_iter().flatten().collect_vec()))
+            })
+            .try_collect()?;
+        let scans =
+            terms.filter(|terms| terms.iter().map(Vec::len).product::<usize>() <= MAX_DISJUNCTS);
+        Ok(scans.map(|terms| {
+            terms
+                .iter()
+                .multi_cartesian_product()
+                .map(|disjunct| KeyedRuleScan {
+                    joins: disjunct.iter().map(|scan| &scan.joins).join(""),
+                    where_clause: disjunct.iter().map(|scan| &scan.where_clause).join(" and "),
+                    reads_key: disjunct.iter().any(|scan| scan.reads_key),
+                })
+                .collect()
+        }))
+    }
+
+    /// The scans of `arm`, of a term alone, for the keys of request field `field`; None if it
+    /// reads the field in a way no join serves.
+    fn keyed_arm_scans(
+        &self,
+        arm: &Arm,
+        field: usize,
+        aliases: &mut impl Iterator<Item = String>,
+    ) -> Result<Option<Vec<KeyedRuleScan>>, Error> {
+        let scan = |joins: String, where_clause: String, reads_key| KeyedRuleScan {
+            joins,
+            where_clause,
+            reads_key,
+        };
+        let scans = match (arm.comparison, &arm.row_independent, arm.role_call) {
+            (_, Some(row_independent), _) if *row_independent == arm.sql => {
+                vec![scan(String::new(), arm.sql.clone(), false)]
+            }
+            (Some(Comparison::Equal { request, .. }), ..) if request == field => {
+                vec![scan(String::new(), arm.sql.clone(), true)]
+            }
+            (Some(Comparison::Linked { request, rule }), _, Some((call, g)))
+                if request == field && !self.model.is_deep(g) =>
+            {
+                let alias = aliases.next().expect("endless aliases");
+                let rows = self.closure_rows(call, g, &alias, None)?;
+                let through_closure = scan(
+                    format!(", {from}", from = rows.from_clause),
+                    rows.where_clause,
+                    true,
+                );
+                // Equal fields are linked, whether or not the closure holds their reflexive row.
+                let request = Operand::R(request).deparse(self)?.sql;
+                let itself = scan(String::new(), format!("(p.v{rule} = {request})"), true);
+                vec![through_closure, itself]
+            }
+            // keyMatch's pattern with `*`, which asks for it whatever the key.
+            (None, Some(_), _) => vec![scan(String::new(), arm.sql.clone(), true)],
+            _ => return Ok(None),
+        };
+        Ok(Some(scans))
     }
 
     /// The comparison of `left == right` when one is a request field and the other a rule field.
@@ -181,7 +276,7 @@ impl Bound<'_> {
 
 /// `arms` of an OR without those another arm implies: fields that are equal are linked, and an
 /// OR with both would keep the rule field off its index.
-fn without_implied(arms: Vec<Arm>) -> Vec<Arm> {
+fn without_implied(arms: Vec<Arm<'_>>) -> Vec<Arm<'_>> {
     let linked = arms
         .iter()
         .filter_map(|arm| match arm.comparison {
@@ -206,7 +301,7 @@ fn or_of(arms: &[Arm]) -> String {
 }
 
 /// `arms` with those that only read the row as one arm, their OR.
-fn or_row_dependent(arms: Vec<Arm>) -> Vec<Arm> {
+fn or_row_dependent(arms: Vec<Arm<'_>>) -> Vec<Arm<'_>> {
     let (row_dependent, others): (Vec<_>, Vec<_>) = arms
         .into_iter()
         .partition(|arm| arm.row_independent.is_none());
@@ -214,6 +309,7 @@ fn or_row_dependent(arms: Vec<Arm>) -> Vec<Arm> {
         sql: or_of(&row_dependent),
         row_independent: None,
         comparison: None,
+        role_call: None,
     });
     or.into_iter().chain(others).collect()
 }

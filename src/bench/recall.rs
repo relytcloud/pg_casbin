@@ -8,8 +8,9 @@
 //! documents each and 1000 other tenants.
 //!
 //! `scan` ranks by an expression no index orders, as an exact vector search does, `bm25` by a
-//! ParadeDB (pg_search) BM25 score, `check` decides requests without a table to filter, and
-//! `plan` plans the `scan` statement without running it.
+//! ParadeDB (pg_search) BM25 score, `check` decides requests without a table to filter,
+//! `plan` plans the `scan` statement without running it, and `count` counts every chunk a user
+//! may read.
 
 use pgrx::prelude::*;
 
@@ -176,6 +177,16 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == "*") && (p2.sub == "*" || g(r2.sub,
 
         fn recall_scan_boundary(b) {
             scan(b, "boundary");
+        }
+
+        /// Every chunk of the dataset checked, for a user with too many grants to list.
+        fn recall_count_few1k(b) {
+            chunks();
+            let query = format!(
+                "select count(*) from chunk where dataset = 'd1' and {checks}",
+                checks = chunk_checks("few1k")
+            );
+            run(b, &query, 1);
         }
 
         /// Planning alone.

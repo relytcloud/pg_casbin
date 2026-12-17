@@ -337,6 +337,139 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         assert!(!rewritten.contains("WITH rows("), "{rewritten}");
     }
 
+    /// Decided by joins for the distinct keys of all its rows, a query returns the rows the
+    /// function call allows: through every arm of the matcher, by priority, for NULL keys and
+    /// without rules, whether the keys are many or few.
+    #[pg_test]
+    fn enforce_unnests_as_the_function_decides() {
+        const ARMS: &str = "
+[request_definition]
+r = sub, obj, act, parent
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = (g(r.sub, p.sub) || r.sub == \"root\") && (r.act == p.act || r.sub == \"root\") && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj) || (r.parent != \"\" && g2(r.parent, p.obj)) || r.sub == \"root\")
+";
+        const EQUAL: &str = "
+[request_definition]
+r = sub, obj, act, parent
+[policy_definition]
+p = sub, obj, act, eft, priority
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+";
+        const USERS: [&str; 6] = ["alice", "bob", "carol", "dave", "eve", "root"];
+        setup("arms", ARMS, "");
+        setup("equal", EQUAL, "");
+        Spi::run(
+            "create table un_docs as
+               select g as id, case when g % 9 > 0 then g::text end as key, g * 7 % 11 as rank
+               from generate_series(1, 60) g;
+             analyze un_docs;",
+        )
+        .unwrap();
+        let queries = |user: &str, model: &str| {
+            let check = |act: &str| {
+                format!(
+                    "pgcasbin.enforce(array['{user}', 'doc:' || d.key, '{act}', 'folder:9'], {model})"
+                )
+            };
+            let (read, list) = (check("read"), check("list"));
+            [
+                format!("select count(*)::text from un_docs d where {read}"),
+                format!("select count(*)::text from un_docs d where {read} and {list}"),
+                format!("select d.id::text from un_docs d where {read} order by d.id"),
+                format!(
+                    "select d.id::text from un_docs d where d.id <= 2 and {read} order by d.id"
+                ),
+                format!("select count(*)::text from (select from un_docs d where {read}) allowed"),
+                format!(
+                    "select d.rank || ':' || count(*) from un_docs d where {read} \
+                     group by d.rank having count(*) > 1 order by d.rank"
+                ),
+                format!(
+                    "select d.id::text from un_docs d where {read} and {list} \
+                     order by d.rank, d.id limit 5"
+                ),
+            ]
+        };
+        let agree = |model: &str| {
+            let (inlined, called) = (format!("'{model}'"), format!("'{model}' || ''"));
+            for user in USERS {
+                for (query, called) in queries(user, &inlined).iter().zip(queries(user, &called)) {
+                    assert_eq!(texts(query), texts(&called), "{user}: {query}");
+                }
+                let top_k = &queries(user, &inlined)[6];
+                let post_filtered = crate::enforce::post_filtered_sql(top_k);
+                assert_eq!(texts(&post_filtered), texts(top_k), "{user}");
+            }
+            Spi::run(&format!(
+                "prepare un_count(text) as select count(*)::text from un_docs d \
+                   where pgcasbin.enforce(array[$1, 'doc:' || d.key, 'read', 'folder:9'], {inlined});
+                 set local plan_cache_mode = force_generic_plan;"
+            ))
+            .unwrap();
+            for user in USERS {
+                assert_eq!(
+                    texts(&format!("execute un_count('{user}')")),
+                    texts(&queries(user, &called)[0]),
+                    "{user}"
+                );
+            }
+            Spi::run("deallocate un_count; reset plan_cache_mode;").unwrap();
+        };
+        let agree_for_many_and_few_keys = || {
+            for limit in ["0", "2", "1000"] {
+                Spi::run(&format!("set local pgcasbin.candidate_limit = {limit}")).unwrap();
+                agree("arms");
+                agree("equal");
+            }
+            Spi::run("reset pgcasbin.candidate_limit").unwrap();
+        };
+        // Without rules the matcher sees an empty rule, which allows root alone.
+        agree_for_many_and_few_keys();
+        assert_eq!(texts(&queries("root", "'arms'")[0]), ["54"]);
+        let policy = "p, owner, doc:*, read, allow, 9\np, reader, folder:1, read, allow, 5\n\
+             p, reader, doc:7, read, allow, 5\np, reader, doc:8, read, deny, 1\n\
+             p, bob, doc:11, read, deny, 1\np, bob, folder:2, read, deny, 2\n\
+             p, bob, doc:12, read, deny, 9\np, bob, doc:13, read, allow, 8\n\
+             p, carol, doc:1*, read, allow, 5\np, carol, doc:15, read, deny, 5\n\
+             p, eve, area:1, read, allow, 3\np, eve, doc:5, read, deny, 1\n\
+             p, eve, doc:6, read, deny, 7\np, eve, folder:3, read, deny, 2\n\
+             p, everyone, *, list, allow, 5\np, everyone, folder:3, list, deny, 1";
+        load("equal", policy);
+        load(
+            "arms",
+            &format!(
+                "{policy}\ng, alice, reader\ng, bob, owner\ng, bob, reader\n\
+                 g, alice, everyone\ng, bob, everyone\ng, carol, everyone\ng, eve, everyone\n\
+                 g2, folder:9, area:1"
+            ),
+        );
+        Spi::run(
+            "insert into pgcasbin.rule_arms__g2 (member, role)
+               select 'doc:' || id, 'folder:' || id % 4 from un_docs",
+        )
+        .unwrap();
+        agree_for_many_and_few_keys();
+        assert_eq!(texts(&queries("bob", "'arms'")[0]), ["39"]);
+        assert_eq!(texts(&queries("bob", "'equal'")[0]), ["1"]);
+        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
+        for model in ["'arms'", "'equal'"] {
+            for query in &queries("bob", model)[..3] {
+                let plan = texts(&format!("explain (costs off) {query}")).join("\n");
+                assert!(plan.contains("CTE keys"), "{plan}");
+            }
+        }
+    }
+
     /// A domain no rule names matches none, also when a role call reads it, so domains are
     /// decided by their default decision as the function call decides them.
     #[pg_test]
