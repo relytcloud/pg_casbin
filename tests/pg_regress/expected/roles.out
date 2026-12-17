@@ -83,11 +83,55 @@ ERROR:  permission denied for function drop_model
 reset role;
 grant pgcasbin_admin to casbin_regress_app;
 set role casbin_regress_app;
+-- pgcasbin_admin owns the rule tables: its members alter them as their own.
+alter table pgcasbin.rule_roles__p add column writer text;
+create index rule_roles__p_writer on pgcasbin.rule_roles__p (lower(writer)) where writer <> '';
+insert into pgcasbin.rule_roles__p (sub, obj, act, writer) values ('reader', 'data', 'read', 'App');
+select pgcasbin.enforce(array['alice', 'data', 'read'], 'roles');
+ enforce 
+---------
+ t
+(1 row)
+
+-- pgcasbin_owner owns what only pg_casbin writes.
+update pgcasbin.model set conf = '' where name = 'roles';
+ERROR:  permission denied for table model
+delete from pgcasbin._role_closure_roles__g;
+ERROR:  permission denied for table _role_closure_roles__g
+create index on pgcasbin._role_closure_roles__g (depth);
+ERROR:  must be owner of table _role_closure_roles__g
+reset role;
+select c.relname, c.relowner::regrole as owner
+from pg_class c
+where c.relnamespace = 'pgcasbin'::regnamespace and c.relkind in ('r', 'v')
+  and (c.relname like '%roles%' or c.relname in ('model', 'rule')) order by 1;
+        relname         |     owner      
+------------------------+----------------
+ _role_closure_roles__g | pgcasbin_owner
+ _role_node_roles__g    | pgcasbin_owner
+ model                  | pgcasbin_owner
+ rule                   | pgcasbin_owner
+ rule_roles             | pgcasbin_owner
+ rule_roles__g          | pgcasbin_admin
+ rule_roles__p          | pgcasbin_admin
+(7 rows)
+
+set role casbin_regress_app;
+-- refresh_model keeps what users added.
 select pgcasbin.refresh_model('roles');
  refresh_model 
 ---------------
  
 (1 row)
+
+select indexrelid::regclass from pg_index
+where indrelid = 'pgcasbin.rule_roles__p'::regclass and not indisprimary order by 1::text;
+           indexrelid           
+--------------------------------
+ pgcasbin.rule_roles__p_writer
+ pgcasbin.rule_roles__p_casbin1
+ pgcasbin.rule_roles__p_casbin2
+(3 rows)
 
 select pgcasbin.drop_model('roles');
  drop_model 
@@ -130,8 +174,9 @@ from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.
 where r.rolname like 'pgcasbin\_%' and m.rolname like 'pgcasbin\_%' order by 1;
       role       |     member      
 -----------------+-----------------
+ pgcasbin_admin  | pgcasbin_owner
  pgcasbin_reader | pgcasbin_writer
  pgcasbin_writer | pgcasbin_admin
-(2 rows)
+(3 rows)
 
 drop role casbin_regress_app;

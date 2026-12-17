@@ -147,8 +147,8 @@ pub fn relation_oid(qualified: &str) -> pg_sys::Oid {
     oid
 }
 
-/// Runs `f` as the extension owner with a fixed search_path, so callers need no
-/// privileges on pgcasbin tables and cannot redirect name resolution.
+/// Runs `f` as the owner of pgcasbin.model, role pgcasbin_owner, with a fixed search_path, so
+/// callers need no privileges on pgcasbin tables and cannot redirect name resolution.
 pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
     let (_, owner) = crate::model::model_relid_and_owner();
     unsafe {
@@ -176,7 +176,7 @@ pub fn privileged<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// pgrx's `Spi` connections, run as the extension owner; see `privileged`.
+/// pgrx's `Spi` connections, run as role pgcasbin_owner; see `privileged`.
 pub struct Spi;
 
 impl Spi {

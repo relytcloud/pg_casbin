@@ -1,7 +1,7 @@
 //! Casbin models as pg_casbin supports them: read from casbin-rs's [`casbin::DefaultModel`],
 //! compiled to SQL over per-model rule tables and the tables derived from them (see [`crate::ddl`],
 //! [`crate::roles`] and [`crate::matcher`]), and managed by pgcasbin.create_model/drop_model, which
-//! run as the extension owner for role pgcasbin_admin.
+//! run as role pgcasbin_owner for role pgcasbin_admin.
 
 mod cache;
 mod directives;

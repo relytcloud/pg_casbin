@@ -16,8 +16,10 @@ revoke execute on function
 
 -- Roles to grant to users, each a member of the one before: pgcasbin_reader reads every model's
 -- rules and derived tables, pgcasbin_writer writes the rule tables, and pgcasbin_admin manages
--- models, which grants their tables to the other two. Roles are shared by the databases of a
--- cluster, so they may exist already and DROP EXTENSION leaves them.
+-- models and owns their rule tables, as their creator would. pgcasbin_owner is not for users:
+-- pg_casbin works as it, and it owns what only pg_casbin writes, the catalog and the derived
+-- tables. Roles are shared by the databases of a cluster, so they may exist already and DROP
+-- EXTENSION leaves them.
 do $$
 begin
   if pg_catalog.to_regrole('pgcasbin_reader') is null then
@@ -29,8 +31,14 @@ begin
   if pg_catalog.to_regrole('pgcasbin_admin') is null then
     create role pgcasbin_admin nologin in role pgcasbin_writer;
   end if;
+  if pg_catalog.to_regrole('pgcasbin_owner') is null then
+    create role pgcasbin_owner nologin in role pgcasbin_admin;
+  end if;
 end
 $$;
+alter table @extschema@.model owner to pgcasbin_owner;
+-- Creating an index needs CREATE on the schema of its table.
+grant create on schema @extschema@ to pgcasbin_admin;
 grant execute on function
   @extschema@.create_model(text, text, int, text), @extschema@.drop_model(text),
   @extschema@.refresh_model(text)
@@ -43,7 +51,7 @@ comment on function @extschema@.guide(text) is
 'guide(name => ''usage''): returns a pg_casbin guide (markdown) for the installed version; guides() lists them. Per-function details are these comments: \df+ pgcasbin.*';
 
 comment on function @extschema@.create_model(text, text, int, text) is
-'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores, and creates its rule tables pgcasbin.rule_<model>__<ptype>, with a column per field and the column definitions of a #[pg_casbin.extra_columns] comment line after the definition (after a role definition, a #[pg_casbin.constraints] tree line makes its links a tree, and a #[pg_casbin.hints] line gives hints: leafy, most of its nodes are never roles, so that its closure keeps rows of roles only; deep, for a tree, keeping a path per node in place of closure rows), and view pgcasbin.rule_<model>. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Grants the tables to roles pgcasbin_reader (SELECT) and pgcasbin_writer (writes of rule tables). Needs role pgcasbin_admin.';
+'create_model(conf, model => ''default'', max_hierarchy_level => 10, role_domain_wildcard => NULL): registers a Casbin model (.conf text) under a name of up to 32 lowercase letters, digits and single underscores, and creates its rule tables pgcasbin.rule_<model>__<ptype>, with a column per field and the column definitions of a #[pg_casbin.extra_columns] comment line after the definition (after a role definition, a #[pg_casbin.constraints] tree line makes its links a tree, and a #[pg_casbin.hints] line gives hints: leafy, most of its nodes are never roles, so that its closure keeps rows of roles only; deep, for a tree, keeping a path per node in place of closure rows), and view pgcasbin.rule_<model>. Raises an error naming any unsupported feature. max_hierarchy_level: role links followed at most. role_domain_wildcard: role links in this domain apply in every domain. Role pgcasbin_admin owns the rule tables, so its members add indexes, columns and constraints to them as to their own tables; roles pgcasbin_reader (SELECT) and pgcasbin_writer (writes of rule tables) are granted the tables. Needs role pgcasbin_admin.';
 comment on function @extschema@.drop_model(text) is
 'drop_model(model): drops a model with its rule tables and view. Re-create a model to change it. Needs role pgcasbin_admin.';
 comment on function @extschema@.refresh_model(text) is

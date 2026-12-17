@@ -61,7 +61,7 @@ impl Model {
     }
 
     /// Creates the model's rule tables, their change triggers, its adapter view and materialized
-    /// tables.
+    /// tables. The rule tables are pgcasbin_admin's; the others stay with their creator.
     pub fn create_stmt_iter(&self) -> impl Iterator<Item = String> {
         gen move {
             for ptype in self.ptypes() {
@@ -93,6 +93,7 @@ impl Model {
                 for stmt in self.create_trigger_stmt_iter(ptype) {
                     yield stmt;
                 }
+                yield format!("ALTER TABLE {rule_table} OWNER TO pgcasbin_admin");
             }
             yield self.create_view_stmt();
         }
