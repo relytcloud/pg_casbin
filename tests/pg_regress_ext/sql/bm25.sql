@@ -139,6 +139,122 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['u5', item.id::text, 'read'], 
 order by pdb.score(id) desc, id
 limit 10;
 
-drop table item, allowed, u5;
-select pgcasbin.drop_model('docs');
+-- A scan computes pdb.score only when it is pg_search's own, and pg_search takes a scan only
+-- with quals it can evaluate, which leaves out much of an inlined check: a subquery deciding by
+-- priority, a NULL test or CASE over an expression, a qual reading no row. The plan as written
+-- then has no such scan, and the query is planned post-filtered: every alternative checks rows
+-- of the rest of the query, whose scan has the query's quals and those of candidates alone.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+r2 = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+p2 = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+e2 = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && keyMatch(r.obj, p.obj)
+m2 = (p2.sub == "*" || g(r2.sub, p2.sub)) && r2.act == p2.act && (keyMatch(r2.obj, p2.obj) || g2(r2.obj, p2.obj))
+$$, 'ranked');
+-- owner reads every folder, some reads 30 named ones, and a boundary denies both folder 3.
+insert into pgcasbin.rule_ranked__p (sub, obj, act, eft, priority)
+  select 'owners', 'folder:*', 'read', 'allow', '9' union all
+  select 'some', 'folder:' || f, 'read', 'allow', '5' from generate_series(1, 30) f;
+insert into pgcasbin.rule_ranked__p2 (sub, obj, act, eft, priority)
+  select '*', '*', 'read', 'allow', '99' union all
+  select 'boundary', 'folder:3', 'read', 'deny', '1';
+insert into pgcasbin.rule_ranked__g (member, role)
+  values ('owner', 'owners'), ('owner', 'boundary'), ('some', 'boundary');
+analyze pgcasbin.rule_ranked__p, pgcasbin.rule_ranked__p2;
+
+-- The rows of `checked`, a search with checks returning id and score, and whether each has the
+-- score the search alone gives it.
+create function scored(checked text) returns table (results bigint, scores_intact boolean)
+language plpgsql set paradedb.planner_warnings = off as $$
+begin
+  return query execute format(
+    'select count(*), coalesce(bool_and(c.s is not distinct from a.s and c.s is not null), true)
+     from (%s) c left join (select id, pdb.score(id) as s from item where body ||| ''w7 w8'') a
+       using (id)', checked);
+end $$;
+-- Whether pg_search scans item wherever `statement` reads it, filtering by no subquery.
+create function scans_are_own(statement text) returns boolean language plpgsql as $$
+declare plan jsonb;
+begin
+  execute 'explain (format json, costs off) ' || statement into plan;
+  return exists (select from jsonb_path_query(plan, '$.** ? (@."Node Type" == "Custom Scan")'))
+    and not exists (select from jsonb_path_query(plan,
+      '$.** ? (@."Node Type" == "Custom Scan" && @.Filter like_regex "SubPlan")'))
+    and not exists (select from jsonb_path_query(plan,
+      '$.** ? (@."Index Name" == "item_bm25_idx")'));
+end $$;
+
+-- Two checks decided by priority on a prefixed key, ranked by score: the best matches, all
+-- matches, and with the rules read per row (pgcasbin.candidate_limit = 0).
+create view ranked_searches as
+select u.sub, s.shape, format(
+  'select id, pdb.score(id) as s from item where body ||| ''w7 w8''
+     and pgcasbin.enforce(array[%1$L, ''folder:'' || item.folder, ''read''], ''ranked'')
+     and pgcasbin.enforce(array[%1$L, ''folder:'' || item.folder, ''read''], ''ranked'', ''2'')%2$s',
+  u.sub, s.tail) as search
+from (values ('owner'), ('some'), ('nobody')) u(sub),
+  (values ('top 20', ' order by s desc, id limit 20'), ('all', '')) s(shape, tail);
+select sub, shape, (scored(search)).*, scans_are_own(search)
+from ranked_searches order by sub, shape;
+set pgcasbin.candidate_limit = 0;
+select sub, shape, (scored(search)).*, scans_are_own(search)
+from ranked_searches order by sub, shape;
+reset pgcasbin.candidate_limit;
+
+-- Other quals of a check that pg_search does not take: the NULL test of a key that is an
+-- expression, the CASE guarding a request not written as ARRAY[..], a request reading no row,
+-- and, where a rule matches in either of two ways, an OR of subqueries.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))
+$$, 'either');
+insert into pgcasbin.rule_either__p (sub, obj, act)
+  values ('owner', 'folder:1*', 'read'), ('owner', 'odd', 'read');
+insert into pgcasbin.rule_either__g2 (member, role)
+  select 'folder:' || f, 'odd' from generate_series(1, 99, 2) f;
+select q.shape, (scored(q.search)).*, scans_are_own(q.search)
+from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 0), ''read''], ''ranked'''),
+    ('request expression', 'array_append(array[''owner'', ''folder:'' || item.folder], ''read''), ''ranked'''),
+    ('constant request', 'array[''owner'', ''folder:1'', ''read''], ''ranked'''),
+    ('either way', 'array[''owner'', ''folder:'' || item.folder, ''read''], ''either''')) c(shape, request),
+  lateral (select c.shape, format(
+    'select id, pdb.score(id) as s from item where body ||| ''w7 w8'' and pgcasbin.enforce(%s)
+     order by s desc, id limit 20', c.request) as search) q
+order by q.shape;
+
+-- A generic plan tests that the parameter is not NULL, a qual reading no row.
+set plan_cache_mode = force_generic_plan;
+prepare ranked(text) as
+select id, pdb.score(id) as s from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 'read'], 'ranked')
+  and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 'read'], 'ranked', '2')
+order by s desc, id limit 20;
+create temp table generic as execute ranked('some');
+select (scored('select * from generic')).*, scans_are_own($$execute ranked('some')$$);
+deallocate ranked;
+reset plan_cache_mode;
+
+drop view ranked_searches;
+drop function scored(text), scans_are_own(text);
+drop table item, allowed, u5, generic;
+select pgcasbin.drop_model(name) from (values ('docs'), ('ranked'), ('either')) m(name);
 drop extension pg_search, vector;

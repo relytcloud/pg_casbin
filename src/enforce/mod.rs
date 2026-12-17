@@ -13,6 +13,10 @@
 //! - A query whose best form only the executor can tell is replaced by its `alternatives`, each
 //!   under a gating qual, as a choose-plan operator would: one starting from candidates counted
 //!   when it runs, and for a top-k, post-filtering of its best rows.
+//! - A query is planned with its checks as quals first. If that plan sorts all rows for a top-k,
+//!   it is planned post-filtered as well, and the better plan runs. A query returning values of
+//!   an extension's scan, such as a BM25 score, is post-filtered from the start, which keeps the
+//!   checks out of that scan.
 
 mod alternatives;
 mod candidates;
@@ -24,7 +28,7 @@ use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
 use crate::model::{Context, Model, Prepared};
 use crate::pg::{any_node, is_node};
-use alternatives::QualSite;
+use alternatives::{PostFiltered, QualSite, WhereChecks};
 use candidates::PlanTime;
 use inline::Check;
 use itertools::Itertools;
@@ -138,25 +142,28 @@ unsafe extern "C-unwind" fn planner_hook(
         return plan(parse);
     }
     let plan_time = PlanTime::new(bound_params);
-    let rewrite = |parse, post_filter| {
-        let rewritten = rewrite_query(parse, &[], true, post_filter, &plan_time);
-        if rewritten && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
+    let rewrite = |parse, post_filtered| {
+        let rewritten = rewrite_query(parse, &[], true, post_filtered, &plan_time);
+        if rewritten.calls && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
             let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
             debug1!(
                 "{EXTSCHEMA} rewrote the query as:\n{sql}",
                 sql = sql.to_string_lossy()
             );
         }
-        plan(parse)
+        (plan(parse), rewritten)
     };
     let as_written = alternatives::post_filter_enabled()
         .then(|| pg_sys::copyObjectImpl(parse.cast()).cast::<pg_sys::Query>());
-    let planned = rewrite(parse, false);
+    let (planned, rewritten) = rewrite(parse, PostFiltered::None);
     match as_written {
-        Some(as_written) if alternatives::sorts_all_for_limit((*planned).planTree) => {
+        Some(as_written)
+            if rewritten.rounds_left_out
+                && alternatives::sorts_all_for_limit((*planned).planTree) =>
+        {
             // Post-filtering a top-k is worth planning for when it costs less than the query
             // without it, which the plan with it also holds.
-            let post_filtered = rewrite(as_written, true);
+            let (post_filtered, _) = rewrite(as_written, PostFiltered::Rounds);
             let cost = |planned: *mut pg_sys::PlannedStmt| {
                 let plan = (*planned).planTree;
                 (*plan).total_cost + alternatives::uncharged_filter_cost(plan)
@@ -168,6 +175,19 @@ unsafe extern "C-unwind" fn planner_hook(
             }
         }
         _ => planned,
+    }
+}
+
+/// `sql`, a query, as it is rewritten with every alternative post-filtered.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn post_filtered_sql(sql: &str) -> String {
+    unsafe {
+        let query = inline::parse_query(sql, &[]);
+        let plan_time = PlanTime::new(null_mut());
+        rewrite_query(query, &[], true, PostFiltered::All, &plan_time);
+        CStr::from_ptr(pg_sys::pg_get_querydef(query, false))
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -217,24 +237,37 @@ struct Rewrite<'statement> {
     top_level: Vec<(*mut pg_sys::Node, QualSite)>,
     /// The FROM subqueries of this query.
     from_subqueries: Vec<*mut pg_sys::Node>,
-    /// Whether the alternatives of a top-k, in this query or its subqueries, include
-    /// post-filtering.
-    post_filter: bool,
+    /// Which alternatives of this query are post-filtered.
+    post_filtered: PostFiltered,
+    /// Which of its subqueries are, unless they return values of an extension's scan.
+    subquery_post_filtered: PostFiltered,
     plan_time: &'statement PlanTime,
     /// The checks that `top_level` calls were inlined as: where each is, and its expression.
     top_level_checks: Vec<(QualSite, *mut pg_sys::Node, Check)>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
-    /// Set when a call was replaced at this level or in its subqueries.
-    rewritten: bool,
+    rewritten: Rewritten,
+}
+
+/// What rewriting a query and its subqueries did.
+#[derive(Clone, Copy, Default)]
+struct Rewritten {
+    /// Whether a call was replaced.
+    calls: bool,
+    /// Whether a query whose checks could be post-filtered was left without it.
+    rounds_left_out: bool,
 }
 
 impl Rewrite<'_> {
-    /// Whether this query's alternatives include post-filtering: it checks the best rows of the
-    /// rest of the query, which has no top-level call and may read every row.
+    /// Whether this query's alternatives include post-filtering: it checks rows of the rest of
+    /// the query, which has no top-level call and may read every row.
     fn post_filters(&self) -> bool {
-        self.post_filter
-            && !self.top_level.is_empty()
+        self.post_filtered != PostFiltered::None && self.may_post_filter()
+    }
+
+    /// Whether this query's top-level calls are all in its WHERE.
+    fn may_post_filter(&self) -> bool {
+        !self.top_level.is_empty()
             && self
                 .top_level
                 .iter()
@@ -250,9 +283,9 @@ impl Rewrite<'_> {
         }
     }
 
-    /// The top-level checks of `query`'s WHERE as one qual of it, which post-filtering takes for
-    /// the check.
-    unsafe fn where_checks_as_one(&self, query: *mut pg_sys::Query) -> *mut pg_sys::Node {
+    /// The top-level checks of `query`'s WHERE, made one qual of it for post-filtering to take
+    /// out.
+    unsafe fn where_checks_as_one(&self, query: *mut pg_sys::Query) -> WhereChecks<'_> {
         let exprs = self
             .top_level_checks
             .iter()
@@ -264,21 +297,29 @@ impl Rewrite<'_> {
             .partition(|qual| exprs.contains(qual));
         let all = inline::make_and(checks);
         *quals = inline::make_and(rest.into_iter().chain([all]));
-        all
+        WhereChecks {
+            expr: all,
+            checks: self
+                .top_level_checks
+                .iter()
+                .map(|(_, _, check)| check)
+                .collect(),
+            post_filtered: self.post_filtered,
+        }
     }
 }
 
 /// Rewrites `query`, given the queries enclosing it (innermost last): each call becomes its
 /// check (see `inline::check`), and a query whose best form only the executor can tell becomes
 /// its alternatives (see `alternatives::replace`), if it is `replaceable`: the statement itself or
-/// a subquery in FROM. Returns whether it replaced a call.
+/// a subquery in FROM.
 unsafe fn rewrite_query(
     query: *mut pg_sys::Query,
     outer_queries: &[*mut pg_sys::Query],
     replaceable: bool,
-    post_filter: bool,
+    post_filtered: PostFiltered,
     plan_time: &PlanTime,
-) -> bool {
+) -> Rewritten {
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
     let top_level = if replaceable && alternatives::is_plain_select(query) {
         QualSite::all(query)
@@ -293,6 +334,12 @@ unsafe fn rewrite_query(
     } else {
         vec![]
     };
+    let own_post_filtered =
+        if !top_level.is_empty() && alternatives::returns_values_of_extension_scan(query) {
+            PostFiltered::All
+        } else {
+            post_filtered
+        };
     let from_subqueries = rtable
         .iter_ptr()
         .filter(|&rte| (*rte).rtekind == pg_sys::RTEKind::RTE_SUBQUERY)
@@ -302,12 +349,15 @@ unsafe fn rewrite_query(
         queries: outer_queries.iter().copied().chain([query]).collect(),
         top_level,
         from_subqueries,
-        post_filter,
+        post_filtered: own_post_filtered,
+        subquery_post_filtered: post_filtered,
         plan_time,
         top_level_checks: vec![],
         sublinks: false,
-        rewritten: false,
+        rewritten: Rewritten::default(),
     };
+    rewrite.rewritten.rounds_left_out =
+        own_post_filtered == PostFiltered::None && rewrite.may_post_filter();
     pg_sys::query_tree_mutator_impl(
         query,
         Some(mutate),
@@ -319,10 +369,10 @@ unsafe fn rewrite_query(
         .iter()
         .find(|(_, _, check)| rewrite.takes_alternatives(check))
     {
-        let post_filtered = rewrite
+        let where_checks = rewrite
             .post_filters()
             .then(|| rewrite.where_checks_as_one(query));
-        alternatives::replace(query, *site, *expr, check, post_filtered);
+        alternatives::replace(query, *site, *expr, check, where_checks);
     }
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
@@ -342,13 +392,15 @@ unsafe extern "C-unwind" fn mutate(
     let new = match n.type_ {
         NodeTag::T_Query => {
             let replaceable = rewrite.from_subqueries.contains(&node);
-            rewrite.rewritten |= rewrite_query(
+            let subquery = rewrite_query(
                 node.cast(),
                 &rewrite.queries,
                 replaceable,
-                rewrite.post_filter,
+                rewrite.subquery_post_filtered,
                 rewrite.plan_time,
             );
+            rewrite.rewritten.calls |= subquery.calls;
+            rewrite.rewritten.rounds_left_out |= subquery.rounds_left_out;
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node) => {
@@ -374,7 +426,7 @@ unsafe extern "C-unwind" fn mutate(
                     rewrite.top_level_checks.push((site, expr, check));
                 }
                 rewrite.sublinks = true;
-                rewrite.rewritten = true;
+                rewrite.rewritten.calls = true;
                 expr
             })
         }
