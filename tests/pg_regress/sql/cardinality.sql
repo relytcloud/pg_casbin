@@ -77,7 +77,16 @@ reset pgcasbin.candidate_limit;
 insert into pgcasbin.rule_card__p (sub, obj, act)
   values ('grace', 'n:7', 'read'), ('grace', 'n:9', 'read'), ('grace', 'n:x', 'read'),
          ('grace', '7', 'read'), ('grace', 'm:8', 'read');
-explain (costs off) select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+-- How the rules are listed depends on the database's collation, so only the lookup is shown.
+do $$
+declare line text;
+begin
+  for line in explain (costs off)
+    select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card')
+  loop
+    if line ~ 'numbered|Cond: \(id' then raise notice '%', line; end if;
+  end loop;
+end $$;
 select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
 prepare prefixed(text) as
   select id from numbered n where pgcasbin.enforce(array['grace', $1 || ':' || n.id::text, 'read'], 'card');

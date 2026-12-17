@@ -264,31 +264,20 @@ reset pgcasbin.candidate_limit;
 insert into pgcasbin.rule_card__p (sub, obj, act)
   values ('grace', 'n:7', 'read'), ('grace', 'n:9', 'read'), ('grace', 'n:x', 'read'),
          ('grace', '7', 'read'), ('grace', 'm:8', 'read');
-explain (costs off) select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
-                                                                    QUERY PLAN                                                                     
----------------------------------------------------------------------------------------------------------------------------------------------------
- Bitmap Heap Scan on numbered n
-   Recheck Cond: (id = ANY ((InitPlan 2).col1))
-   InitPlan 2
-     ->  Subquery Scan on valid
-           Filter: ((valid.key)::text = valid.v)
-           ->  Result
-                 InitPlan 1
-                   ->  Append
-                         ->  Result
-                         ->  Seq Scan on _role_closure_card__g c
-                               Filter: (member = 'grace'::text)
-                 ->  Append
-                       ->  Index Only Scan using rule_card__p_casbin1 on rule_card__p
-                             Index Cond: ((obj >= 'n:'::text) AND (obj < 'n;'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (act = 'read'::text))
-                             Filter: (starts_with(obj, 'n:'::text) AND pg_input_is_valid(substr(obj, 3), 'integer'::text))
-                       ->  Subquery Scan on "*SELECT* 2"
-                             ->  Result
-                                   One-Time Filter: false
-   ->  Bitmap Index Scan on numbered_pkey
-         Index Cond: (id = ANY ((InitPlan 2).col1))
-(20 rows)
-
+-- How the rules are listed depends on the database's collation, so only the lookup is shown.
+do $$
+declare line text;
+begin
+  for line in explain (costs off)
+    select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card')
+  loop
+    if line ~ 'numbered|Cond: \(id' then raise notice '%', line; end if;
+  end loop;
+end $$;
+NOTICE:  Bitmap Heap Scan on numbered n
+NOTICE:    Recheck Cond: (id = ANY ((InitPlan 2).col1))
+NOTICE:    ->  Bitmap Index Scan on numbered_pkey
+NOTICE:          Index Cond: (id = ANY ((InitPlan 2).col1))
 select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
  id 
 ----
