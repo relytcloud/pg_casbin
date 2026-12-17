@@ -16,6 +16,8 @@
 
 mod alternatives;
 mod candidates;
+mod exceptions;
+pub(crate) use exceptions::Kept;
 mod inline;
 mod wrappers;
 
@@ -164,7 +166,10 @@ unsafe extern "C-unwind" fn planner_hook(
             // Post-filtering a top-k is worth planning for when it costs less than the query
             // without it, which the plan with it also holds.
             let post_filtered = rewrite(as_written, true);
-            let cost = |planned: *mut pg_sys::PlannedStmt| (*(*planned).planTree).total_cost;
+            let cost = |planned: *mut pg_sys::PlannedStmt| {
+                let plan = (*planned).planTree;
+                (*plan).total_cost + alternatives::uncharged_filter_cost(plan)
+            };
             if cost(post_filtered) < 2.0 * cost(planned) {
                 post_filtered
             } else {
@@ -182,6 +187,7 @@ thread_local! {
 
 unsafe extern "C-unwind" fn on_syscache(_arg: pg_sys::Datum, _cacheid: c_int, _hashvalue: u32) {
     ENFORCE_OID.take();
+    exceptions::forget();
     wrappers::forget();
 }
 
@@ -227,6 +233,10 @@ struct Rewrite<'statement> {
     /// The top-level check that this query's alternatives are for: where it is, and what it was
     /// inlined as.
     with_alternatives: Option<(QualSite, *mut pg_sys::Node, Check)>,
+    /// The top-level checks of this query's WHERE, as inlined, with the NULL tests of each.
+    where_checks: Vec<(*mut pg_sys::Node, Vec<*mut pg_sys::Node>)>,
+    /// Set when a top-level check lists its candidates, which then bound the rows it reads.
+    listed: bool,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
     /// Set when a call was replaced at this level or in its subqueries.
@@ -235,9 +245,57 @@ struct Rewrite<'statement> {
 
 impl Rewrite<'_> {
     /// Whether this query's alternatives include post-filtering: it checks the best rows of the
-    /// rest of the query, which has no other call and may read every row.
+    /// rest of the query, which has no top-level call and may read every row.
     fn post_filters(&self) -> bool {
-        self.post_filter && matches!(self.top_level[..], [(_, QualSite::Where)])
+        self.post_filter
+            && !self.top_level.is_empty()
+            && self
+                .top_level
+                .iter()
+                .all(|&(_, site)| site == QualSite::Where)
+    }
+
+    fn is_where_check(&self, qual: *mut pg_sys::Node) -> bool {
+        self.where_checks.iter().any(|&(expr, _)| expr == qual)
+    }
+
+    /// The quals that `quals` is the AND of, not looking into the WHERE's checks.
+    unsafe fn conjuncts_around_checks(&self, quals: *mut pg_sys::Node) -> Vec<*mut pg_sys::Node> {
+        if !self.is_where_check(quals)
+            && is_node(quals, NodeTag::T_BoolExpr)
+            && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR
+        {
+            PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args)
+                .iter_ptr()
+                .flat_map(|arg| self.conjuncts_around_checks(arg))
+                .collect()
+        } else {
+            vec![quals]
+        }
+    }
+
+    /// The top-level checks of `query`'s WHERE as one qual of it, which post-filtering takes for
+    /// the check, with their NULL tests.
+    unsafe fn where_checks_as_one(
+        &self,
+        query: *mut pg_sys::Query,
+    ) -> (*mut pg_sys::Node, Vec<*mut pg_sys::Node>) {
+        let null_tests = self
+            .where_checks
+            .iter()
+            .flat_map(|(_, null_tests)| null_tests.iter().copied())
+            .collect();
+        if let [(expr, _)] = self.where_checks[..] {
+            return (expr, null_tests);
+        }
+        let quals = &raw mut (*(*query).jointree).quals;
+        let (checks, rest): (Vec<_>, Vec<_>) = self
+            .conjuncts_around_checks(*quals)
+            .into_iter()
+            .partition(|&qual| self.is_where_check(qual));
+        let all = inline::make_and(checks);
+        *quals = inline::make_and(rest.into_iter().chain([all]));
+        (all, null_tests)
     }
 }
 
@@ -278,6 +336,8 @@ unsafe fn rewrite_query(
         post_filter,
         plan_time,
         with_alternatives: None,
+        where_checks: vec![],
+        listed: false,
         sublinks: false,
         rewritten: false,
     };
@@ -288,7 +348,9 @@ unsafe fn rewrite_query(
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
     if let Some((site, expr, check)) = &rewrite.with_alternatives {
-        alternatives::replace(query, *site, *expr, check, rewrite.post_filters());
+        let post_filtered =
+            (rewrite.post_filters() && !rewrite.listed).then(|| rewrite.where_checks_as_one(query));
+        alternatives::replace(query, *site, *expr, check, post_filtered);
     }
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
@@ -318,11 +380,11 @@ unsafe extern "C-unwind" fn mutate(
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node) => {
-            let site = rewrite
+            let top_level_site = rewrite
                 .top_level
                 .iter()
-                .find_map(|&(call, site)| (call == node).then_some(site))
-                .filter(|_| rewrite.with_alternatives.is_none());
+                .find_map(|&(call, site)| (call == node).then_some(site));
+            let site = top_level_site.filter(|_| rewrite.with_alternatives.is_none());
             let check = inline::check(
                 node.cast(),
                 &rewrite.queries,
@@ -331,11 +393,18 @@ unsafe extern "C-unwind" fn mutate(
             );
             check.map(|check| {
                 let expr = check.to_expr();
+                if top_level_site == Some(QualSite::Where) {
+                    rewrite
+                        .where_checks
+                        .push((expr, check.null_tests().collect()));
+                }
                 // Candidates counted while planning leave nothing for the executor to tell.
                 let with_alternatives = match &check.candidates {
                     Some(candidates) => candidates.gating_qual.is_some(),
                     None => rewrite.post_filters(),
                 };
+                rewrite.listed |=
+                    top_level_site.is_some() && check.candidates.is_some() && !with_alternatives;
                 if let Some(site) = site.filter(|_| with_alternatives) {
                     rewrite.with_alternatives = Some((site, expr, check));
                 }

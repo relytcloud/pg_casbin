@@ -1,5 +1,5 @@
 ---
-version: 0.5.0
+version: 0.5.1
 brief: Loading many rules at once with COPY or one INSERT over arrays
 ---
 

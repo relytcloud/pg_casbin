@@ -7,7 +7,9 @@
 //! - An arm asking something of a rule whatever the row, as keyMatch does of a pattern with `*`,
 //!   scans the rules that have it, read once into an array.
 
-use super::{Bound, Deparse, Error, FieldSet, KeyMatch, MAX_DISJUNCTS, Sql, conjuncts};
+use super::{
+    Bound, Deparse, Error, FieldSet, KeyMatch, MAX_DISJUNCTS, Operand, Sql, conjuncts, equality,
+};
 use itertools::Itertools;
 use rhai::Expr;
 
@@ -23,6 +25,21 @@ struct Arm {
     /// What it asks of a rule whatever the row of the enclosing query: the part of it that reads
     /// no correlated request field, if any.
     row_independent: Option<String>,
+    comparison: Option<Comparison>,
+}
+
+/// What an arm asks of request field `request` and rule field `rule`, if that is all it asks.
+#[derive(Clone, Copy, PartialEq)]
+enum Comparison {
+    Equal {
+        request: usize,
+        rule: usize,
+    },
+    /// A role call, which also holds when they are equal.
+    Linked {
+        request: usize,
+        rule: usize,
+    },
 }
 
 impl Bound<'_> {
@@ -47,6 +64,7 @@ impl Bound<'_> {
                     let joined = Arm {
                         sql: rows.where_clause,
                         row_independent: None,
+                        comparison: None,
                     };
                     Ok::<_, Error>((
                         Some(format!(", {from}", from = rows.from_clause)),
@@ -103,11 +121,14 @@ impl Bound<'_> {
     fn arms(&self, e: &Expr, correlated: FieldSet) -> Result<Vec<Arm>, Error> {
         let reads_correlated = |e: &Expr| correlated.iter().any(|i| self.reads(e, i));
         match e {
-            Expr::Or(terms, _) if reads_correlated(e) && self.any_of(terms).is_none() => terms
-                .iter()
-                .map(|term| self.arms(term, correlated))
-                .flatten_ok()
-                .collect(),
+            Expr::Or(terms, _) if reads_correlated(e) && self.any_of(terms).is_none() => {
+                let arms: Vec<Arm> = terms
+                    .iter()
+                    .map(|term| self.arms(term, correlated))
+                    .flatten_ok()
+                    .try_collect()?;
+                Ok(without_implied(arms))
+            }
             Expr::FnCall(call, _)
                 if reads_correlated(e)
                     && call.name == "keyMatch"
@@ -129,23 +150,56 @@ impl Bound<'_> {
                     Arm {
                         sql: format!("({exact})"),
                         row_independent: None,
+                        comparison: self.equal_fields(&call.args[0], &call.args[1]),
                     },
                     Arm {
                         sql: format!("({has_wildcard} and {prefixed})"),
                         row_independent: (!reads_correlated(&call.args[1])).then_some(has_wildcard),
+                        comparison: None,
                     },
                 ])
             }
             _ => {
                 let sql = e.deparse(self)?.into_bool()?;
                 let row_independent = (!reads_correlated(e)).then(|| sql.clone());
+                let comparison = match (self.role_join(e), equality(e)) {
+                    (Some((_, _, request, rule)), _) => Some(Comparison::Linked { request, rule }),
+                    (None, Some((left, right))) => self.equal_fields(left, right),
+                    (None, None) => None,
+                };
                 Ok(vec![Arm {
                     sql,
                     row_independent,
+                    comparison,
                 }])
             }
         }
     }
+
+    /// The comparison of `left == right` when one is a request field and the other a rule field.
+    fn equal_fields(&self, left: &Expr, right: &Expr) -> Option<Comparison> {
+        match (self.resolve(left)?, self.resolve(right)?) {
+            (Operand::R(request), Operand::P(rule)) | (Operand::P(rule), Operand::R(request)) => {
+                Some(Comparison::Equal { request, rule })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `arms` of an OR without those another arm implies: fields that are equal are linked, and an
+/// OR with both would keep the rule field off its index.
+fn without_implied(arms: Vec<Arm>) -> Vec<Arm> {
+    let linked = arms
+        .iter()
+        .filter_map(|arm| match arm.comparison {
+            Some(Comparison::Linked { request, rule }) => Some(Comparison::Equal { request, rule }),
+            _ => None,
+        })
+        .collect_vec();
+    arms.into_iter()
+        .filter(|arm| !arm.comparison.is_some_and(|equal| linked.contains(&equal)))
+        .collect()
 }
 
 /// The OR of `arms`.
@@ -167,6 +221,7 @@ fn or_row_dependent(arms: Vec<Arm>) -> Vec<Arm> {
     let or = (!row_dependent.is_empty()).then(|| Arm {
         sql: or_of(&row_dependent),
         row_independent: None,
+        comparison: None,
     });
     or.into_iter().chain(others).collect()
 }

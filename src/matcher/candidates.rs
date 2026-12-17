@@ -20,9 +20,9 @@ pub struct CandidateQueries {
 
 /// A disjunct of a matcher's disjunctive normal form, as conditions on a rule row `p`.
 #[derive(Clone, Default)]
-struct Disjunct {
+pub(super) struct Disjunct {
     /// The value it allows the listed field, if it names one; otherwise any.
-    value: Option<Value>,
+    pub(super) value: Option<Value>,
     terms: Vec<String>,
     /// Whether it may hold where the matcher does not.
     lossy: bool,
@@ -31,7 +31,7 @@ struct Disjunct {
 /// A value of the listed field: `sql` over `p` and the closure rows of `from_clause`, if any,
 /// which `where_clause` selects.
 #[derive(Clone)]
-struct Value {
+pub(super) struct Value {
     sql: String,
     from_clause: Option<String>,
     where_clause: Option<String>,
@@ -52,7 +52,7 @@ impl Bound<'_> {
     /// The disjunctive normal form of `e` for a rule row `p`: each disjunct names the values of
     /// request field `field` it allows, or allows any. Terms reading the field in other ways are
     /// taken as true, so a disjunct may be lossy. None if there are more than MAX_DISJUNCTS.
-    fn disjuncts(&self, e: &Expr, field: usize) -> Result<Option<Vec<Disjunct>>, Error> {
+    pub(super) fn disjuncts(&self, e: &Expr, field: usize) -> Result<Option<Vec<Disjunct>>, Error> {
         if !self.reads(e, field) {
             return Ok(Some(vec![Disjunct {
                 terms: vec![e.deparse(self)?.into_bool()?],
@@ -91,7 +91,7 @@ impl Bound<'_> {
     }
 
     /// `disjuncts` of an atom, a term that is no `&&` or `||`, reading request field `field`.
-    fn atom_disjuncts(&self, e: &Expr, field: usize) -> Result<Vec<Disjunct>, Error> {
+    pub(super) fn atom_disjuncts(&self, e: &Expr, field: usize) -> Result<Vec<Disjunct>, Error> {
         let listed =
             |sql: String, from_clause: Option<String>, where_clause: Option<String>| Disjunct {
                 value: Some(Value {
@@ -158,6 +158,44 @@ impl Bound<'_> {
     }
 }
 
+/// The AND of `terms`.
+fn where_clause(mut terms: impl Iterator<Item = impl std::fmt::Display>) -> String {
+    let conditions = terms.join(" and ");
+    if conditions.is_empty() {
+        "true".into()
+    } else {
+        conditions
+    }
+}
+
+/// `select v ..`: the values that `listed` disjuncts name, over the rules of FROM item `from` for
+/// which `condition` holds (`<condition> and `, or empty).
+pub(super) fn list_query(listed: &[Disjunct], from: &str, condition: &str) -> String {
+    // The list is read when it is short, or up to a limit to learn whether it is: closure
+    // rows are looked up per rule, which OFFSET 0 keeps the planner to, rather than joined.
+    listed
+        .iter()
+        .map(|a| {
+            let v = a.value.as_ref().expect("a listed disjunct");
+            match &v.from_clause {
+                Some(closure_rows) => format!(
+                    "select listed.v from {from} cross join lateral (select {value} as v \
+                     from {closure_rows} where {closure_conditions} offset 0) listed \
+                     where {condition}{conditions}",
+                    value = v.sql,
+                    closure_conditions = where_clause(v.where_clause.iter()),
+                    conditions = where_clause(a.terms.iter())
+                ),
+                None => format!(
+                    "select {value} from {from} where {condition}{conditions}",
+                    value = v.sql,
+                    conditions = where_clause(v.where_clause.iter().chain(&a.terms))
+                ),
+            }
+        })
+        .join(" union all ")
+}
+
 impl Model {
     /// The values of request field `field` that matcher `m` with `effect` may allow over the rules
     /// of policy definition `rules`, given the other request fields as $1..$n: a superset of those
@@ -191,37 +229,7 @@ impl Model {
             .position(|f| matches!(f, Field::Eft))
             .map_or_else(String::new, |eft| format!("p.v{eft} = 'allow' and "));
         let from = self.rules_from_item(rules);
-        fn where_clause(mut terms: impl Iterator<Item = impl std::fmt::Display>) -> String {
-            let conditions = terms.join(" and ");
-            if conditions.is_empty() {
-                "true".into()
-            } else {
-                conditions
-            }
-        }
-        // The list is read when it is short, or up to a limit to learn whether it is: closure
-        // rows are looked up per rule, which OFFSET 0 keeps the planner to, rather than joined.
-        let list_query = listed
-            .iter()
-            .map(|a| {
-                let v = a.value.as_ref().expect("a listed disjunct");
-                match &v.from_clause {
-                    Some(closure_rows) => format!(
-                        "select listed.v from {from} cross join lateral (select {value} as v \
-                         from {closure_rows} where {closure_conditions} offset 0) listed \
-                         where {allow_condition}{conditions}",
-                        value = v.sql,
-                        closure_conditions = where_clause(v.where_clause.iter()),
-                        conditions = where_clause(a.terms.iter())
-                    ),
-                    None => format!(
-                        "select {value} from {from} where {allow_condition}{conditions}",
-                        value = v.sql,
-                        conditions = where_clause(v.where_clause.iter().chain(&a.terms))
-                    ),
-                }
-            })
-            .join(" union all ");
+        let list_query = list_query(&listed, &from, &allow_condition);
         let open_condition = (!open.is_empty()).then(|| {
             format!(
                 "exists (select 1 from {from} where {allow_condition}({disjuncts}))",

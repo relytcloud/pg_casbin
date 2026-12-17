@@ -73,6 +73,21 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'],
 order by pdb.score(id) desc, id
 limit 10;
 
+-- Two checks are post-filtered as one: the best matches that both allow.
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
+  and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
+order by pdb.score(id) desc, id
+limit 10;
+select array(select id from item
+    where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
+      and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
+    order by pdb.score(id) desc, id limit 10)
+  = array(select id from item
+    where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u10'))
+    order by pdb.score(id) desc, id limit 10) as same;
+
 -- A generic plan, taking the user as a parameter, holds a copy for few items and one for many,
 -- and runs one: for u01 the first, ranking inside the index among the items listed.
 set plan_cache_mode = force_generic_plan;

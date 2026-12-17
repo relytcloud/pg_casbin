@@ -216,12 +216,12 @@ impl Model {
                 return;
             };
             let root = matcher::parse(&m.expr).expect("compiled matcher parses");
-            let columns = Bound {
+            let bound = Bound {
                 model: self,
                 r: m.r,
                 p: m.p,
-            }
-            .bound_columns(&root);
+            };
+            let columns = bound.bound_columns(&root);
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
             // The primary key, on the fields in order, serves the one led by the first field if
@@ -235,6 +235,11 @@ impl Model {
             }
             if columns.iter().count() > 1 {
                 yield Suggested::Bound(p, columns, BoundKind::Statistics);
+            }
+            // A pattern with `*` matches keys no index finds it by, so every check reads the
+            // rules that have one, few among a subject's many.
+            for pattern in bound.pattern_columns(&root).iter() {
+                yield Suggested::Bound(p, columns, BoundKind::Patterns { pattern });
             }
         }
     }
@@ -322,6 +327,24 @@ impl Model {
 }
 
 impl Bound<'_> {
+    /// Rule columns that are the pattern of a `keyMatch` of a request field.
+    fn pattern_columns(&self, root: &Expr) -> FieldSet {
+        matcher::walk(root)
+            .filter_map(|e| match e {
+                Expr::FnCall(call, _)
+                    if call.op_token.is_none()
+                        && call.name == "keyMatch"
+                        && let [key, pattern] = &call.args[..]
+                        && let Some(Operand::R(_)) = self.resolve(key)
+                        && let Some(Operand::P(pattern)) = self.resolve(pattern) =>
+                {
+                    Some(pattern)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
     /// the rule side of a role call whose other side is a request field or literal.
     fn bound_columns(&self, root: &Expr) -> FieldSet {
@@ -397,6 +420,10 @@ enum BoundKind {
         lead: usize,
     },
     Statistics,
+    /// The rules whose field `pattern` has a `*`, by the other fields.
+    Patterns {
+        pattern: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -447,6 +474,17 @@ impl Suggested {
                     BoundKind::Statistics => format!(
                         "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
                         columns = columns.iter().map(column).format(", ")
+                    ),
+                    BoundKind::Patterns { pattern } => format!(
+                        "CREATE INDEX {name} ON {table} ({columns}) \
+                         WHERE strpos({pattern}, '*') > 0",
+                        columns = columns
+                            .remove(pattern)
+                            .iter()
+                            .chain([pattern])
+                            .map(column)
+                            .format(", "),
+                        pattern = column(pattern)
                     ),
                 }
             }

@@ -2,6 +2,7 @@
 //! one rule row `p`, combined over the p rules by the policy effect.
 
 mod candidates;
+mod exceptions;
 mod or_expansion;
 
 use crate::EXTSCHEMA;
@@ -9,7 +10,9 @@ use crate::model::{Effect, Field, Key, Matcher, Model, Token};
 use crate::pg::Quote;
 use crate::roles::ClosureRows;
 pub use candidates::CandidateQueries;
+pub use exceptions::ExceptionQueries;
 use itertools::Itertools;
+use or_expansion::RuleScan;
 use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
 use std::ops;
@@ -628,13 +631,25 @@ impl Model {
             p: m.p,
         };
         let root = parse(&m.expr)?;
+        let fields = rules.map_or(0, |p| self.policies[p].len());
+        let (joins, scans) =
+            bound.rule_scans(&root, &self.rules_from_item(rules), fields, correlated)?;
+        Ok(format!(
+            "select {decision}",
+            decision = self.decision(effect, rules, &joins, &scans)
+        ))
+    }
+
+    /// The decision of `effect` over the rules of policy definition `rules` that `scans` match,
+    /// each joining the closures of `joins`.
+    fn decision(
+        &self,
+        effect: Effect,
+        rules: Option<Key<'p'>>,
+        joins: &str,
+        scans: &[RuleScan],
+    ) -> String {
         let policy = rules.map_or(&[][..], |p| &self.policies[p][..]);
-        let (joins, scans) = bound.rule_scans(
-            &root,
-            &self.rules_from_item(rules),
-            policy.len(),
-            correlated,
-        )?;
         // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
         // SetFieldIndex; they are found by name only.
         let column = |field: Field| {
@@ -665,7 +680,7 @@ impl Model {
                 _ => format!("({exists})"),
             }
         };
-        let decision = match (effect, column(Field::Eft)) {
+        match (effect, column(Field::Eft)) {
             (Effect::DenyOverride, Some(_)) => {
                 format!("not {denied}", denied = exists_matching("deny"))
             }
@@ -679,10 +694,10 @@ impl Model {
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 // The first of the matching rules: those of the one scan, or the union of several.
-                let (rules, joins, matching_condition) = match &scans[..] {
+                let (rules, joins, matching_condition) = match scans {
                     [scan] => (
                         scan.rules.clone(),
-                        joins.as_str(),
+                        joins,
                         format!(" and {where_clause}", where_clause = scan.where_clause),
                     ),
                     scans => {
@@ -723,7 +738,6 @@ impl Model {
                 )
             }
             _ => exists_matching("allow"),
-        };
-        Ok(format!("select {decision}"))
+        }
     }
 }

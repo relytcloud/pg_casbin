@@ -71,6 +71,37 @@ select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'rea
 set pgcasbin.candidate_limit = 0;
 select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
 reset pgcasbin.candidate_limit;
+
+-- So is a key under a prefix that is the same for every row, with the rule objects starting with
+-- the prefix: 'n:7' and 'n:9', but not '7' or 'm:8'. A NULL prefix allows nothing.
+insert into pgcasbin.rule_card__p (sub, obj, act)
+  values ('grace', 'n:7', 'read'), ('grace', 'n:9', 'read'), ('grace', 'n:x', 'read'),
+         ('grace', '7', 'read'), ('grace', 'm:8', 'read');
+-- How the rules are listed depends on the database's collation, so only the lookup is shown.
+do $$
+declare line text;
+begin
+  for line in explain (costs off)
+    select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card')
+  loop
+    if line ~ 'numbered|Cond: \(id' then raise notice '%', line; end if;
+  end loop;
+end $$;
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+prepare prefixed(text) as
+  select id from numbered n where pgcasbin.enforce(array['grace', $1 || ':' || n.id::text, 'read'], 'card');
+set plan_cache_mode = force_generic_plan;
+execute prefixed('n');
+execute prefixed('m');
+execute prefixed(null);
+reset plan_cache_mode;
+deallocate prefixed;
+set pgcasbin.candidate_form = 'srf';
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card') order by id;
+reset pgcasbin.candidate_form;
+set pgcasbin.candidate_limit = 0;
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+reset pgcasbin.candidate_limit;
 drop table numbered;
 
 -- A top-k checks the best rows first when that is cheaper than sorting every allowed row (see

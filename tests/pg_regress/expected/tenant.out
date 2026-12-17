@@ -80,11 +80,73 @@ order by id;
  ag::pkg_read | *      | drive:* | read
 (1 row)
 
+-- Checked per row, documents that no rule names are all decided alike, so the rules decide the
+-- named ones alone, once: a row is decided by whether its document is one decided otherwise.
+create table docs (name text);
+insert into docs values ('public'), ('secret'), ('draft'), ('pubs'), (null);
+insert into pgcasbin.rule_saas__p (sub, tenant, obj, act, eft, priority) values
+  ('dan', 't1', 'doc:secret', 'read', 'deny', '5'),
+  ('erin', 't1', 'doc:pub*', 'read', 'allow', '5');
+insert into pgcasbin.rule_saas__g (member, role, dom) values ('dan', 'tenant_admin', 't1');
+-- bob reads the one named, dan all but the one named, carol all in t2, alice and erin, whose
+-- rule tells documents no rule names apart, as the rules decide per row.
+select u, t,
+  (select string_agg(name, ' ' order by name) from docs d
+   where pgcasbin.enforce(array[u, t, 'doc:' || d.name, 'read'], 'saas')) as inlined,
+  (select string_agg(name, ' ' order by name) from docs d
+   where pgcasbin.enforce(array[u, t, 'doc:' || d.name, 'read'], 'saas' || '')) as called
+from (values ('bob', 't1'), ('dan', 't1'), ('carol', 't2'), ('carol', 't1'), ('alice', 't1'), ('erin', 't1')) v(u, t);
+NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the model argument is not a text constant
+   u   | t  |         inlined          |          called          
+-------+----+--------------------------+--------------------------
+ bob   | t1 | public                   | public
+ dan   | t1 | draft public pubs        | draft public pubs
+ carol | t2 | draft public pubs secret | draft public pubs secret
+ carol | t1 |                          | 
+ alice | t1 |                          | 
+ erin  | t1 | public pubs              | public pubs
+(6 rows)
+
+select u, pgcasbin._default_decision('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:'),
+  pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array[u, 't1', null, 'read'], 'doc:', 1000)
+from (values ('bob'), ('dan'), ('erin')) v(u);
+  u   | _default_decision |    _exceptions    
+------+-------------------+-------------------
+ bob  | f                 | {"doc:public": 1}
+ dan  | t                 | {"doc:secret": 1}
+ erin | f                 | 
+(3 rows)
+
+-- Without the prefix, 'doc:*' tells documents apart.
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], '', 1000);
+ _exceptions 
+-------------
+ 
+(1 row)
+
+-- More documents are named than listed.
+select pgcasbin._exceptions('saas', '{"",r,p,e,m}', 2, array['dan', 't1', null, 'read'], 'doc:', 0);
+ _exceptions 
+-------------
+ 
+(1 row)
+
+set pgcasbin.candidate_limit = 0;
+select name from docs d where pgcasbin.enforce(array['dan', 't1', 'doc:' || d.name, 'read'], 'saas') order by name;
+  name  
+--------
+ draft
+ public
+ pubs
+(3 rows)
+
+reset pgcasbin.candidate_limit;
+drop table docs;
 select ptype, count(*) from pgcasbin.rule where model = 'saas' group by ptype order by ptype;
  ptype | count 
 -------+-------
- g     |     6
- p     |     5
+ g     |     7
+ p     |     7
 (2 rows)
 
 select pgcasbin.drop_model('saas');

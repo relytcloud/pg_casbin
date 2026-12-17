@@ -2,7 +2,7 @@
 //! model and context as quals over the request fields, which the planner can join with the rest of
 //! the query.
 
-use super::candidates::{Candidates, PlanTime};
+use super::candidates::{Candidates, Key, PlanTime};
 use crate::EXTSCHEMA;
 use crate::Error;
 use crate::model::{Context, Model};
@@ -219,6 +219,14 @@ pub(super) struct Check {
 }
 
 impl Check {
+    /// Its NULL tests of columns.
+    pub(super) unsafe fn null_tests(&self) -> impl Iterator<Item = *mut pg_sys::Node> {
+        self.quals
+            .iter()
+            .copied()
+            .filter(|&qual| is_node(qual, NodeTag::T_NullTest) && pg_sys::contain_var_clause(qual))
+    }
+
     /// The expression to replace the call by. Candidates counted while planning come before the
     /// decision, or stand for it if they are exact.
     pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {
@@ -290,11 +298,11 @@ pub(super) unsafe fn check(
         .iter()
         .positions(|&e| pg_sys::contain_var_clause(e))
         .collect();
-    let decision = inline_expr(
-        &model.decision_query(enforce_context, correlated),
-        &types,
-        &fields,
-    );
+    let decision_query = model.decision_query(enforce_context, correlated);
+    let query = *queries.last().expect("the call's query");
+    let decision =
+        super::exceptions::decision(&model, enforce_context, &fields, query, &decision_query)
+            .unwrap_or_else(|| inline_expr(&decision_query, &types, &fields));
     let candidates = Candidates::new(
         &model,
         enforce_context,
@@ -303,11 +311,16 @@ pub(super) unsafe fn check(
         plan_time,
         at_run_time,
     );
-    // enforce() is false, never NULL, when a request field is NULL.
+    // enforce() is false, never NULL, when a request field is NULL: when its key or the prefix
+    // before it is, which a scan can test where it cannot test their concatenation.
     let not_null = fields
         .iter()
-        .filter(|&&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
-        .map(|&e| {
+        .flat_map(|&e| {
+            let key = Key::new(e);
+            key.prefix.into_iter().chain([key.expr])
+        })
+        .filter(|&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
+        .map(|e| {
             let mut test = PgBox::<pg_sys::NullTest>::alloc_node(NodeTag::T_NullTest);
             test.arg = pg_sys::copyObjectImpl(e.cast()).cast();
             test.nulltesttype = pg_sys::NullTestType::IS_NOT_NULL;
@@ -423,7 +436,7 @@ unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
 }
 
 /// A text constant; NULL for None.
-unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
+pub(super) unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
     let datum = value.and_then(IntoDatum::into_datum);
     pg_sys::makeConst(
         pg_sys::TEXTOID,
