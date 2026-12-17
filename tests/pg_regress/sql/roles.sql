@@ -43,7 +43,25 @@ reset role;
 
 grant pgcasbin_admin to casbin_regress_app;
 set role casbin_regress_app;
+-- pgcasbin_admin owns the rule tables: its members alter them as their own.
+alter table pgcasbin.rule_roles__p add column writer text;
+create index rule_roles__p_writer on pgcasbin.rule_roles__p (lower(writer)) where writer <> '';
+insert into pgcasbin.rule_roles__p (sub, obj, act, writer) values ('reader', 'data', 'read', 'App');
+select pgcasbin.enforce(array['alice', 'data', 'read'], 'roles');
+-- pgcasbin_owner owns what only pg_casbin writes.
+update pgcasbin.model set conf = '' where name = 'roles';
+delete from pgcasbin._role_closure_roles__g;
+create index on pgcasbin._role_closure_roles__g (depth);
+reset role;
+select c.relname, c.relowner::regrole as owner
+from pg_class c
+where c.relnamespace = 'pgcasbin'::regnamespace and c.relkind in ('r', 'v')
+  and (c.relname like '%roles%' or c.relname in ('model', 'rule')) order by 1;
+set role casbin_regress_app;
+-- refresh_model keeps what users added.
 select pgcasbin.refresh_model('roles');
+select indexrelid::regclass from pg_index
+where indrelid = 'pgcasbin.rule_roles__p'::regclass and not indisprimary order by 1::text;
 select pgcasbin.drop_model('roles');
 select pgcasbin.create_model($$
 [request_definition]

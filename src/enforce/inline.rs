@@ -351,7 +351,7 @@ pub(super) unsafe fn inline_expr(
     substitute(expr, (&raw mut substitution).cast())
 }
 
-/// Rule tables read by the inserted subqueries are checked as the extension owner, as
+/// Rule tables read by the inserted subqueries are checked as role pgcasbin_owner, as
 /// pgcasbin.enforce() itself reads them.
 unsafe fn check_as_owner(expr: *mut pg_sys::Node) {
     let (_, owner) = crate::model::model_relid_and_owner();
