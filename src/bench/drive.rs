@@ -379,30 +379,19 @@ m = r.sub == p.sub && r.dom == p.dom && g2(r.obj, p.obj) && g(p.act, r.act) && (
         );
     }
 
-    macro_rules! drive_writes {
-        ($($nodes:literal => $cell:ident;)*) => { pastey::paste! {$(
-            bench! {
-                fn [<drive_add_file $cell>](b) {
-                    drive_add_file(b, $nodes, RoleFlags::empty());
-                }
-
-                fn [<drive_move_dir $cell>](b) {
-                    drive_move_dir(b, $nodes, RoleFlags::empty());
-                }
-
-                fn [<drive_add_grant $cell>](b) {
-                    drive_add_grant(b, $nodes);
-                }
-            }
-        )*}};
-    }
-
-    drive_writes! {
-        1_000 => _1k_nodes;
-        10_000 => _10k_nodes;
-    }
-
     bench! {
+        fn drive_add_file_10k_nodes(b) {
+            drive_add_file(b, 10_000, RoleFlags::empty());
+        }
+
+        fn drive_move_dir_10k_nodes(b) {
+            drive_move_dir(b, 10_000, RoleFlags::empty());
+        }
+
+        fn drive_add_grant_10k_nodes(b) {
+            drive_add_grant(b, 10_000);
+        }
+
         fn drive_move_big_dir_10k_nodes(b) {
             drive_move_big_dir(b, 10_000, RoleFlags::empty());
         }

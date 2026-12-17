@@ -7,23 +7,6 @@ use pgrx::prelude::*;
 mod tests {
     use super::super::*;
 
-    /// With room for one compiled model, sessions recompile models as they alternate.
-    #[pg_test]
-    fn model_cache_size_bounds_compiled_models() {
-        assert_eq!(
-            Spi::get_one::<String>("show pgcasbin.model_cache_size").unwrap(),
-            Some("64".into())
-        );
-        setup("cache_a", ACL, "p, alice, data, read");
-        setup("cache_b", ACL, "p, bob, data, read");
-        Spi::run("set pgcasbin.model_cache_size = 1").unwrap();
-        for _ in 0..2 {
-            assert!(pg_enforce("cache_a", &["alice", "data", "read"]));
-            assert!(pg_enforce("cache_b", &["bob", "data", "read"]));
-            assert!(!pg_enforce("cache_b", &["alice", "data", "read"]));
-        }
-    }
-
     #[pg_test]
     #[should_panic(expected = "myFunc() is not supported")]
     fn unsupported_matcher_is_rejected() {
@@ -80,18 +63,6 @@ mod tests {
                 == Some(false)
         );
         Spi::run("reset role").unwrap();
-    }
-
-    /// A rule type's table has a column per field, and its fields are its primary key.
-    #[pg_test]
-    #[should_panic(expected = "rule_keys__p_pkey")]
-    fn rules_are_keyed_by_their_fields() {
-        setup("keys", RBAC, "p, reader, data, read");
-        Spi::run(
-            "insert into pgcasbin.rule_keys__g (member, role) values ('alice', 'reader');
-             insert into pgcasbin.rule_keys__p (sub, obj, act) values ('reader', 'data', 'read')",
-        )
-        .unwrap();
     }
 
     /// The views show every rule in Casbin's SQL adapter layout, in insertion order.

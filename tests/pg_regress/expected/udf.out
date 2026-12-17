@@ -78,7 +78,7 @@ create function calls_per_row(query text) returns bool language sql
   return plan_has(query, '%Filter: %pgcasbin.enforce(%') or plan_has(query, '%Filter: %i_can_%');
 -- Whether the plan of `query` can look the documents the role may read up by key.
 create function starts_from_allowed(query text) returns bool language sql
-  return plan_has(query, '%Index Cond: (id = ANY (CASE WHEN %');
+  return plan_has(query, '%Index Cond: (id = ANY ((InitPlan %');
 create role udf_alice;
 create role udf_bob;
 grant select on doc to udf_alice, udf_bob;

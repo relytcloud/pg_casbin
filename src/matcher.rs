@@ -101,6 +101,16 @@ pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
+/// `keyMatch(key, pattern)`: its key and pattern.
+pub fn key_match_call(e: &Expr) -> Option<(&Expr, &Expr)> {
+    match e {
+        Expr::FnCall(call, _) if call.op_token.is_none() && call.name == "keyMatch" => {
+            call.args.iter().collect_tuple()
+        }
+        _ => None,
+    }
+}
+
 /// Why a matcher cannot be translated to SQL.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -475,7 +485,7 @@ impl Deparse for FnCallExpr {
                     exact,
                     has_wildcard,
                     prefixed,
-                } = KeyMatch::new(&text_arg(0)?, &text_arg(1)?);
+                } = KeyMatch::try_new(bound, &args[0], &args[1])?;
                 Ok(Sql::new(
                     format!("({exact} or ({has_wildcard} and {prefixed}))"),
                     SqlType::Bool,
@@ -503,12 +513,14 @@ struct KeyMatch {
 }
 
 impl KeyMatch {
-    fn new(key: &str, pattern: &str) -> Self {
-        KeyMatch {
+    fn try_new(bound: &Bound, key: &Expr, pattern: &Expr) -> Result<Self, Error> {
+        let key = key.deparse(bound)?.into_text()?;
+        let pattern = pattern.deparse(bound)?.into_text()?;
+        Ok(KeyMatch {
             exact: format!("{key} = {pattern}"),
             has_wildcard: format!("strpos({pattern}, '*') > 0"),
             prefixed: format!("starts_with({key}, left({pattern}, strpos({pattern}, '*') - 1))"),
-        }
+        })
     }
 }
 
@@ -614,6 +626,21 @@ impl Model {
         )
     }
 
+    /// Column `p.vN` of `field`, found by name, in the rules of policy definition `rules`.
+    fn rule_column(&self, rules: Option<Key<'p'>>, field: &Field) -> Option<String> {
+        let i = self.policies[rules?].iter().position(|f| f == field)?;
+        Some(format!("p.v{i}"))
+    }
+
+    /// The model with the definitions matcher `m` reads.
+    pub(crate) fn bound(&self, m: &Matcher) -> Bound<'_> {
+        Bound {
+            model: self,
+            r: m.r,
+            p: m.p,
+        }
+    }
+
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
     /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
     /// the planner hook inlines in its place as a subquery correlated with the enclosing query by
@@ -625,15 +652,10 @@ impl Model {
         rules: Option<Key<'p'>>,
         correlated: FieldSet,
     ) -> Result<String, Error> {
-        let bound = Bound {
-            model: self,
-            r: m.r,
-            p: m.p,
-        };
-        let root = parse(&m.expr)?;
         let fields = rules.map_or(0, |p| self.policies[p].len());
         let (joins, scans) =
-            bound.rule_scans(&root, &self.rules_from_item(rules), fields, correlated)?;
+            self.bound(m)
+                .rule_scans(&m.root, &self.rules_from_item(rules), fields, correlated)?;
         Ok(format!(
             "select {decision}",
             decision = self.decision(effect, rules, &joins, &scans)
@@ -649,15 +671,7 @@ impl Model {
         joins: &str,
         scans: &[RuleScan],
     ) -> String {
-        let policy = rules.map_or(&[][..], |p| &self.policies[p][..]);
-        // TODO: let create_model map `priority` and `dom` to other fields, like casbin-go's
-        // SetFieldIndex; they are found by name only.
-        let column = |field: Field| {
-            policy
-                .iter()
-                .position(|f| *f == field)
-                .map(|i| format!("p.v{i}"))
-        };
+        let column = |field: Field| self.rule_column(rules, &field);
         let exists_matching = |eft_value: &str| {
             let eft_condition = column(Field::Eft).map_or_else(String::new, |eft_column| {
                 format!(
@@ -739,5 +753,22 @@ impl Model {
             }
             _ => exists_matching("allow"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unescape;
+
+    #[test]
+    fn unescapes_casbin_identifiers() {
+        assert_eq!(
+            "|| r_sub == \"root\" && p2_eft".to_unescaped(),
+            "|| r.sub == \"root\" && p2.eft"
+        );
+        assert_eq!(
+            "priority(p_eft) || deny_x".to_unescaped(),
+            "priority(p.eft) || deny_x"
+        );
     }
 }

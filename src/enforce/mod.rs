@@ -17,17 +17,17 @@
 mod alternatives;
 mod candidates;
 mod exceptions;
-pub(crate) use exceptions::Kept;
 mod inline;
 mod wrappers;
 
 use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
-use crate::model::{Context, Model};
+use crate::model::{Context, Model, Prepared};
 use crate::pg::{any_node, is_node};
 use alternatives::QualSite;
 use candidates::PlanTime;
 use inline::Check;
+use itertools::Itertools;
 use pgrx::PgList;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag, Oid};
@@ -95,22 +95,13 @@ fn enforce(
 impl Model {
     /// Decides a request (fields $1..$n, none NULL) with the prepared decision query of `enforce_context`.
     fn enforce(&self, enforce_context: Context, request: &[&str]) -> Result<bool, crate::Error> {
-        Spi::connect(|client| {
-            let statement = self.prepared_decision(enforce_context, || {
-                let types = vec![PgOid::BuiltIn(PgBuiltInOids::TEXTOID); request.len()];
-                // Request fields are parameters, the same for the whole statement.
-                let sql = self.decision_query(enforce_context, FieldSet::default());
-                Ok::<_, pgrx::spi::SpiError>(std::rc::Rc::new(
-                    client.prepare(&*sql, &types)?.keep(),
-                ))
+        let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
+        // Request fields are parameters, the same for the whole statement.
+        let allowed =
+            self.select_prepared(Some(Prepared::Decision(enforce_context)), &args, || {
+                self.decision_query(enforce_context, FieldSet::default())
             })?;
-            let args: Vec<DatumWithOid> = request.iter().map(|&v| v.into()).collect();
-            let allowed = client
-                .select(&*statement, Some(1), &args)?
-                .first()
-                .get_one::<bool>()?;
-            Ok(allowed.unwrap_or(false))
-        })
+        Ok(allowed.unwrap_or(false))
     }
 }
 
@@ -230,13 +221,8 @@ struct Rewrite<'statement> {
     /// post-filtering.
     post_filter: bool,
     plan_time: &'statement PlanTime,
-    /// The top-level check that this query's alternatives are for: where it is, and what it was
-    /// inlined as.
-    with_alternatives: Option<(QualSite, *mut pg_sys::Node, Check)>,
-    /// The top-level checks of this query's WHERE, as inlined, with the NULL tests of each.
-    where_checks: Vec<(*mut pg_sys::Node, Vec<*mut pg_sys::Node>)>,
-    /// Set when a top-level check lists its candidates, which then bound the rows it reads.
-    listed: bool,
+    /// The checks that `top_level` calls were inlined as: where each is, and its expression.
+    top_level_checks: Vec<(QualSite, *mut pg_sys::Node, Check)>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
     /// Set when a call was replaced at this level or in its subqueries.
@@ -255,47 +241,30 @@ impl Rewrite<'_> {
                 .all(|&(_, site)| site == QualSite::Where)
     }
 
-    fn is_where_check(&self, qual: *mut pg_sys::Node) -> bool {
-        self.where_checks.iter().any(|&(expr, _)| expr == qual)
-    }
-
-    /// The quals that `quals` is the AND of, not looking into the WHERE's checks.
-    unsafe fn conjuncts_around_checks(&self, quals: *mut pg_sys::Node) -> Vec<*mut pg_sys::Node> {
-        if !self.is_where_check(quals)
-            && is_node(quals, NodeTag::T_BoolExpr)
-            && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR
-        {
-            PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args)
-                .iter_ptr()
-                .flat_map(|arg| self.conjuncts_around_checks(arg))
-                .collect()
-        } else {
-            vec![quals]
+    /// Whether top-level `check` is one this query's alternatives are for: only the executor can
+    /// tell whether its candidates are few, or it has none and is post-filtered.
+    fn takes_alternatives(&self, check: &Check) -> bool {
+        match &check.candidates {
+            Some(candidates) => candidates.gating_qual.is_some(),
+            None => self.post_filters(),
         }
     }
 
     /// The top-level checks of `query`'s WHERE as one qual of it, which post-filtering takes for
-    /// the check, with their NULL tests.
-    unsafe fn where_checks_as_one(
-        &self,
-        query: *mut pg_sys::Query,
-    ) -> (*mut pg_sys::Node, Vec<*mut pg_sys::Node>) {
-        let null_tests = self
-            .where_checks
+    /// the check.
+    unsafe fn where_checks_as_one(&self, query: *mut pg_sys::Query) -> *mut pg_sys::Node {
+        let exprs = self
+            .top_level_checks
             .iter()
-            .flat_map(|(_, null_tests)| null_tests.iter().copied())
-            .collect();
-        if let [(expr, _)] = self.where_checks[..] {
-            return (expr, null_tests);
-        }
+            .map(|&(_, expr, _)| expr)
+            .collect_vec();
         let quals = &raw mut (*(*query).jointree).quals;
-        let (checks, rest): (Vec<_>, Vec<_>) = self
-            .conjuncts_around_checks(*quals)
+        let (checks, rest): (Vec<_>, Vec<_>) = inline::conjuncts(*quals, &exprs)
             .into_iter()
-            .partition(|&qual| self.is_where_check(qual));
+            .partition(|qual| exprs.contains(qual));
         let all = inline::make_and(checks);
         *quals = inline::make_and(rest.into_iter().chain([all]));
-        (all, null_tests)
+        all
     }
 }
 
@@ -315,7 +284,7 @@ unsafe fn rewrite_query(
         QualSite::all(query)
             .into_iter()
             .flat_map(|site| {
-                inline::conjuncts(*site.qual_mut(query), None)
+                inline::conjuncts(*site.qual_mut(query), &[])
                     .into_iter()
                     .filter(|&qual| is_enforce(qual))
                     .map(move |call| (call, site))
@@ -335,9 +304,7 @@ unsafe fn rewrite_query(
         from_subqueries,
         post_filter,
         plan_time,
-        with_alternatives: None,
-        where_checks: vec![],
-        listed: false,
+        top_level_checks: vec![],
         sublinks: false,
         rewritten: false,
     };
@@ -347,9 +314,14 @@ unsafe fn rewrite_query(
         (&raw mut rewrite).cast(),
         pg_sys::QTW_DONT_COPY_QUERY as c_int,
     );
-    if let Some((site, expr, check)) = &rewrite.with_alternatives {
-        let post_filtered =
-            (rewrite.post_filters() && !rewrite.listed).then(|| rewrite.where_checks_as_one(query));
+    let checks = &rewrite.top_level_checks;
+    if let Some((site, expr, check)) = checks
+        .iter()
+        .find(|(_, _, check)| rewrite.takes_alternatives(check))
+    {
+        let post_filtered = rewrite
+            .post_filters()
+            .then(|| rewrite.where_checks_as_one(query));
         alternatives::replace(query, *site, *expr, check, post_filtered);
     }
     if rewrite.sublinks {
@@ -384,29 +356,22 @@ unsafe extern "C-unwind" fn mutate(
                 .top_level
                 .iter()
                 .find_map(|&(call, site)| (call == node).then_some(site));
-            let site = top_level_site.filter(|_| rewrite.with_alternatives.is_none());
+            // One check's candidates are left to the executor, the first's that can be.
+            let at_run_time = top_level_site.is_some()
+                && !rewrite
+                    .top_level_checks
+                    .iter()
+                    .any(|(_, _, check)| rewrite.takes_alternatives(check));
             let check = inline::check(
                 node.cast(),
                 &rewrite.queries,
                 rewrite.plan_time,
-                site.is_some(),
+                at_run_time,
             );
             check.map(|check| {
                 let expr = check.to_expr();
-                if top_level_site == Some(QualSite::Where) {
-                    rewrite
-                        .where_checks
-                        .push((expr, check.null_tests().collect()));
-                }
-                // Candidates counted while planning leave nothing for the executor to tell.
-                let with_alternatives = match &check.candidates {
-                    Some(candidates) => candidates.gating_qual.is_some(),
-                    None => rewrite.post_filters(),
-                };
-                rewrite.listed |=
-                    top_level_site.is_some() && check.candidates.is_some() && !with_alternatives;
-                if let Some(site) = site.filter(|_| with_alternatives) {
-                    rewrite.with_alternatives = Some((site, expr, check));
+                if let Some(site) = top_level_site {
+                    rewrite.top_level_checks.push((site, expr, check));
                 }
                 rewrite.sublinks = true;
                 rewrite.rewritten = true;

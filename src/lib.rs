@@ -31,7 +31,6 @@ extension_sql_file!("sql/finalize.sql", name = "finalize", finalize);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
-    model::register_gucs();
     roles::register_gucs();
     roles::register_xact_callbacks();
     model::register_relcache_callback();
@@ -112,7 +111,6 @@ static GUIDES: phf::OrderedMap<&str, &str> = phf::phf_ordered_map! {
     "usage" => include_str!("../docs/usage.md"),
     "bulk_load" => include_str!("../docs/bulk_load.md"),
     "logical_replication" => include_str!("../docs/logical_replication.md"),
-    "migrate_0_3_to_0_4" => include_str!("../docs/migrate_0_3_to_0_4.md"),
 };
 
 #[pg_extern(immutable, parallel_safe)]
@@ -143,16 +141,4 @@ fn guide(name: default!(&str, "'usage'")) -> Result<&'static str, Error> {
             name: name.to_owned(),
             names: GUIDES.keys().join(", "),
         })
-}
-
-#[pg_extern(immutable, parallel_safe)]
-fn usage_guide() -> &'static str {
-    pgrx::pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_WARNING_DEPRECATED_FEATURE,
-        "usage_guide() is deprecated",
-        "usage_guide",
-    )
-    .set_hint("Use pgcasbin.guide(), and pgcasbin.guides() for the other guides.")
-    .report(PgLogLevel::NOTICE);
-    GUIDES["usage"]
 }

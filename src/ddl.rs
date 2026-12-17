@@ -4,7 +4,7 @@
 //! with `_`, as they are not for users to write.
 
 use crate::EXTSCHEMA;
-use crate::matcher::{self, Bound, FieldSet, Operand, equality};
+use crate::matcher::{self, Bound, FieldSet, Operand, equality, key_match_call};
 use crate::model::{Key, MAX_RULE_COLUMNS, Matcher, Model, PType};
 use crate::pg::Quote;
 use crate::roles::{DerivedKind, DerivedTable};
@@ -132,7 +132,7 @@ impl Model {
 
     /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables
     /// current. One per event: Postgres allows transition tables only on such triggers.
-    pub fn create_trigger_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + use<'_> {
+    fn create_trigger_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + use<'_> {
         let rule_table = self.rule_table(ptype);
         let (model, ptype) = (self.name.quote_literal(), ptype.to_string().quote_literal());
         [
@@ -215,13 +215,8 @@ impl Model {
             let Some(p) = m.p else {
                 return;
             };
-            let root = matcher::parse(&m.expr).expect("compiled matcher parses");
-            let bound = Bound {
-                model: self,
-                r: m.r,
-                p: m.p,
-            };
-            let columns = bound.bound_columns(&root);
+            let bound = self.bound(m);
+            let columns = bound.bound_columns(&m.root);
             // One index led by each bound column: whichever request field varies per row of the
             // enclosing query, the others narrow the rules, and either side of the join can drive.
             // The primary key, on the fields in order, serves the one led by the first field if
@@ -238,7 +233,7 @@ impl Model {
             }
             // A pattern with `*` matches keys no index finds it by, so every check reads the
             // rules that have one, few among a subject's many.
-            for pattern in bound.pattern_columns(&root).iter() {
+            for pattern in bound.pattern_columns(&m.root).iter() {
                 yield Suggested::Bound(p, columns, BoundKind::Patterns { pattern });
             }
         }
@@ -330,17 +325,12 @@ impl Bound<'_> {
     /// Rule columns that are the pattern of a `keyMatch` of a request field.
     fn pattern_columns(&self, root: &Expr) -> FieldSet {
         matcher::walk(root)
-            .filter_map(|e| match e {
-                Expr::FnCall(call, _)
-                    if call.op_token.is_none()
-                        && call.name == "keyMatch"
-                        && let [key, pattern] = &call.args[..]
-                        && let Some(Operand::R(_)) = self.resolve(key)
-                        && let Some(Operand::P(pattern)) = self.resolve(pattern) =>
-                {
-                    Some(pattern)
+            .filter_map(|e| {
+                let (key, pattern) = key_match_call(e)?;
+                match (self.resolve(key)?, self.resolve(pattern)?) {
+                    (Operand::R(_), Operand::P(pattern)) => Some(pattern),
+                    _ => None,
                 }
-                _ => None,
             })
             .collect()
     }

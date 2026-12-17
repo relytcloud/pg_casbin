@@ -10,7 +10,7 @@ use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
-use pgrx::{FromDatum, IntoDatum, PgBox, PgList};
+use pgrx::{IntoDatum, PgBox, PgList};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -67,8 +67,8 @@ unsafe fn positional_args(call: *mut pg_sys::FuncExpr) -> PgList<pg_sys::Node> {
 }
 
 /// An inlinable pgcasbin.enforce() call: its model and context, an expression per request field,
-/// and for a request that is neither ARRAY[...] nor a constant array, a guard sending arrays of
-/// another shape (or NULL) to the function itself.
+/// and for a request that is not ARRAY[...], a guard sending arrays of another shape (or NULL) to
+/// the function itself.
 struct Inlinable {
     model: Rc<Model>,
     enforce_context: Context,
@@ -140,16 +140,6 @@ unsafe fn request_fields(
             PgList::<pg_sys::Node>::from_pg((*request.cast::<pg_sys::ArrayExpr>()).elements);
         return Ok((elements.iter_ptr().collect(), None));
     }
-    if is_node(request, NodeTag::T_Const) && !(*request.cast::<pg_sys::Const>()).constisnull {
-        let values =
-            Vec::<Option<String>>::from_datum((*request.cast::<pg_sys::Const>()).constvalue, false)
-                .expect("a text[] constant");
-        let fields = values
-            .iter()
-            .map(|v| make_text_const(v.as_deref()))
-            .collect();
-        return Ok((fields, None));
-    }
     // ARRAY[..] of another type cast to text[], as `current_user` makes it one of name: each
     // element, cast.
     if is_node(request, NodeTag::T_ArrayCoerceExpr) {
@@ -219,14 +209,6 @@ pub(super) struct Check {
 }
 
 impl Check {
-    /// Its NULL tests of columns.
-    pub(super) unsafe fn null_tests(&self) -> impl Iterator<Item = *mut pg_sys::Node> {
-        self.quals
-            .iter()
-            .copied()
-            .filter(|&qual| is_node(qual, NodeTag::T_NullTest) && pg_sys::contain_var_clause(qual))
-    }
-
     /// The expression to replace the call by. Candidates counted while planning come before the
     /// decision, or stand for it if they are exact.
     pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {
@@ -469,18 +451,18 @@ pub(super) unsafe fn make_and(
     pg_sys::make_ands_explicit(quals).cast()
 }
 
-/// The quals that `quals` is the AND of, not looking into `leaf`.
+/// The quals that `quals` is the AND of, not looking into `leaves`.
 pub(super) unsafe fn conjuncts(
     quals: *mut pg_sys::Node,
-    leaf: Option<*mut pg_sys::Node>,
+    leaves: &[*mut pg_sys::Node],
 ) -> Vec<*mut pg_sys::Node> {
-    if Some(quals) != leaf
+    if !leaves.contains(&quals)
         && is_node(quals, NodeTag::T_BoolExpr)
         && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR
     {
         PgList::<pg_sys::Node>::from_pg((*quals.cast::<pg_sys::BoolExpr>()).args)
             .iter_ptr()
-            .flat_map(|arg| conjuncts(arg, leaf))
+            .flat_map(|arg| conjuncts(arg, leaves))
             .collect()
     } else {
         vec![quals]

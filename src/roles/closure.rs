@@ -570,7 +570,7 @@ pub(super) fn update(
     gtype: Key<'g'>,
     changes: Changes,
 ) -> Result<(), Error> {
-    let tables = changes.tables;
+    let tables = &changes.tables();
     if model.is_leafy(gtype) {
         add_new_roles(client, model, gtype, changes)?;
     }

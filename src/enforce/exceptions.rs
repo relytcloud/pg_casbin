@@ -16,7 +16,7 @@ use super::candidates::{Key, bind_params, candidate_limit, is_deterministic, loo
 use super::inline::{inline_expr, make_text_const};
 use crate::EXTSCHEMA;
 use crate::matcher::FieldSet;
-use crate::model::{Context, Model};
+use crate::model::{Context, Model, Prepared};
 use crate::pg::Quote;
 use itertools::Itertools;
 use pgrx::JsonB;
@@ -26,7 +26,6 @@ use pgrx::prelude::*;
 use std::cell::Cell;
 use std::ffi::{CString, c_int};
 use std::ptr::null_mut;
-use std::rc::Rc;
 
 thread_local! {
     /// The oid of pgcasbin._exceptions(): InvalidOid until looked up, and again once pg_proc
@@ -80,7 +79,7 @@ pub(super) unsafe fn decision(
     if limit == 0 || !is_deterministic(key.expr) || looks_up(query, key.expr) {
         return None;
     }
-    model.exceptions(enforce_context, field)?;
+    model.field_queries(enforce_context, field).exceptions?;
     if !has_exceptions_function() {
         return None;
     }
@@ -128,7 +127,7 @@ pub(super) unsafe fn decision(
 /// prefix that are not decided as those no rule names, as the keys of a jsonb object. NULL if
 /// more values than the limit are named, or a rule tells the others apart.
 fn exceptions_query(model: &Model, enforce_context: Context, field: usize) -> Option<String> {
-    let queries = model.exceptions(enforce_context, field)?;
+    let queries = model.field_queries(enforce_context, field).exceptions?;
     let arity = model.requests[enforce_context.r].len();
     let (prefix, limit) = (arity + 1, arity + 2);
     let named_query = format!(
@@ -159,18 +158,11 @@ fn exceptions_query(model: &Model, enforce_context: Context, field: usize) -> Op
     ))
 }
 
-/// Which of a field's kept statements.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Kept {
-    Exceptions,
-    DefaultDecision,
-}
-
-/// The value that the kept statement `kept` of request field `field` selects in enforce context
+/// The value that the statement `kept` of request field `field` selects in enforce context
 /// `context` of `model`, given the other fields in `request`, `prefix` and, for the exceptions, `max`.
 /// NULL if one of the other fields is.
 fn select_kept<T: FromDatum + IntoDatum>(
-    kept: Kept,
+    kept: fn(Context, usize) -> Prepared,
     model: &str,
     context: &[String],
     field: i32,
@@ -194,39 +186,31 @@ fn select_kept<T: FromDatum + IntoDatum>(
             panic!("context lists context, r, p, e and m");
         };
         let enforce_context = compiled.context(context, [r, p, e, m])?;
-        Spi::connect(|client| {
-            let statement = compiled.prepared_exceptions((enforce_context, field, kept), || {
-                let query = match kept {
-                    Kept::Exceptions => exceptions_query(&compiled, enforce_context, field),
-                    Kept::DefaultDecision => compiled
-                        .exceptions(enforce_context, field)
-                        .map(|queries| queries.default_decision_query.clone()),
-                }
-                .expect("enforce asks only for fields with a default decision");
-                let types = std::iter::repeat_n(PgBuiltInOids::TEXTOID, request.len() + 1)
-                    .chain(max.map(|_| PgBuiltInOids::INT8OID))
-                    .map(PgOid::BuiltIn)
-                    .collect_vec();
-                Ok::<_, pgrx::spi::SpiError>(Rc::new(client.prepare(&*query, &types)?.keep()))
-            })?;
-            let args: Vec<DatumWithOid> = request
-                .iter()
-                .map(|v| v.as_deref().into())
-                .chain([prefix.into()])
-                .chain(max.map(Into::into))
-                .collect();
-            let generic = pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as c_int;
-            // Planned per request, the statement would cost more than it saves.
-            unsafe {
-                crate::pg::scope(&raw mut pg_sys::plan_cache_mode, generic, || {
-                    client
-                        .select(&*statement, Some(1), &args)?
-                        .first()
-                        .get_one::<T>()
-                })
+        let kept = kept(enforce_context, field);
+        let args: Vec<DatumWithOid> = request
+            .iter()
+            .map(|v| v.as_deref().into())
+            .chain([prefix.into()])
+            .chain(max.map(Into::into))
+            .collect();
+        let query = || {
+            match kept {
+                Prepared::Exceptions(..) => exceptions_query(&compiled, enforce_context, field),
+                _ => compiled
+                    .field_queries(enforce_context, field)
+                    .exceptions
+                    .map(|queries| queries.default_decision_query.clone()),
             }
-        })
-        .map_err(crate::Error::from)
+            .expect("enforce asks only for fields with a default decision")
+        };
+        let generic = pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as c_int;
+        // Planned per request, the statement would cost more than it saves.
+        let selected = unsafe {
+            crate::pg::scope(&raw mut pg_sys::plan_cache_mode, generic, || {
+                compiled.select_prepared(Some(kept), &args, query)
+            })
+        };
+        Ok(selected?)
     })
 }
 
@@ -251,7 +235,7 @@ fn exceptions(
     max: i64,
 ) -> Result<Option<JsonB>, crate::Error> {
     select_kept(
-        Kept::Exceptions,
+        Prepared::Exceptions,
         model,
         &context,
         field,
@@ -278,7 +262,7 @@ fn default_decision(
     prefix: &str,
 ) -> Result<Option<bool>, crate::Error> {
     select_kept(
-        Kept::DefaultDecision,
+        Prepared::DefaultDecision,
         model,
         &context,
         field,

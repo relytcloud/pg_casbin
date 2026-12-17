@@ -86,8 +86,8 @@ mod tests {
     }
 
     /// With the subject known and few objects allowed, the inlined check lists them, so the plan
-    /// starts from them (here by the integer key the object field casts to text), as an array or
-    /// a set-returning function; with many, or with pgcasbin.candidate_limit = 0, it does not.
+    /// starts from them (here by the integer key the object field casts to text); with many, or
+    /// with pgcasbin.candidate_limit = 0, it does not.
     /// Denied objects stay out either way.
     #[pg_test]
     fn enforce_lists_few_allowed_objects() {
@@ -126,15 +126,6 @@ mod tests {
             .collect();
         assert_eq!(texts(&query("alice")), alice);
         assert_eq!(texts(&query("root")).len(), 2000);
-        // As a set-returning function, the planner knows how many: alice's folder and its 100
-        // documents.
-        Spi::run("set local pgcasbin.candidate_form = srf").unwrap();
-        let srf = texts(&format!("explain {query}", query = query("alice"))).join("\n");
-        assert!(
-            srf.contains("Function Scan on _candidates") && srf.contains("rows=101 "),
-            "{srf}"
-        );
-        assert_eq!(texts(&query("alice")), alice);
         Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
         assert!(!plan("alice").contains(listed), "{}", plan("alice"));
         assert_eq!(texts(&query("alice")), alice);
@@ -245,9 +236,52 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         agree();
     }
 
-    /// Subjects from `unnest` over literals or from VALUES are a known set: the objects any of
-    /// them may read are listed, and the plan looks them up by key. A set allowing too many is
-    /// not listed.
+    /// A domain no rule names matches none, also when a role call reads it, so domains are
+    /// decided by their default decision as the function call decides them.
+    #[pg_test]
+    fn enforce_decides_domains_by_the_default_decision() {
+        const CONF: &str = "
+[request_definition]
+r = sub, dom, act
+[policy_definition]
+p = sub, dom, act, eft, priority
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act
+";
+        setup(
+            "dbd",
+            CONF,
+            "p, admin, d1, read, allow, 5\np, admin, d2, read, allow, 5\n\
+             p, alice, d2, read, deny, 1\np, admin, d3, read, allow, 5\n\
+             g, alice, admin, d1\ng, alice, admin, d2\ng, bob, admin, d3",
+        );
+        Spi::run("create table dbd_domains as select g as id from generate_series(1, 10) g")
+            .unwrap();
+        let query = |user: &str, model: &str| {
+            format!(
+                "select id::text from dbd_domains d \
+                 where pgcasbin.enforce(array['{user}', 'd' || d.id, 'read'], {model}) \
+                 order by d.id"
+            )
+        };
+        let plan = texts(&format!(
+            "explain (verbose, costs off) {q}",
+            q = query("alice", "'dbd'")
+        ))
+        .join("\n");
+        assert!(plan.contains("_exceptions"), "{plan}");
+        for (user, allowed) in [("alice", vec!["1"]), ("bob", vec!["3"]), ("erin", vec![])] {
+            assert_eq!(texts(&query(user, "'dbd'")), allowed, "{user}");
+            assert_eq!(texts(&query(user, "'dbd' || ''")), allowed, "{user}");
+        }
+    }
+
+    /// Subjects from `unnest` over literals are a known set: the objects any of them may read are
+    /// listed, and the plan looks them up by key. A set allowing too many is not listed.
     #[pg_test]
     fn enforce_lists_objects_of_a_known_subject_set() {
         setup(
@@ -284,13 +318,9 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
             .filter(|i| i % 20 == 1 || i % 20 == 2)
             .map(|i| i.to_string())
             .collect();
-        for subjects in [
-            "unnest(array['alice', 'bob']) s",
-            "(values ('alice'), ('bob')) v(s)",
-        ] {
-            assert!(plan(subjects).contains(listed), "{}", plan(subjects));
-            assert_eq!(texts(&query(subjects)), want, "{subjects}");
-        }
+        let few = "unnest(array['alice', 'bob']) s";
+        assert!(plan(few).contains(listed), "{}", plan(few));
+        assert_eq!(texts(&query(few)), want);
         let all = "unnest(array['alice', 'root']) s";
         assert!(!plan(all).contains(listed), "{}", plan(all));
         assert_eq!(texts(&query(all)).len(), 2000);
@@ -407,14 +437,6 @@ m = r.sub == p.sub && r.obj == p.obj && ipMatch(r.ip, p.ip)
         .unwrap()
         .unwrap();
         assert_eq!(n, 1000);
-    }
-
-    #[pg_test]
-    fn null_request_field_is_denied() {
-        setup("nul", ACL, "p, alice, data1, read");
-        let v: Option<bool> =
-            Spi::get_one("select pgcasbin.enforce(array['alice', null, 'read'], 'nul')").unwrap();
-        assert_eq!(v, Some(false));
     }
 
     #[pg_test]

@@ -19,7 +19,10 @@ select pg_catalog.pg_extension_config_dump('@extschema@.model', '');
 --   @extschema@._role_closure_<model>__<gtype> (member, role, dom, depth): transitive closure of
 --     a role definition, by shortest path up to max_hierarchy_level. Self rows (member = role,
 --     depth 0, dom '') are kept only for the values of rule fields that matchers compare with
---     request fields in role calls, which checks join; they hold in every domain.
+--     request fields in role calls, which checks join; they hold in every domain. Hinted leafy,
+--     it holds the rows of roles only, and their self rows; hinted deep, it stays empty.
+--   @extschema@._role_path_<model>__<gtype>    (member, dom, path): for a tree hinted deep, each
+--     node with its roles up to the root, nearest first, in place of closure rows.
 --   @extschema@._role_node_<model>__<gtype>    (dom, member): locked by closure updates so that
 --     only updates touching the same nodes of the same domain wait for each other: FOR UPDATE on
 --     those whose closure rows they rewrite, FOR KEY SHARE on those whose closure rows they reuse.

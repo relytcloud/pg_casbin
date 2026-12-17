@@ -138,7 +138,7 @@ fn pg_enforce_in(model: &str, enforce_context: &str, request: &[&str]) -> bool {
         )
     };
     let n = request.len();
-    // A subquery of constants, unlike VALUES, is no known set.
+    // A subquery of constants is no known set.
     let row = (0..n)
         .map(|i| format!("{value} as f{i}", value = literal(request[i])))
         .join(", ");
@@ -177,15 +177,11 @@ fn pg_enforce_in(model: &str, enforce_context: &str, request: &[&str]) -> bool {
             .join("")
     );
     let want = std::iter::repeat_n(if inlined.unwrap() { "t" } else { "f" }, calls.len()).join(" ");
-    for form in ["array", "srf"] {
-        Spi::run(&format!("set pgcasbin.candidate_form = '{form}'")).unwrap();
-        assert_eq!(
-            texts(&query)[0],
-            want,
-            "enforce of constants and of fields from a row ({form}) disagree on {request:?}"
-        );
-    }
-    Spi::run("reset pgcasbin.candidate_form").unwrap();
+    assert_eq!(
+        texts(&query)[0],
+        want,
+        "enforce of constants and of fields from a row disagree on {request:?}"
+    );
     inlined.unwrap()
 }
 

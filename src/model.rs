@@ -3,21 +3,23 @@
 //! [`crate::roles`] and [`crate::matcher`]), and managed by pgcasbin.create_model/drop_model, which
 //! run as the extension owner for role pgcasbin_admin.
 
-use crate::EXTSCHEMA;
+mod cache;
+mod directives;
+mod lifecycle;
+
 use crate::matcher::{self, CandidateQueries, ExceptionQueries, FieldSet, Unescape};
-use crate::pg::UnwrapOrPgError;
+pub use cache::{model_relid_and_owner, register_relcache_callback};
 use casbin::Model as _;
+use directives::{Directive, Directives, parse_directives};
 use itertools::{Either, Itertools};
+use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
-use pgrx::spi::{SpiClient, SpiTupleTable};
-use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
-use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU8;
 use std::ops;
 use std::rc::Rc;
-use strum::IntoEnumIterator;
 
 /// Fields per rule at most, as Casbin's SQL adapters and the pgcasbin.rule view have columns
 /// v0..v5.
@@ -144,16 +146,8 @@ pub struct Model {
     role_flags: BTreeMap<Key<'g'>, RoleFlags>,
 
     // Per-backend state, not stored in pgcasbin.model.
-    /// The decision query of each [`Context`], prepared on its first enforce().
-    prepared_decisions: Memo<Context, Rc<spi::OwnedPreparedStatement>>,
-    /// The queries counting candidates while planning, prepared on first use.
-    prepared_counts: Memo<PreparedCount, Rc<spi::OwnedPreparedStatement>>,
-    /// The exceptions and default decision queries of a context's request field (see
-    /// `pgcasbin._exceptions()`), prepared on first use.
-    prepared_exceptions:
-        Memo<(Context, usize, crate::enforce::Kept), Rc<spi::OwnedPreparedStatement>>,
-    /// The has_link query of each role definition, prepared on its first has_link().
-    prepared_has_links: Memo<Key<'g'>, Rc<spi::OwnedPreparedStatement>>,
+    /// The statements kept prepared, each on first use.
+    prepared: Memo<Prepared, Rc<spi::OwnedPreparedStatement>>,
     /// Closure maintenance statements (see [`crate::roles`]), prepared on first use if
     /// `pgcasbin.cache_ivm_plans`.
     ivm_plans: Memo<crate::roles::IvmPlanKey, Rc<crate::roles::IvmPlan>>,
@@ -166,11 +160,6 @@ pub struct Model {
 /// `Key::<'p'>::new(2)` is `p2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key<const SECTION: char>(NonZeroU8);
-
-const _: () = {
-    assert!(size_of::<Key<'p'>>() == 1);
-    assert!(size_of::<Option<Key<'p'>>>() == 1);
-};
 
 impl<const SECTION: char> Key<SECTION> {
     pub const fn new(n: u8) -> Self {
@@ -239,9 +228,6 @@ pub enum PType {
     G(Key<'g'>),
 }
 
-// TODO: merge the variant into the key's byte, as 1 bit and a 7-bit key.
-const _: () = assert!(size_of::<PType>() == 2 && size_of::<Option<PType>>() == 2);
-
 impl From<Key<'p'>> for PType {
     fn from(p: Key<'p'>) -> Self {
         PType::P(p)
@@ -286,9 +272,20 @@ pub struct Context {
     pub m: Key<'m'>,
 }
 
-/// A kept query counting candidates: its context, the request field listed, and the limit it
-/// counts up to.
-pub(crate) type PreparedCount = (Context, usize, i64);
+/// A statement a model keeps prepared.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Prepared {
+    /// The decision query of a context.
+    Decision(Context),
+    /// The query counting the candidates of a context's request field up to a limit.
+    Count(Context, usize, i64),
+    /// The exceptions query of a context's request field (see `pgcasbin._exceptions()`).
+    Exceptions(Context, usize),
+    /// The default decision query of a context's request field.
+    DefaultDecision(Context, usize),
+    /// The has_link query of a role definition.
+    HasLink(Key<'g'>),
+}
 
 /// `r2, p, e, m2`
 impl fmt::Display for Context {
@@ -321,12 +318,6 @@ pub enum Token {
     P(Key<'p'>, u8),
 }
 
-// TODO: merge the variant into the key's byte, as 1 bit and a 7-bit key.
-const _: () = {
-    assert!(size_of::<Token>() == 3);
-    assert!(size_of::<Option<Token>>() == 3);
-};
-
 /// `g` section value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
 pub enum RoleDefinition {
@@ -337,11 +328,6 @@ pub enum RoleDefinition {
     #[strum(to_string = "_, _, _")]
     GroupingWithDomain,
 }
-
-const _: () = {
-    assert!(size_of::<RoleDefinition>() == 1);
-    assert!(size_of::<Option<RoleDefinition>>() == 1);
-};
 
 bitflags::bitflags! {
     /// What `#[pg_casbin.constraints]` and `#[pg_casbin.hints]` lines declare of a role definition,
@@ -357,37 +343,6 @@ bitflags::bitflags! {
         /// Hint `deep`, of a tree: each node's path to the root is kept, one row per node, in
         /// place of a closure row per role (see [`crate::roles`]).
         const DEEP = 1 << 2;
-    }
-}
-
-/// The flags a `#[pg_casbin.constraints]` line names.
-static CONSTRAINT_FLAGS: phf::Map<&str, RoleFlags> = phf::phf_map! {
-    "tree" => RoleFlags::TREE,
-};
-
-/// The flags a `#[pg_casbin.hints]` line names.
-static HINT_FLAGS: phf::Map<&str, RoleFlags> = phf::phf_map! {
-    "leafy" => RoleFlags::LEAFY,
-    "deep" => RoleFlags::DEEP,
-};
-
-#[cfg(any(test, feature = "pg_test", feature = "pg_bench"))]
-impl RoleFlags {
-    /// The directive lines declaring these flags, to follow a role definition.
-    pub fn directive_lines(self) -> String {
-        [Directive::Constraints, Directive::Hints]
-            .into_iter()
-            .filter_map(|d| {
-                let names = d
-                    .role_flags()?
-                    .flags
-                    .entries()
-                    .filter(|&(_, &f)| self.contains(f))
-                    .map(|(name, _)| name)
-                    .join(", ");
-                (!names.is_empty()).then(|| format!("{d} {names}\n"))
-            })
-            .collect()
     }
 }
 
@@ -441,8 +396,10 @@ pub enum Effect {
 /// `m = g(r.sub, p.sub) && r.obj == p.obj` gives `Matcher { expr: "g(r_sub, p_sub) && r_obj ==
 /// p_obj", r: Some(r), p: Some(p), .. }`.
 pub struct Matcher {
-    /// The expression as casbin-rs escapes it (see [`matcher::parse`]).
+    /// The expression as casbin-rs escapes it.
     pub expr: String,
+    /// `expr` parsed.
+    pub root: matcher::Parsed,
     /// The request definition whose fields it reads, which an enforce context must name.
     pub r: Option<Key<'r'>>,
     /// The policy definition whose fields it reads, which an enforce context must name.
@@ -451,11 +408,20 @@ pub struct Matcher {
     /// [`Matcher::rules`]) and the correlated request fields, compiled on first use; enforce()
     /// runs them and the planner hook inlines them.
     decision_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
-    /// [`Model::compile_candidates_query`] by effect, the policy definition whose rules it reads
-    /// and the request field, compiled on first use; None where the values cannot be listed.
-    candidates: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<CandidateQueries>>>,
-    /// [`Model::compile_exception_queries`], kept likewise.
-    exceptions: Memo<(Effect, Option<Key<'p'>>, usize), Option<Rc<ExceptionQueries>>>,
+    /// [`FieldQueries`] by effect, the policy definition whose rules it reads and the request
+    /// field, compiled on first use.
+    field_queries: Memo<(Effect, Option<Key<'p'>>, usize), FieldQueries>,
+}
+
+/// What the rules tell of one request field, given the others as $1..$n.
+#[derive(Clone)]
+pub struct FieldQueries {
+    /// The values it may take to be allowed (see [`Model::compile_candidates_query`]); None if
+    /// they cannot be listed.
+    pub candidates: Option<Rc<CandidateQueries>>,
+    /// Its default decision and the values that may be decided otherwise (see
+    /// [`Model::compile_exception_queries`]); None if it has none.
+    pub exceptions: Option<Rc<ExceptionQueries>>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -493,152 +459,6 @@ impl Matcher {
     pub fn rules(&self, p: Key<'p'>) -> Option<Key<'p'>> {
         self.expr.contains(&format!("{p}_")).then_some(p)
     }
-}
-
-/// A `#[pg_casbin.*]` comment line of a model config, about the definition it follows.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, strum::IntoStaticStr, strum::EnumIter,
-)]
-pub(crate) enum Directive {
-    /// Extra columns of a rule table.
-    #[strum(serialize = "#[pg_casbin.extra_columns]")]
-    ExtraColumns,
-    /// Constraints of a role definition.
-    #[strum(serialize = "#[pg_casbin.constraints]")]
-    Constraints,
-    /// Hints on the shape of a role definition's links.
-    #[strum(serialize = "#[pg_casbin.hints]")]
-    Hints,
-}
-
-/// The role flags a directive names, with what they are called and those supported, for errors.
-struct RoleFlagNames {
-    flags: &'static phf::Map<&'static str, RoleFlags>,
-    kind: &'static str,
-    supported: &'static str,
-}
-
-impl Directive {
-    /// What kind of definition it must follow.
-    const fn follows(self) -> &'static str {
-        match self {
-            Self::ExtraColumns => "a policy or role definition",
-            Self::Constraints | Self::Hints => "a role definition",
-        }
-    }
-
-    const fn role_flags(self) -> Option<RoleFlagNames> {
-        match self {
-            Self::ExtraColumns => None,
-            Self::Constraints => Some(RoleFlagNames {
-                flags: &CONSTRAINT_FLAGS,
-                kind: "constraint",
-                supported: "tree",
-            }),
-            Self::Hints => Some(RoleFlagNames {
-                flags: &HINT_FLAGS,
-                kind: "hint",
-                supported: "leafy, deep",
-            }),
-        }
-    }
-}
-
-/// A section of a model config, as its header names it.
-#[derive(Clone, Copy, PartialEq, Eq, strum::EnumString)]
-#[strum(serialize_all = "snake_case")]
-enum Section {
-    RequestDefinition,
-    PolicyDefinition,
-    RoleDefinition,
-    PolicyEffect,
-    Matchers,
-}
-
-/// The `#[pg_casbin.*]` lines of a model config, which Casbin skips as comments.
-#[derive(Default)]
-struct Directives {
-    /// SQL column definitions by the policy or role definition they follow.
-    extra_columns: HashMap<PType, String>,
-    /// Constraints and hints by the role definition they follow.
-    role_flags: BTreeMap<Key<'g'>, RoleFlags>,
-}
-
-/// The directives of a model config, each on the line after the definition it is about:
-///
-/// ```text
-/// [policy_definition]
-/// p = sub, obj, act
-/// #[pg_casbin.extra_columns] product text not null, created_at timestamptz default now()
-/// [role_definition]
-/// g2 = _, _, _
-/// #[pg_casbin.constraints] tree
-/// #[pg_casbin.hints] leafy
-/// ```
-///
-/// gives extra columns `{p: "product text not null, created_at timestamptz default now()"}` and
-/// role flags `{g2: TREE | LEAFY}`.
-fn parse_directives(conf: &str) -> Result<Directives, Error> {
-    let mut directives = Directives::default();
-    let mut flagged = HashSet::new();
-    let (mut section, mut key) = (None, None);
-    for line in conf.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            (section, key) = (name.parse::<Section>().ok(), None);
-        } else if let Some((directive, value)) =
-            Directive::iter().find_map(|d| Some((d, line.strip_prefix(<&str>::from(d))?)))
-        {
-            let misplaced = || Error::MisplacedDirective(directive, line.to_owned());
-            let key: &str = key.ok_or_else(misplaced)?;
-            let unloaded = |()| Error::DirectiveOfUnloadedDefinition(directive, key.to_owned());
-            let duplicate = || Error::DuplicateDirective(directive, key.to_owned());
-            match (directive.role_flags(), section) {
-                (Some(names), Some(Section::RoleDefinition)) => {
-                    let gtype: Key<'g'> = key.parse().map_err(unloaded)?;
-                    if !flagged.insert((directive, gtype)) {
-                        return Err(duplicate());
-                    }
-                    let flags = value.split(',').map(str::trim).try_fold(
-                        RoleFlags::empty(),
-                        |flags, name| {
-                            let flag = names.flags.get(&name.to_lowercase()).ok_or_else(|| {
-                                Error::UnknownRoleFlag {
-                                    kind: names.kind,
-                                    supported: names.supported,
-                                    role: key.to_owned(),
-                                    name: name.to_owned(),
-                                }
-                            })?;
-                            Ok::<_, Error>(flags | *flag)
-                        },
-                    )?;
-                    *directives.role_flags.entry(gtype).or_default() |= flags;
-                }
-                (None, Some(s @ (Section::PolicyDefinition | Section::RoleDefinition))) => {
-                    let ptype = match s {
-                        Section::PolicyDefinition => key.parse().map(PType::P),
-                        _ => key.parse().map(PType::G),
-                    }
-                    .map_err(unloaded)?;
-                    if directives
-                        .extra_columns
-                        .insert(ptype, value.trim().to_owned())
-                        .is_some()
-                    {
-                        return Err(duplicate());
-                    }
-                }
-                _ => return Err(misplaced()),
-            }
-        } else if line.starts_with("#[pg_casbin.") {
-            return Err(Error::UnknownDirective(line.to_owned()));
-        } else if !line.starts_with(['#', ';'])
-            && let Some((name, _)) = line.split_once('=')
-        {
-            key = Some(name.trim());
-        }
-    }
-    Ok(directives)
 }
 
 impl Model {
@@ -737,71 +557,46 @@ impl Model {
             return Err(Error::SubjectPriorityWithoutRoles);
         }
 
-        let matchers = required::<'m'>(value)?
-            .map(|(_, value)| Matcher {
+        let matchers = required::<'m'>(value)?.map(|(_, value)| {
+            Ok(Matcher {
                 expr: value.to_owned(),
+                root: matcher::parse(value)?,
                 r: None,
                 p: None,
                 decision_queries: Memo::default(),
-                candidates: Memo::default(),
-                exceptions: Memo::default(),
+                field_queries: Memo::default(),
             })
-            .collect();
+        });
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
             return Err(Error::WildcardWithoutDomain);
         }
         let Directives {
             extra_columns,
             role_flags,
-        } = parse_directives(conf)?;
+        } = parse_directives(conf, |ptype| match ptype {
+            PType::P(p) => p.offset() < policies.len(),
+            PType::G(g) => g.offset() < roles.len(),
+        })?;
         let mut model = Model {
             requests,
             policies,
             roles,
             effects,
-            matchers,
+            matchers: matchers.collect::<Result<_, Error>>()?,
             name: name.to_owned(),
             max_hierarchy_level,
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             extra_columns,
             role_flags,
-            prepared_decisions: Memo::default(),
-            prepared_counts: Memo::default(),
-            prepared_exceptions: Memo::default(),
-            prepared_has_links: Memo::default(),
+            prepared: Memo::default(),
             ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
         };
-        if let Some(ptype) = model.extra_columns.keys().find(|&&t| match t {
-            PType::P(p) => model.policies.get(p.offset()).is_none(),
-            PType::G(g) => model.role(g).is_none(),
-        }) {
-            return Err(Error::DirectiveOfUnloadedDefinition(
-                Directive::ExtraColumns,
-                ptype.to_string(),
-            ));
-        }
-        for (&gtype, &flags) in &model.role_flags {
-            if model.role(gtype).is_none() {
-                let directive = if flags.contains(RoleFlags::TREE) {
-                    Directive::Constraints
-                } else {
-                    Directive::Hints
-                };
-                return Err(Error::DirectiveOfUnloadedDefinition(
-                    directive,
-                    gtype.to_string(),
-                ));
-            }
-            if flags.contains(RoleFlags::DEEP) && !flags.contains(RoleFlags::TREE) {
-                return Err(Error::DeepWithoutTree(gtype.to_string()));
-            }
-        }
         // Casbin binds one r and one p definition per enforce context.
         let reads = Key::<'m'>::all()
             .zip(&model.matchers)
             .map(|(k, matcher)| {
-                let (rs, ps) = model.definitions_read(&*matcher::parse(&matcher.expr)?);
+                let (rs, ps) = model.definitions_read(&matcher.root);
                 let unbindable = |first: String, second: String| Error::UnbindableMatcher {
                     matcher: k.to_string(),
                     first,
@@ -922,8 +717,7 @@ impl Model {
         if matcher.r.is_some_and(|r| r != enforce_context.r)
             || matcher.p.is_some_and(|p| p != enforce_context.p)
         {
-            let root = matcher::parse(&matcher.expr).expect("compiled matcher parses");
-            let unbound = matcher::variables(&root)
+            let unbound = matcher::variables(&matcher.root)
                 .find(|v| {
                     self.token(v).is_some_and(|token| match token {
                         Token::R(r, _) => r != enforce_context.r,
@@ -953,115 +747,49 @@ impl Model {
         .expect("a matcher compiles with every effect and rules")
     }
 
-    /// The values request field `field` may take to be allowed in `enforce_context`, given the
-    /// other fields as $1..$n (see [`Model::compile_candidates_query`]); None if they cannot be
-    /// listed.
-    pub fn candidates(
-        &self,
-        enforce_context: Context,
-        field: usize,
-    ) -> Option<Rc<CandidateQueries>> {
+    /// The queries of request field `field` in `enforce_context`.
+    pub fn field_queries(&self, enforce_context: Context, field: usize) -> FieldQueries {
         let m = &self.matchers[enforce_context.m];
         let (effect, rules) = (self.effects[enforce_context.e], m.rules(enforce_context.p));
-        let Ok(queries) = m
-            .candidates
-            .get_or_try_insert_with::<std::convert::Infallible>(
-                (effect, rules, field),
-                |_| false,
-                || {
-                    Ok(self
-                        .compile_candidates_query(m, effect, rules, field)
-                        .expect("a matcher compiles")
-                        .map(Rc::from))
-                },
-            );
-        queries
-    }
-
-    /// The default decision of request field `field` in `enforce_context` and the values that
-    /// may be decided otherwise (see [`Model::compile_exception_queries`]); None if it has none.
-    pub fn exceptions(
-        &self,
-        enforce_context: Context,
-        field: usize,
-    ) -> Option<Rc<ExceptionQueries>> {
-        let m = &self.matchers[enforce_context.m];
-        let (effect, rules) = (self.effects[enforce_context.e], m.rules(enforce_context.p));
-        let Ok(queries) = m
-            .exceptions
-            .get_or_try_insert_with::<std::convert::Infallible>(
-                (effect, rules, field),
-                |_| false,
-                || {
-                    Ok(self
-                        .compile_exception_queries(m, effect, rules, field)
-                        .expect("a matcher compiles")
-                        .map(Rc::from))
-                },
-            );
-        queries
-    }
-
-    /// The model `name` from this backend's cache, compiled from pgcasbin.model on first use; None
-    /// if there is no such model.
-    pub fn cached(name: &str) -> Result<Option<Rc<Self>>, crate::Error> {
-        // Drops the cached models if pgcasbin.model changed.
-        let _ = model_relid_and_owner();
-        if let Some(model) = MODELS.with(|cache| cache.borrow_mut().get(name)) {
-            return Ok(Some(model));
-        }
-        let model = Spi::connect(|client| {
-            #[allow(deprecated)]
-            let stored = client.select(&stored_model_query(""), Some(1), &[name.into()])?;
-            compile_stored(name, stored)
-        })?;
-        let Some(model) = model else {
-            return Ok(None);
+        let compile = || {
+            Ok::<_, matcher::Error>(FieldQueries {
+                candidates: self
+                    .compile_candidates_query(m, effect, rules, field)?
+                    .map(Rc::new),
+                exceptions: self
+                    .compile_exception_queries(m, effect, rules, field)?
+                    .map(Rc::new),
+            })
         };
-        let model = Rc::new(model);
-        let capacity = usize::try_from(MODEL_CACHE_SIZE.get()).unwrap_or(1);
-        MODELS.with(|cache| cache.borrow_mut().insert(name, model.clone(), capacity));
-        Ok(Some(model))
+        m.field_queries
+            .get_or_try_insert_with((effect, rules, field), |_| false, compile)
+            .expect("a matcher compiles")
     }
 
-    /// The decision query of `enforce_context`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_decision<E>(
+    /// The value that `query` selects for `args`, with the plan the model keeps as `kept`, if
+    /// given, prepared on first use.
+    pub(crate) fn select_prepared<T: FromDatum + IntoDatum, Q: AsRef<str>>(
         &self,
-        enforce_context: Context,
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_decisions
-            .get_or_try_insert_with(enforce_context, |_| false, prepare)
-    }
-
-    /// The query counting the candidates of `count`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_count<E>(
-        &self,
-        count: PreparedCount,
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_counts
-            .get_or_try_insert_with(count, |_| false, prepare)
-    }
-
-    /// A kept statement of `field`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_exceptions<E>(
-        &self,
-        field: (Context, usize, crate::enforce::Kept),
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_exceptions
-            .get_or_try_insert_with(field, |_| false, prepare)
-    }
-
-    /// The has_link query of role definition `g`, prepared by `prepare` on first use.
-    pub(crate) fn prepared_has_link<E>(
-        &self,
-        g: Key<'g'>,
-        prepare: impl FnOnce() -> Result<Rc<spi::OwnedPreparedStatement>, E>,
-    ) -> Result<Rc<spi::OwnedPreparedStatement>, E> {
-        self.prepared_has_links
-            .get_or_try_insert_with(g, |_| false, prepare)
+        kept: Option<Prepared>,
+        args: &[DatumWithOid],
+        query: impl FnOnce() -> Q,
+    ) -> spi::Result<Option<T>> {
+        Spi::connect(|client| {
+            let prepare = || {
+                let types = args.iter().map(|arg| PgOid::from(arg.oid())).collect_vec();
+                Ok::<_, spi::Error>(Rc::new(client.prepare(query().as_ref(), &types)?.keep()))
+            };
+            let statement = match kept {
+                Some(kept) => self
+                    .prepared
+                    .get_or_try_insert_with(kept, |_| false, prepare)?,
+                None => prepare()?,
+            };
+            client
+                .select(&*statement, Some(1), args)?
+                .first()
+                .get_one::<T>()
+        })
     }
 
     /// Maintenance plan `key`, kept by an earlier call unless `stale`, or else from `prepare`.
@@ -1106,18 +834,13 @@ impl Model {
     fn find_reflexive_columns(&self, g: Key<'g'>) -> Vec<(Key<'p'>, usize)> {
         self.matchers
             .iter()
-            .filter_map(|m| Some((m, m.p?, matcher::parse(&m.expr).ok()?)))
-            .flat_map(|(m, p, root)| {
-                let bound = matcher::Bound {
-                    model: self,
-                    r: m.r,
-                    p: m.p,
-                };
-                matcher::conjuncts(&root)
-                    .filter_map(|term| bound.role_join(term))
-                    .filter(|&(_, role, _, _)| role == g)
-                    .map(|(_, _, _, j)| (p, j))
-                    .collect::<Vec<_>>()
+            .filter_map(|m| Some((m, m.p?)))
+            .flat_map(|(m, p)| {
+                let bound = self.bound(m);
+                matcher::conjuncts(&m.root)
+                    .filter_map(move |term| bound.role_join(term))
+                    .filter(move |&(_, role, _, _)| role == g)
+                    .map(move |(_, _, _, j)| (p, j))
             })
             .unique()
             .collect()
@@ -1204,499 +927,15 @@ impl fmt::Display for Model {
     }
 }
 
-/// Selects model $1's conf, max_hierarchy_level and role_domain_wildcard, NULL where `options`
-/// leaves them unset. Upgrade scripts before 0.4.0 refresh models while `options` is still named
-/// `compiled`.
-#[deprecated(
-    since = "0.4.0",
-    note = "remove in 1.0.0 with upgrades from before 0.4.0; read `options` directly"
-)]
-fn stored_model_query(locking_clause: &str) -> String {
-    let option = |key: &str| {
-        format!("(coalesce(to_jsonb(m)->'options', to_jsonb(m)->'compiled')->>'{key}')")
-    };
-    format!(
-        "SELECT m.conf, {level}::int, {wildcard} FROM {EXTSCHEMA}.model m WHERE m.name = $1 {locking_clause}",
-        level = option("max_hierarchy_level"),
-        wildcard = option("role_domain_wildcard"),
-    )
-}
-
-/// Model names: at most 32 lowercase letters, digits and single underscores, starting with a
-/// letter, so they can be part of table names.
-fn check_name(name: &str) -> Result<(), crate::Error> {
-    let bytes = name.as_bytes();
-    let valid = name.len() <= 32
-        && bytes.first().is_some_and(u8::is_ascii_lowercase)
-        && !name.ends_with('_')
-        && !name.contains("__")
-        && bytes
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
-    valid.ok_or_else(|| crate::Error::InvalidModelName(name.to_owned()))
-}
-
-thread_local! {
-    /// pgcasbin.model's oid and owner, InvalidOid until read and again once pgcasbin.model changes,
-    /// when [`MODELS`] is dropped at the next access as well.
-    static CATALOG: Cell<(pg_sys::Oid, pg_sys::Oid)> =
-        const { Cell::new((pg_sys::InvalidOid, pg_sys::InvalidOid)) };
-    /// This backend's compiled models.
-    static MODELS: RefCell<ModelCache> = RefCell::default();
-}
-
-/// Compiled models by name, dropping the least recently used beyond a capacity.
-#[derive(Default)]
-struct ModelCache {
-    /// Each model with the [`clock`](Self::clock) of its last use.
-    models: HashMap<String, (Rc<Model>, u64)>,
-    /// Uses so far, which orders them.
-    clock: u64,
-}
-
-/// `pgcasbin.model_cache_size`, the compiled models each backend keeps.
-static MODEL_CACHE_SIZE: GucSetting<i32> = GucSetting::<i32>::new(64);
-
-pub fn register_gucs() {
-    GucRegistry::define_int_guc(
-        c"pgcasbin.model_cache_size",
-        c"Compiled models each session keeps.",
-        c"Beyond this many, the least recently used model is dropped and compiled again on its next use.",
-        &MODEL_CACHE_SIZE,
-        1,
-        i32::MAX,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-}
-
-impl ModelCache {
-    fn get(&mut self, name: &str) -> Option<Rc<Model>> {
-        self.clock += 1;
-        let (model, used) = self.models.get_mut(name)?;
-        *used = self.clock;
-        Some(model.clone())
-    }
-
-    fn insert(&mut self, name: &str, model: Rc<Model>, capacity: usize) {
-        while self.models.len() >= capacity
-            && let Some(least_recently_used) = self
-                .models
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(name, _)| name.clone())
-        {
-            self.models.remove(&least_recently_used);
-        }
-        self.clock += 1;
-        self.models.insert(name.to_owned(), (model, self.clock));
-    }
-
-    fn remove(&mut self, name: &str) {
-        self.models.remove(name);
-    }
-
-    fn clear(&mut self) {
-        self.models.clear();
-    }
-}
-
-unsafe extern "C-unwind" fn on_relcache(_arg: pg_sys::Datum, relid: pg_sys::Oid) {
-    if relid == pg_sys::InvalidOid || CATALOG.with(|cell| cell.get().0 == relid) {
-        CATALOG.take();
-    }
-}
-
-/// Clears this backend's cached models when pgcasbin.model changes (see [`invalidate_model_relcache`]).
-pub fn register_relcache_callback() {
-    unsafe { pg_sys::CacheRegisterRelcacheCallback(Some(on_relcache), pg_sys::Datum::from(0)) }
-}
-
-/// Makes every backend drop its cached models at its next access.
-fn invalidate_model_relcache() {
-    unsafe { pg_sys::CacheInvalidateRelcacheByRelid(model_relid_and_owner().0) }
-}
-
-/// (relid, owner) of relation `pgcasbin.model`, read on first call and again after it changes,
-/// which also drops the cached models.
-pub fn model_relid_and_owner() -> (pg_sys::Oid, pg_sys::Oid) {
-    let catalog = CATALOG.get();
-    if catalog.0 != pg_sys::InvalidOid {
-        catalog
-    } else {
-        MODELS.with(|cache| cache.borrow_mut().clear());
-        let (relid, owner) = Spi::connect(|client| {
-            client.select(
-                &format!("select oid, relowner from pg_catalog.pg_class where oid = '{EXTSCHEMA}.model'::pg_catalog.regclass"),
-                Some(1),
-                &[],
-            )?
-            .first()
-            .get_two::<pg_sys::Oid, pg_sys::Oid>()
-        })
-        .unwrap_or_pg_error();
-        let catalog = (
-            relid.expect("the model table exists"),
-            owner.expect("the model table has an owner"),
-        );
-        CATALOG.set(catalog);
-        catalog
-    }
-}
-
-/// Parses and compiles a Casbin model; creates its rule tables, views, closure partitions, indexes,
-/// statistics and triggers. Matchers are parsed by casbin-rs and translated to SQL: `&&`,
-/// `||`, `!`, comparisons and `in` on r/p fields and literals, role calls (g, g2, ...),
-/// keyMatch, and keyMatch2..5, regexMatch, globMatch, ipMatch (evaluated by casbin-rs through
-/// SQL functions such as pgcasbin.key_match2). All five Casbin effects are supported, ordered as in
-/// casbin-go. Sections may hold several definitions (r2, p2, e2, m2, ...), chosen per enforce()
-/// call. eval(), attribute access, role-name matching functions and conditional role links are
-/// rejected.
-/// max_hierarchy_level: role links followed at most, as in casbin-go.
-/// role_domain_wildcard: role links in this domain apply in every domain, like Casbin with a
-/// keyMatch domain matching function and '*' links.
-#[pg_extern(volatile, security_definer)]
-fn create_model(
-    conf: &str,
-    model: default!(&str, "'default'"),
-    max_hierarchy_level: default!(i32, 10),
-    role_domain_wildcard: default!(Option<&str>, "NULL"),
-) -> Result<(), crate::Error> {
-    check_name(model)?;
-    let compiled = Model::try_new(model, conf, max_hierarchy_level, role_domain_wildcard).map_err(
-        |source| crate::Error::Config {
-            name: model.to_owned(),
-            source,
-        },
-    )?;
-    for (ptype, columns) in &compiled.extra_columns {
-        crate::pg::is_column_list(columns).ok_or_else(|| crate::Error::InvalidExtraColumns {
-            ptype: ptype.to_string(),
-            columns: columns.clone(),
-        })?;
-    }
-    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        lock_model_table(client)?;
-        let inserted = client
-            .update(
-                &format!(
-                    "INSERT INTO {EXTSCHEMA}.model (name, conf, options)
-                    VALUES ($1, $2, pg_catalog.jsonb_strip_nulls(pg_catalog.jsonb_build_object(
-                        'max_hierarchy_level', $3::int, 'role_domain_wildcard', $4::text)))
-                    ON CONFLICT (name) DO NOTHING
-                    RETURNING 1"
-                ),
-                None,
-                &[
-                    model.into(),
-                    conf.into(),
-                    max_hierarchy_level.into(),
-                    role_domain_wildcard.into(),
-                ],
-            )?
-            .len();
-        (inserted > 0).ok_or_else(|| crate::Error::ModelExists(model.to_owned()))?;
-        create_model_relations(client, &compiled, true)
-    })?;
-    invalidate_model_relcache();
-    Ok(())
-}
-
-/// Creates `model`'s tables, views and suggested indexes, with the rows a new model starts with
-/// if `seed`.
-fn create_model_relations(
-    client: &mut SpiClient,
-    model: &Model,
-    seed: bool,
-) -> Result<(), crate::Error> {
-    // Seeded before indexes are built, which estimate the tables' sizes.
-    let seeds = model.seed_stmt_iter().filter(|_| seed);
-    for sql in model
-        .create_stmt_iter()
-        .chain(seeds)
-        .chain(model.create_suggested_index_stmt_iter())
-    {
-        client.update(sql.as_str(), None, &[])?;
-    }
-    create_rule_view(client)?;
-    grant_model_relations(client, &model.name)?;
-    record_dependencies_on_model(client, &model.name)
-}
-
-/// Grants the tables and views of model `name` to roles pgcasbin_reader and pgcasbin_writer.
-fn grant_model_relations(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
-    let grant_stmt = client
-        .select(&Model::grant_stmt_query(name), Some(1), &[])?
-        .first()
-        .get_one::<&str>()?;
-    if let Some(grant_stmt) = grant_stmt {
-        client.update(grant_stmt, None, &[])?;
-    }
-    Ok(())
-}
-
-/// Drops the tables and views of model `name`, whose row of pgcasbin.model is gone.
-fn drop_model_relations(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
-    create_rule_view(client)?;
-    client.update(
-        &format!("DROP VIEW IF EXISTS {EXTSCHEMA}.rule_{name}"),
-        None,
-        &[],
-    )?;
-    let drop_stmt = client
-        .select(
-            &Model::tables_query(
-                name,
-                "'DROP TABLE ' || pg_catalog.string_agg(oid::pg_catalog.regclass::text, ', ')",
-            ),
-            Some(1),
-            &[],
-        )?
-        .first()
-        .get_one::<&str>()?;
-    if let Some(drop_stmt) = drop_stmt {
-        client.update(drop_stmt, None, &[])?;
-    }
-    Ok(())
-}
-
-/// Model `name` compiled from its row of pgcasbin.model, read with `locking_clause`.
-fn stored_model(
-    client: &mut SpiClient,
-    name: &str,
-    locking_clause: &str,
-) -> Result<Option<Model>, crate::Error> {
-    #[allow(deprecated)]
-    let stored = client.update(&stored_model_query(locking_clause), Some(1), &[name.into()])?;
-    compile_stored(name, stored)
-}
-
-/// Model `name` compiled from the row `stored_model_query` selected, if any.
-fn compile_stored(name: &str, stored: SpiTupleTable) -> Result<Option<Model>, crate::Error> {
-    if stored.is_empty() {
-        return Ok(None);
-    }
-    let (conf, level, wildcard) = stored.first().get_three::<String, i32, String>()?;
-    let model = Model::try_new(
-        name,
-        &conf.unwrap_or_default(),
-        level.unwrap_or(DEFAULT_MAX_HIERARCHY_LEVEL),
-        wildcard.as_deref(),
-    )
-    .map_err(|source| crate::Error::Config {
-        name: name.to_owned(),
-        source,
-    })?;
-    Ok(Some(model))
-}
-
-/// On a logical replication subscriber, creates the tables of a model whose row of pgcasbin.model
-/// is replicated, or drops them with it; the subscription copies their rows once refreshed. Its
-/// trigger is enabled for replicas only, as create_model and drop_model do this on the primary.
-#[pg_trigger(
-    sql = "CREATE FUNCTION \"_model_changed\"() RETURNS TRIGGER LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';"
-)]
-fn model_changed<'a>(
-    trigger: &'a PgTrigger<'a>,
-) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, crate::Error> {
-    let name = |row: PgHeapTuple<'_, AllocatedByPostgres>| {
-        let name = row.get_by_name::<String>("name").ok().flatten();
-        name.expect("model rows have a name")
-    };
-    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        if let Some(new) = trigger.new() {
-            let compiled =
-                stored_model(client, &name(new), "")?.expect("the inserted model is stored");
-            create_model_relations(client, &compiled, false)
-        } else if let Some(old) = trigger.old() {
-            drop_model_relations(client, &name(old))
-        } else {
-            Ok(())
-        }
-    })?;
-    invalidate_model_relcache();
-    Ok(None)
-}
-
-/// Makes DROP EXTENSION drop model `name`'s tables and views and pgcasbin.rule. They are not
-/// members of the extension, so pg_dump dumps them, without this dependency, which refresh_model
-/// adds back.
-fn record_dependencies_on_model(client: &mut SpiClient, name: &str) -> Result<(), crate::Error> {
-    let extension = pg_sys::ObjectAddress {
-        classId: pg_sys::ExtensionRelationId,
-        objectId: unsafe { pg_sys::get_extension_oid(c"pg_casbin".as_ptr(), false) },
-        objectSubId: 0,
-    };
-    client
-        .select(
-            &format!(
-                "SELECT r.oid FROM ({tables} UNION ALL SELECT pg_catalog.to_regclass($1)
-                    UNION ALL SELECT pg_catalog.to_regclass('{EXTSCHEMA}.rule')) r(oid)
-                WHERE r.oid IS NOT NULL AND NOT EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_depend d
-                    WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = r.oid
-                    AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass)",
-                tables = Model::tables_query(name, "oid::pg_catalog.regclass")
-            ),
-            None,
-            &[format!("{EXTSCHEMA}.rule_{name}").into()],
-        )?
-        .try_for_each(|row| {
-            let relation = pg_sys::ObjectAddress {
-                classId: pg_sys::RelationRelationId,
-                objectId: row.get::<pg_sys::Oid>(1)?.unwrap_or_default(),
-                objectSubId: 0,
-            };
-            unsafe {
-                pg_sys::recordDependencyOn(
-                    &relation,
-                    &extension,
-                    pg_sys::DependencyType::DEPENDENCY_AUTO,
-                )
-            };
-            Ok::<_, pgrx::spi::SpiError>(())
-        })?;
-    Ok(())
-}
-
-/// Makes transactions that change pgcasbin.model run in turn until commit: each rebuilds view
-/// pgcasbin.rule from the models it sees, so it must see the ones before it.
-fn lock_model_table(client: &mut SpiClient) -> Result<(), crate::Error> {
-    client.update(
-        &format!("LOCK TABLE {EXTSCHEMA}.model IN SHARE ROW EXCLUSIVE MODE"),
-        None,
-        &[],
-    )?;
-    Ok(())
-}
-
-/// Creates or replaces view pgcasbin.rule over the views of the models in pgcasbin.model.
-fn create_rule_view(client: &mut SpiClient) -> Result<(), crate::Error> {
-    let create_stmt = client
-        .select(&Model::create_rule_view_query(), Some(1), &[])?
-        .first()
-        .get_one::<&str>()?
-        .expect("an aggregate selects a row");
-    client.update(create_stmt, None, &[])?;
-    Ok(())
-}
-
-/// Drops a model and all of its rules.
-#[pg_extern(volatile, security_definer)]
-fn drop_model(model: &str) -> Result<(), crate::Error> {
-    check_name(model)?;
-    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        lock_model_table(client)?;
-        let deleted = client
-            .update(
-                &format!("delete from {EXTSCHEMA}.model where name = $1 returning 1"),
-                None,
-                &[model.into()],
-            )?
-            .len();
-        (deleted > 0).ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        drop_model_relations(client, model)
-    })?;
-    invalidate_model_relcache();
-    Ok(())
-}
-
-/// The tables of model `model`, rule and derived, which a logical replication publication of it
-/// lists.
-#[pg_extern(
-    stable,
-    parallel_safe,
-    sql = "CREATE FUNCTION \"model_tables\"(\"model\" text) RETURNS SETOF regclass STABLE PARALLEL SAFE STRICT LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';"
-)]
-fn model_tables(model: &str) -> Result<SetOfIterator<'static, pg_sys::Oid>, crate::Error> {
-    let tables = pgrx::spi::Spi::connect(|client| {
-        let query = format!(
-            "{tables} ORDER BY relname",
-            tables = Model::tables_query(model, "oid")
-        );
-        client
-            .select(&query, None, &[])?
-            .map(|row| row.get::<pg_sys::Oid>(1).map(Option::unwrap_or_default))
-            .collect::<Result<Vec<_>, _>>()
-    })?;
-    Ok(SetOfIterator::new(tables))
-}
-
-/// Compiles a model from its stored conf and options with the installed pg_casbin, adds missing
-/// materialized tables, re-creates the indexes and statistics derived from it and rebuilds its role
-/// closures. Rules are kept.
-#[pg_extern(volatile, security_definer)]
-fn refresh_model(model: &str) -> Result<(), crate::Error> {
-    check_name(model)?;
-    crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        lock_model_table(client)?;
-        let compiled = stored_model(client, model, "FOR UPDATE")?
-            .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
-        MODELS.with(|cache| cache.borrow_mut().remove(model));
-        let drop_stmt = client
-            .select(
-                compiled.drop_suggested_indexes_query().as_str(),
-                Some(1),
-                &[],
-            )?
-            .first()
-            .get_one::<&str>()?;
-        // A model's tables are its own, not members of the extension, also when an upgrade script
-        // refreshes it.
-        // SAFETY: Postgres globals, used by this backend's thread only.
-        unsafe {
-            crate::pg::scope(
-                (
-                    &raw mut pg_sys::creating_extension,
-                    &raw mut pg_sys::CurrentExtensionObject,
-                ),
-                (false, pg_sys::InvalidOid),
-                || {
-                    // Adds those an older pg_casbin did not create.
-                    let (tables, create_stmts): (Vec<_>, Vec<_>) = compiled
-                        .derived_table_iter()
-                        .map(|table| (table.to_string(), table.create_stmt()))
-                        .unzip();
-                    let create_stmt = client
-                        .select(
-                            "SELECT pg_catalog.string_agg(s, '; ')
-                            FROM ROWS FROM (pg_catalog.unnest($1::text[]), pg_catalog.unnest($2::text[])) u(t, s)
-                            WHERE pg_catalog.to_regclass(t) IS NULL",
-                            Some(1),
-                            &[tables.into(), create_stmts.into()],
-                        )?
-                        .first()
-                        .get_one::<&str>()?;
-                    [create_stmt, drop_stmt]
-                        .into_iter()
-                        .flatten()
-                        .try_for_each(|stmt| client.update(stmt, None, &[]).map(drop))?;
-                    compiled
-                        .create_suggested_index_stmt_iter()
-                        .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
-                    client.update(&compiled.create_view_stmt(), None, &[])?;
-                    create_rule_view(client)?;
-                    grant_model_relations(client, model)?;
-                    record_dependencies_on_model(client, model)
-                },
-            )
-        }?;
-        crate::roles::refresh(client, model, None)
-    })?;
-    invalidate_model_relcache();
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::matcher::Unescape;
 
-    fn ptype(ptype: &str) -> PType {
+    pub(super) fn ptype(ptype: &str) -> PType {
         ptype.parse().unwrap()
     }
 
-    const RBAC_DOM: &str = "
+    pub(crate) const RBAC_DOM: &str = "
 [request_definition]
 r = sub, dom, obj, act
 [policy_definition]
@@ -1723,7 +962,7 @@ e = priority(p.eft) || deny
 m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \"*\") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant)
 ";
 
-    fn compile(conf: &str, level: i32, wildcard: Option<&str>) -> Result<Model, String> {
+    pub(crate) fn compile(conf: &str, level: i32, wildcard: Option<&str>) -> Result<Model, String> {
         Model::try_new("test", conf, level, wildcard).map_err(|e| e.to_string())
     }
 
@@ -1746,140 +985,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert!(
             c.decision_query(Context::default(), FieldSet::default())
                 .contains("not exists")
-        );
-    }
-
-    #[test]
-    fn lists_candidates_of_fields_read_by_rule_comparisons() {
-        let c = compile(RBAC_DOM, 10, None).unwrap();
-        let candidates = |field| c.candidates(Context::default(), field);
-        // r.obj through g2's closure and r.sub through g's in domain $2; only allow rules can
-        // allow. r.dom is listed by its equality; g, where it is the domain, is taken as true.
-        let obj = candidates(2).unwrap();
-        let obj = &obj.list_query;
-        assert!(
-            obj.starts_with("select listed.v from") && obj.contains("select c.member as v from"),
-            "{obj}"
-        );
-        assert!(
-            obj.contains("c.role = p.v2") && obj.contains("p.v4 = 'allow'"),
-            "{obj}"
-        );
-        let dom = candidates(1).unwrap();
-        let dom = &dom.list_query;
-        assert!(dom.starts_with("select p.v1 from"), "{dom}");
-        assert!(candidates(0).unwrap().list_query.contains("c.dom = $2"));
-        // The lists are the values allowed when only allow rules decide, except r.dom's.
-        assert!((0..3).all(|field| !candidates(field).unwrap().exact));
-        let allow = compile(
-            &RBAC_DOM.replace(" && !some(where (p.eft == deny))", ""),
-            10,
-            None,
-        )
-        .unwrap();
-        let exact = |field| allow.candidates(Context::default(), field).unwrap().exact;
-        assert!(exact(0) && !exact(1) && exact(2));
-        // In g(r.sub, p.sub, r.sub) the domain would compare with the listed field, NULL there.
-        let own_domain = compile(
-            &RBAC_DOM.replace("g(r.sub, p.sub, r.dom)", "g(r.sub, p.sub, r.sub)"),
-            10,
-            None,
-        )
-        .unwrap();
-        assert!(own_domain.candidates(Context::default(), 0).is_none());
-        // keyMatch lists a pattern without `*`; one with may allow any key.
-        let keys = compile(
-            &RBAC_DOM.replace("g2(r.obj, p.obj)", "keyMatch(r.obj, p.obj)"),
-            10,
-            None,
-        )
-        .unwrap();
-        let obj = keys.candidates(Context::default(), 2).unwrap();
-        assert!(
-            obj.list_query.contains("strpos(p.v2, '*') = 0"),
-            "{list_query}",
-            list_query = obj.list_query
-        );
-        assert!(
-            obj.open_condition
-                .as_deref()
-                .unwrap()
-                .contains("strpos(p.v2, '*') > 0"),
-            "{:?}",
-            obj.open_condition
-        );
-        // Each alternative of a disjunction lists its values, or opens the list when it names
-        // none: the parent's alternative, when a rule matches it.
-        let or = compile(
-            &RBAC_DOM
-                .replace("r = sub, dom, obj, act", "r = sub, dom, obj, act, parent")
-                .replace(
-                    "g2(r.obj, p.obj)",
-                    "(r.obj == p.obj || g2(r.obj, p.obj) || (r.parent != \"\" && g2(r.parent, p.obj)))",
-                ),
-            10,
-            None,
-        )
-        .unwrap();
-        let obj = or.candidates(Context::default(), 2).unwrap();
-        assert!(
-            obj.list_query.starts_with("select p.v2 from")
-                && obj.list_query.contains(" union all select listed.v from"),
-            "{list_query}",
-            list_query = obj.list_query
-        );
-        let open = obj.open_condition.as_deref().unwrap();
-        assert!(
-            open.contains("($5 <> '')") && !open.contains("$3"),
-            "{open}"
-        );
-        // An alternative reading the field other than by naming values may allow any value once
-        // a rule matches the rest of the matcher.
-        let any = compile(
-            &RBAC_DOM.replace("g2(r.obj, p.obj)", "(g2(r.obj, p.obj) || r.obj != \"x\")"),
-            10,
-            None,
-        )
-        .unwrap();
-        let open = any
-            .candidates(Context::default(), 2)
-            .unwrap()
-            .open_condition
-            .clone()
-            .unwrap();
-        assert!(
-            open.contains("($4 = p.v3)") && !open.contains("$3"),
-            "{open}"
-        );
-        // Without a deny, a deny-override model allows what no rule names.
-        let deny = compile(
-            &RBAC_DOM.replace(
-                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
-                "!some(where (p.eft == deny))",
-            ),
-            10,
-            None,
-        )
-        .unwrap();
-        assert!(deny.candidates(Context::default(), 2).is_none());
-    }
-
-    #[test]
-    fn drops_alternatives_a_role_call_implies() {
-        let either = compile(
-            &RBAC_DOM.replace(
-                "g2(r.obj, p.obj)",
-                "(keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))",
-            ),
-            10,
-            None,
-        )
-        .unwrap();
-        let decision_query = either.decision_query(Context::default(), FieldSet::ALL);
-        assert!(
-            decision_query.contains("p.v2 = any (array(select $3")
-                && !decision_query.contains("$3 = p.v2"),
-            "{decision_query}"
         );
     }
 
@@ -1937,19 +1042,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         );
     }
 
-    #[test]
-    fn unescapes_casbin_identifiers() {
-        assert_eq!(
-            "|| r_sub == \"root\" && p2_eft".to_unescaped(),
-            "|| r.sub == \"root\" && p2.eft"
-        );
-        assert_eq!(
-            "priority(p_eft) || deny_x".to_unescaped(),
-            "priority(p.eft) || deny_x"
-        );
-    }
-
-    const RBAC: &str = "
+    pub(super) const RBAC: &str = "
 [request_definition]
 r = sub, obj, act
 [policy_definition]
@@ -1974,92 +1067,6 @@ e = priority(p.eft) || deny
 [matchers]
 m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r.sub, p.sub, r.tenant) # comment
 ";
-
-    /// Every assertion of a parsed model as (section, key, value, tokens), sorted.
-    fn assertions(conf: &str) -> Vec<(String, String, String, Vec<String>)> {
-        let m = pollster::block_on(casbin::DefaultModel::from_str(conf)).unwrap();
-        let mut out: Vec<_> = m
-            .get_model()
-            .iter()
-            .flat_map(|(section, map)| {
-                map.iter().map(move |(key, a)| {
-                    (
-                        section.clone(),
-                        key.clone(),
-                        a.value.clone(),
-                        a.tokens.clone(),
-                    )
-                })
-            })
-            .collect();
-        out.sort();
-        out
-    }
-
-    fn row(
-        section: &str,
-        key: &str,
-        value: &str,
-        tokens: &[&str],
-    ) -> (String, String, String, Vec<String>) {
-        (
-            section.into(),
-            key.into(),
-            value.into(),
-            tokens.iter().map(ToString::to_string).collect(),
-        )
-    }
-
-    /// casbin-rs keeps r/p definitions as written and lists their fields as tokens; it escapes
-    /// `r.x`/`p.x` to `r_x`/`p_x` in g, e and m.
-    #[test]
-    fn casbin_parses_rbac() {
-        assert_eq!(
-            assertions(RBAC),
-            [
-                row("e", "e", "some(where (p_eft == allow))", &[]),
-                row("g", "g", "_, _", &[]),
-                row(
-                    "m",
-                    "m",
-                    "g(r_sub, p_sub) && r_obj == p_obj && r_act == p_act",
-                    &[]
-                ),
-                row("p", "p", "sub, obj, act", &["p_sub", "p_obj", "p_act"]),
-                row("r", "r", "sub, obj, act", &["r_sub", "r_obj", "r_act"]),
-            ]
-        );
-    }
-
-    /// Trailing comments are stripped.
-    #[test]
-    fn casbin_parses_tenant_model() {
-        assert_eq!(
-            assertions(TENANT_COMMENTED),
-            [
-                row("e", "e", "priority(p_eft) || deny", &[]),
-                row("g", "g", "_, _, _", &[]),
-                row(
-                    "m",
-                    "m",
-                    "(r_tenant == p_tenant || p_tenant == \"*\") && keyMatch(r_obj, p_obj) && g(r_sub, p_sub, r_tenant)",
-                    &[]
-                ),
-                row(
-                    "p",
-                    "p",
-                    "sub, tenant, obj, act, eft, priority",
-                    &["p_sub", "p_tenant", "p_obj", "p_act", "p_eft", "p_priority"]
-                ),
-                row(
-                    "r",
-                    "r",
-                    "sub, tenant, obj, act",
-                    &["r_sub", "r_tenant", "r_obj", "r_act"]
-                ),
-            ]
-        );
-    }
 
     /// The config in `Model`'s doc comment, field by field.
     #[test]
@@ -2099,15 +1106,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
             m.ptypes().map(|t| t.to_string()).collect::<Vec<_>>(),
             ["p", "g", "g2"]
         );
-    }
-
-    #[test]
-    fn model_from_tenant_model() {
-        let m = compile(TENANT_COMMENTED, 10, None).unwrap();
-        assert_eq!(m.requests, [["sub", "tenant", "obj", "act"]]);
-        assert_eq!(m.policies[0].len(), 6);
-        assert_eq!(m.roles, [RoleDefinition::GroupingWithDomain]);
-        assert_eq!(m.effects, [Effect::Priority]);
     }
 
     /// The model prints back as config text, which parses to the same model.
@@ -2195,137 +1193,6 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && keyMatch(r.obj, p.obj) && g(r
         assert!(
             err(RBAC.replace("p = sub, obj, act", "p = id, obj, act"))
                 .contains("policy definition p has field \"id\"")
-        );
-    }
-
-    #[test]
-    fn reads_extra_columns_after_definitions() {
-        let conf = RBAC_DOM
-            .replace(
-                "p = sub, dom, obj, act, eft\n",
-                "p = sub, dom, obj, act, eft\n#[pg_casbin.extra_columns] product text not null\n",
-            )
-            .replace(
-                "g2 = _, _\n",
-                "g2 = _, _\n  #[pg_casbin.extra_columns]  created_at timestamptz default now()\n",
-            );
-        let m = compile(&conf, 10, None).unwrap();
-        assert_eq!(
-            m.extra_columns,
-            HashMap::from([
-                (
-                    ptype("g2"),
-                    "created_at timestamptz default now()".to_owned()
-                ),
-                (ptype("p"), "product text not null".to_owned())
-            ])
-        );
-        // Casbin skips them as comments.
-        assert_eq!(assertions(&conf), assertions(RBAC_DOM));
-        let err = |conf: String| compile(&conf, 10, None).err().unwrap();
-        assert!(
-            err(RBAC.replace(
-                "[policy_definition]\n",
-                "[policy_definition]\n#[pg_casbin.extra_columns] x text\n"
-            ))
-            .contains("must follow a policy or role definition")
-        );
-        assert!(
-            err(RBAC.replace("m = g(", "#[pg_casbin.extra_columns] x text\nm = g("))
-                .contains("must follow a policy or role definition")
-        );
-        assert!(
-            err(RBAC.replace(
-                "g = _, _\n",
-                "g = _, _\n#[pg_casbin.extra_columns] x text\n#[pg_casbin.extra_columns] y text\n"
-            ))
-            .contains("given twice for g")
-        );
-        assert!(
-            err(RBAC.replace("g = _, _\n", "g = _, _\n#[pg_casbin.extra_column] x text\n"))
-                .contains("unknown pg_casbin directive")
-        );
-        assert!(
-            err(RBAC.replace(
-                "p = sub, obj, act\n",
-                "p = sub, obj, act\np3 = sub\n#[pg_casbin.extra_columns] x text\n"
-            ))
-            .contains("follows p3, which Casbin does not load")
-        );
-        // Matchers read fields only.
-        let conf = RBAC.replace(
-            "p = sub, obj, act\n",
-            "p = sub, obj, act\n#[pg_casbin.extra_columns] x text\n",
-        );
-        assert!(compile(&conf.replace("r.act == p.act", "r.act == p.x"), 10, None).is_err());
-    }
-
-    #[test]
-    fn reads_constraints_of_role_definitions() {
-        let tree = |conf: &str| compile(conf, 10, None).map(|m| m.role_flags);
-        let conf = RBAC_DOM.replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.constraints] tree\n");
-        assert_eq!(
-            tree(&conf).unwrap(),
-            BTreeMap::from([(Key::new(2), RoleFlags::TREE)])
-        );
-        // Casbin skips them as comments.
-        assert_eq!(assertions(&conf), assertions(RBAC_DOM));
-        let err = |conf: String| tree(&conf).err().unwrap();
-        assert!(
-            err(RBAC_DOM.replace(
-                "p = sub, dom, obj, act, eft\n",
-                "p = sub, dom, obj, act, eft\n#[pg_casbin.constraints] tree\n"
-            ))
-            .contains("must follow a role definition")
-        );
-        assert!(
-            err(RBAC_DOM.replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.constraints] dag\n"))
-                .contains("unknown constraint dag of g2")
-        );
-        assert!(
-            err(RBAC_DOM.replace(
-                "g2 = _, _\n",
-                "g2 = _, _\n#[pg_casbin.constraints] tree\n#[pg_casbin.constraints] tree\n"
-            ))
-            .contains("given twice for g2")
-        );
-    }
-
-    #[test]
-    fn reads_hints_of_role_definitions() {
-        let conf = RBAC_DOM.replace(
-            "g2 = _, _\n",
-            "g2 = _, _\n#[pg_casbin.constraints] tree\n#[pg_casbin.hints] leafy\n",
-        );
-        let m = compile(&conf, 10, None).unwrap();
-        assert_eq!(
-            m.role_flags(Key::new(2)),
-            RoleFlags::TREE | RoleFlags::LEAFY
-        );
-        assert!(m.is_tree(Key::new(2)) && !m.is_leafy(Key::new(1)));
-        assert_eq!(assertions(&conf), assertions(RBAC_DOM));
-        let err = |conf: String| compile(&conf, 10, None).err().unwrap();
-        assert!(
-            err(RBAC_DOM.replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.hints] wide\n"))
-                .contains("unknown hint wide of g2")
-        );
-        assert!(
-            err(RBAC_DOM.replace("g2 = _, _\n", "g2 = _, _\n#[pg_casbin.hints] deep\n"))
-                .contains("hint deep of g2 needs #[pg_casbin.constraints] tree")
-        );
-        let deep = compile(
-            &conf.replace("#[pg_casbin.hints] leafy", "#[pg_casbin.hints] leafy, deep"),
-            10,
-            None,
-        )
-        .unwrap();
-        assert!(deep.is_deep(Key::new(2)) && deep.is_leafy(Key::new(2)));
-        assert!(
-            err(RBAC_DOM.replace(
-                "p = sub, dom, obj, act, eft\n",
-                "p = sub, dom, obj, act, eft\n#[pg_casbin.hints] leafy\n"
-            ))
-            .contains("must follow a role definition")
         );
     }
 
@@ -2519,31 +1386,5 @@ m4 = r.sub == \"p3_admin\"
             enforce_context("", ["", "p2", "", ""]).unwrap_err(),
             "matcher of model \"test\" reads p.sub, which enforce context (r, p2, e, m) does not bind"
         );
-    }
-
-    #[test]
-    fn model_cache_drops_the_least_recently_used() {
-        let model = || Rc::new(compile(RBAC, 10, None).unwrap());
-        let mut cache = ModelCache::default();
-        for i in 0..3 {
-            cache.insert(&format!("m{i}"), model(), 3);
-        }
-        assert!(cache.get("m0").is_some());
-        cache.insert("new", model(), 3);
-        assert_eq!(cache.models.len(), 3);
-        assert!(cache.get("m0").is_some(), "used recently");
-        assert!(cache.get("m1").is_none(), "least recently used");
-        assert!(cache.get("new").is_some());
-        // A lowered capacity drops models down to it at the next insert.
-        cache.insert("newer", model(), 2);
-        assert_eq!(cache.models.len(), 2);
-    }
-
-    #[test]
-    fn model_names() {
-        assert!(check_name("docs_v2").is_ok());
-        for bad in ["", "Docs", "a__b", "a_", "1a", "a-b"] {
-            assert!(check_name(bad).is_err(), "{bad}");
-        }
     }
 }

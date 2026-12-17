@@ -8,7 +8,8 @@
 //!   scans the rules that have it, read once into an array.
 
 use super::{
-    Bound, Deparse, Error, FieldSet, KeyMatch, MAX_DISJUNCTS, Operand, Sql, conjuncts, equality,
+    Bound, Deparse, Error, FieldSet, KeyMatch, MAX_DISJUNCTS, Operand, conjuncts, equality,
+    key_match_call,
 };
 use itertools::Itertools;
 use rhai::Expr;
@@ -129,32 +130,23 @@ impl Bound<'_> {
                     .try_collect()?;
                 Ok(without_implied(arms))
             }
-            Expr::FnCall(call, _)
-                if reads_correlated(e)
-                    && call.name == "keyMatch"
-                    && call.op_token.is_none()
-                    && call.args.len() == 2 =>
+            _ if reads_correlated(e)
+                && let Some((key, pattern)) = key_match_call(e) =>
             {
-                let (key, pattern) = call
-                    .args
-                    .iter()
-                    .map(|arg| arg.deparse(self).and_then(Sql::into_text))
-                    .collect_tuple()
-                    .expect("two arguments");
                 let KeyMatch {
                     exact,
                     has_wildcard,
                     prefixed,
-                } = KeyMatch::new(&key?, &pattern?);
+                } = KeyMatch::try_new(self, key, pattern)?;
                 Ok(vec![
                     Arm {
                         sql: format!("({exact})"),
                         row_independent: None,
-                        comparison: self.equal_fields(&call.args[0], &call.args[1]),
+                        comparison: self.equal_fields(key, pattern),
                     },
                     Arm {
                         sql: format!("({has_wildcard} and {prefixed})"),
-                        row_independent: (!reads_correlated(&call.args[1])).then_some(has_wildcard),
+                        row_independent: (!reads_correlated(pattern)).then_some(has_wildcard),
                         comparison: None,
                     },
                 ])
@@ -224,4 +216,30 @@ fn or_row_dependent(arms: Vec<Arm>) -> Vec<Arm> {
         comparison: None,
     });
     or.into_iter().chain(others).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::matcher::FieldSet;
+    use crate::model::Context;
+    use crate::model::tests::{RBAC_DOM, compile};
+
+    #[test]
+    fn drops_alternatives_a_role_call_implies() {
+        let either = compile(
+            &RBAC_DOM.replace(
+                "g2(r.obj, p.obj)",
+                "(keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))",
+            ),
+            10,
+            None,
+        )
+        .unwrap();
+        let decision_query = either.decision_query(Context::default(), FieldSet::ALL);
+        assert!(
+            decision_query.contains("p.v2 = any (array(select $3")
+                && !decision_query.contains("$3 = p.v2"),
+            "{decision_query}"
+        );
+    }
 }

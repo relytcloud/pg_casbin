@@ -16,7 +16,7 @@ mod paths;
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::model::{Effect, Key, Model, PType};
+use crate::model::{Effect, Key, Model, PType, Prepared};
 use closure::TreeLinkMode;
 use itertools::{Either, Itertools};
 use lock::IvmMode;
@@ -93,17 +93,31 @@ impl fmt::Display for DerivedTable<'_> {
 /// `pgcasbin.cache_ivm_plans`: whether maintenance statements are prepared once per session.
 static CACHE_IVM_PLANS: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// What a statement on rule tables changed: the rule type, its transition tables (none for
-/// TRUNCATE), of those the ones of new and of old rows, and the counts of those rows, of an
-/// UPDATE before its unchanged rows are dropped.
+/// What `refresh` brings a model's derived tables up to date with.
+#[derive(Clone, Copy)]
+pub(crate) enum Changed<'rows> {
+    /// Anything: all of them are rebuilt.
+    Model,
+    /// All rules of a rule type, as by TRUNCATE: what they derive is rebuilt.
+    RuleType(PType),
+    Rows(Changes<'rows>),
+}
+
+/// The rows a statement on rule tables changed: the rule type, its transition tables of new and
+/// of old rows, and the counts of those rows, of an UPDATE before its unchanged rows are dropped.
 #[derive(Clone, Copy)]
 pub(crate) struct Changes<'rows> {
     ptype: PType,
-    tables: &'rows [&'rows str],
     new_rows: Option<&'rows str>,
     old_rows: Option<&'rows str>,
     new_count: i64,
     old_count: i64,
+}
+
+impl<'rows> Changes<'rows> {
+    fn tables(&self) -> Vec<&'rows str> {
+        itertools::chain!(self.new_rows, self.old_rows).collect()
+    }
 }
 
 /// The channel notified after a model's rules change, with the model's name as payload.
@@ -495,22 +509,17 @@ fn rule_changed<'a>(
         (Some(new), Some(old)) => (Some(rows_not_in(new, old)), Some(rows_not_in(old, new))),
         (new, old) => (new.map(str::to_owned), old.map(str::to_owned)),
     };
-    let tables: Vec<&str> = [&new_rows, &old_rows]
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    let truncated = Changes {
+    let changes = Changes {
         ptype,
-        tables: &[],
-        new_rows: None,
-        old_rows: None,
-        new_count: 0,
-        old_count: 0,
+        new_rows: new_rows.as_deref(),
+        old_rows: old_rows.as_deref(),
+        new_count,
+        old_count,
     };
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), Error> {
+        let tables = changes.tables();
         if tables.is_empty() {
-            return refresh(client, model, Some(truncated));
+            return refresh(client, &compiled, Changed::RuleType(ptype));
         }
         unsafe {
             pg_sys::SPI_register_trigger_data(trigger_data as *mut pg_sys::TriggerData);
@@ -528,63 +537,54 @@ fn rule_changed<'a>(
                 return Ok(());
             }
         }
-        let changes = Changes {
-            ptype,
-            tables: &tables,
-            new_rows: new_rows.as_deref(),
-            old_rows: old_rows.as_deref(),
-            new_count,
-            old_count,
-        };
-        refresh(client, model, Some(changes))
+        refresh(client, &compiled, Changed::Rows(changes))
     })?;
     Ok(None)
 }
 
-/// Brings `model`'s role closures and subject levels up to date and notifies listeners. Only the
-/// closure rows `changed` can affect are recomputed; changes without transition tables rebuild
-/// the closures of their rule types, and None rebuilds everything.
+/// Brings `compiled`'s role closures and subject levels up to date with `changed` and notifies
+/// listeners. Only the closure rows that changed rows can affect are recomputed.
 pub(crate) fn refresh(
     client: &mut SpiClient,
-    model: &str,
-    changed: Option<Changes>,
+    compiled: &Model,
+    changed: Changed,
 ) -> Result<(), Error> {
-    let Some(compiled) = Model::cached(model)? else {
-        return Ok(());
+    let (ptype, changed) = match changed {
+        Changed::Model => (None, None),
+        Changed::RuleType(ptype) => (Some(ptype), None),
+        Changed::Rows(changes) => (Some(changes.ptype), Some(changes)),
     };
     let gtypes = compiled
         .role_keys()
         .filter(|&gtype| {
-            changed.is_none_or(|changes| {
+            ptype.is_none_or(|ptype| {
                 // A truncated policy table leaves self rows of its values to drop.
-                let truncated_values = changes.tables.is_empty()
+                let truncated_values = changed.is_none()
                     && compiled
                         .reflexive_columns(gtype)
                         .iter()
-                        .any(|&(p, _)| PType::from(p) == changes.ptype);
-                PType::from(gtype) == changes.ptype || truncated_values
+                        .any(|&(p, _)| PType::from(p) == ptype);
+                PType::from(gtype) == ptype || truncated_values
             })
         })
         .collect_vec();
+    let tables = changed.map(|changes| changes.tables());
     for &gtype in &gtypes {
-        let tables = changed
-            .map(|changes| changes.tables)
-            .filter(|tables| !tables.is_empty());
         // Updates look rows up per changed link, by index however small the planner finds a table:
         // a scan of it per link of a large statement would cost their product.
         // SAFETY: a Postgres global, used by this backend's thread only.
         unsafe {
             crate::pg::scope(&raw mut pg_sys::enable_seqscan, tables.is_none(), || {
-                match lock::lock_update(client, &compiled, gtype, tables)? {
+                match lock::lock_update(client, compiled, gtype, tables.as_deref())? {
                     IvmMode::Rebuild => compiled
                         .rebuild_stmt_iter(gtype)
                         .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?,
                     IvmMode::Update => {
                         let changes = changed.expect("transition tables come with changes");
                         if compiled.is_deep(gtype) {
-                            paths::update(client, &compiled, gtype, changes)?;
+                            paths::update(client, compiled, gtype, changes)?;
                         } else {
-                            closure::update(client, &compiled, gtype, changes)?;
+                            closure::update(client, compiled, gtype, changes)?;
                         }
                     }
                 }
@@ -646,6 +646,7 @@ pub(crate) fn refresh(
     if gtypes.contains(&Key::default()) && compiled.effects.contains(&Effect::SubjectPriority) {
         client.update(&compiled.subject_levels_stmt(), None, &[])?;
     }
+    let model = compiled.name.as_str();
     unsafe {
         pgrx::direct_function_call_as_datum(
             pg_sys::pg_notify,
@@ -688,21 +689,10 @@ fn has_link(
             gtype: gtype.to_owned(),
         })?;
     let wildcard = compiled.wildcard(g).unwrap_or(dom);
-    let allowed = Spi::connect(|client| {
-        let statement = compiled.prepared_has_link(g, || {
-            let types = [PgOid::BuiltIn(PgBuiltInOids::TEXTOID); 4];
-            Ok::<_, pgrx::spi::SpiError>(Rc::new(
-                client.prepare(&*compiled.has_link_query(g), &types)?.keep(),
-            ))
-        })?;
-        client
-            .select(
-                &*statement,
-                Some(1),
-                &[member.into(), role.into(), dom.into(), wildcard.into()],
-            )?
-            .first()
-            .get_one::<bool>()
-    })?;
+    let allowed = compiled.select_prepared(
+        Some(Prepared::HasLink(g)),
+        &[member.into(), role.into(), dom.into(), wildcard.into()],
+        || compiled.has_link_query(g),
+    )?;
     Ok(allowed.unwrap_or(false))
 }
