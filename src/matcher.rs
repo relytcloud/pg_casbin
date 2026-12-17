@@ -680,7 +680,7 @@ impl Model {
                 _ => format!("({exists})"),
             }
         };
-        let decision = match (effect, column(Field::Eft)) {
+        match (effect, column(Field::Eft)) {
             (Effect::DenyOverride, Some(_)) => {
                 format!("not {denied}", denied = exists_matching("deny"))
             }
@@ -694,7 +694,7 @@ impl Model {
             }
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 // The first of the matching rules: those of the one scan, or the union of several.
-                let (rules, joins, matching_condition) = match &scans[..] {
+                let (rules, joins, matching_condition) = match scans {
                     [scan] => (
                         scan.rules.clone(),
                         joins,
@@ -738,7 +738,6 @@ impl Model {
                 )
             }
             _ => exists_matching("allow"),
-        };
-        decision
+        }
     }
 }
