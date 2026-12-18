@@ -177,12 +177,23 @@ const UNANALYZED_PAGES: pg_sys::BlockNumber = 10;
 
 /// The rows of a role call, as `Model::closure_rows` gives them.
 pub(crate) struct ClosureRows {
-    /// FROM items, comma-separated.
+    /// A FROM item, or a join of two.
     pub from_clause: String,
     pub where_clause: String,
     /// The columns of the member and of the role.
     pub member: String,
     pub role: String,
+}
+
+impl ClosureRows {
+    /// `from_clause` as one item of a join.
+    pub fn join_item(&self) -> String {
+        if self.from_clause.contains(" join ") {
+            format!("({from_clause})", from_clause = self.from_clause)
+        } else {
+            self.from_clause.clone()
+        }
+    }
 }
 
 impl Model {

@@ -201,8 +201,7 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     /// A matcher reading the object inside a disjunction: a grant on the item (keyMatch, with a
-    /// pattern), on a folder above it (g2) or on the parent the request names. Each request field
-    /// read from a row lists its candidates unless a rule matches an alternative naming none.
+    /// pattern), on a folder above it (g2) or on the parent the request names.
     #[pg_test]
     fn object_read_in_disjunction() {
         differential(

@@ -64,12 +64,8 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
     /// The first page of 50 entries of folder `big` that `sub` may read, as an application lists
     /// it: folders, which inherit through g2, and files, which inherit from the folder they are
     /// in, each in its own branch so that the folder is a known request field.
-    fn folder_list(b: &mut Bencher, files: u64, sub: &str, candidate_limit: u32) {
+    fn folder_list(b: &mut Bencher, files: u64, sub: &str) {
         folder(files, 1000);
-        Spi::run(&format!(
-            "set local pgcasbin.candidate_limit = {candidate_limit}"
-        ))
-        .unwrap();
         let stmt = prepare(
             "select count(*) from (
                select id from (
@@ -95,20 +91,14 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
     }
 
     bench! {
-        /// u1 may read 65 of the entries of `big`, but about 3700 nodes in all, more than the
-        /// default pgcasbin.candidate_limit.
+        /// u1 may read 65 of the entries of `big`, but about 3700 nodes in all.
         fn drive_folder_list_few_visible(b) {
-            folder_list(b, 10_000, "u1", 1000);
-        }
-
-        /// As above, listing up to 10000 candidates.
-        fn drive_folder_list_few_visible_limit_10k(b) {
-            folder_list(b, 10_000, "u1", 10_000);
+            folder_list(b, 10_000, "u1");
         }
 
         /// u2 may read every entry of `big`.
         fn drive_folder_list_all_visible(b) {
-            folder_list(b, 10_000, "u2", 1000);
+            folder_list(b, 10_000, "u2");
         }
 
         /// Checks 100 entries of `big` for u1 by id, as a batch check does: the folder is a request
