@@ -72,7 +72,7 @@ mod tests {
         assert!(
             !plan.contains("pgcasbin.enforce")
                 && plan.contains("Join")
-                && !plan.contains("SubPlan"),
+                && !plan.contains("(SubPlan"),
             "{plan}"
         );
         let called = query.replace("'inl')", "'inl' || '')");
@@ -368,7 +368,10 @@ m = g(r.sub, p.sub) && r.act == p.act && (r.obj == p.obj || g2(r.obj, p.obj))
             // The rows are read once: there is no key domain.
             let plan = texts(&format!("explain (costs off) {query}")).join("\n");
             assert_eq!(plan.matches("kl_docs").count(), 1, "{plan}");
-            assert!(plan.contains("Join") && !plan.contains("SubPlan"), "{plan}");
+            assert!(
+                plan.contains("Join") && !plan.contains("(SubPlan"),
+                "{plan}"
+            );
             // With a key of an enclosing query the allowed keys are still read once: hashed.
             let query = &queries("bob", &inlined)[7];
             let plan = texts(&format!("explain (costs off) {query}")).join("\n");

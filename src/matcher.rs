@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
 /// `r = sub, obj, act` is `R(1)`, SQL parameter `$2`), the rule field `P(i)` (`p.obj` is `P(1)`,
-/// column `p.v1`), or a string literal.
+/// column `p.obj`), or a string literal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Operand<'expr> {
     R(usize),
@@ -345,7 +345,7 @@ impl Bound<'_> {
             (Operand::R(i), Operand::P(j)) | (Operand::P(j), Operand::R(i))
                 if self.keys.contains(i) =>
             {
-                Some((i, format!("p.v{j}")))
+                Some((i, self.rule_field(j)))
             }
             _ => None,
         }
@@ -364,6 +364,12 @@ impl Bound<'_> {
                     (Some(Operand::P(j)), Some(rules)) if reflexive_columns.contains(&(rules, j))
                 )
             })
+    }
+
+    /// Column `p.<name>` of the rule field at position `j`.
+    fn rule_field(&self, j: usize) -> String {
+        let rules = self.rules.expect("the rules whose fields a matcher reads");
+        format!("p.{column}", column = self.model.field_columns(rules)[j])
     }
 
     /// `e` as one arm: a condition, on the closures its role calls left join if any, or a join
@@ -716,7 +722,7 @@ impl Deparse for Operand<'_> {
         let sql = match self {
             Operand::R(i) if bound.keys.contains(*i) => format!("keys.k{i}"),
             Operand::R(i) => format!("${param}", param = i + 1),
-            Operand::P(i) => format!("p.v{i}"),
+            Operand::P(i) => bound.rule_field(*i),
             Operand::Literal(s) => s.quote_literal(),
         };
         Ok(Sql::new(sql, SqlType::Text))
@@ -1009,37 +1015,56 @@ impl Unescape for str {
 }
 
 impl Model {
-    /// The rules of policy definition `rules` as FROM item `p`(id, v0, v1, ...), its fields by
-    /// position. Without rules, casbin-go evaluates the matcher once against an empty rule, as it
-    /// does when there are no rules: a single all-empty allow rule.
+    /// The rules of policy definition `rules` as FROM items `p` with the columns of the rule
+    /// table: the table, and the rule read where it has no rows. Without rules, casbin-go
+    /// evaluates the matcher once against an empty rule, as it does when there are no rules: a
+    /// single all-empty allow rule.
+    fn rule_sources(&self, rules: Option<Key<'p'>>) -> (String, Option<String>) {
+        let Some(rules) = rules else {
+            return ("(select null::bigint as id) p".into(), None);
+        };
+        let empty = self.policies[rules]
+            .iter()
+            .zip(self.field_columns(rules))
+            .map(|(field, column)| match field {
+                Field::Eft => format!("'allow' as {column}"),
+                _ => format!("'' as {column}"),
+            })
+            .join(", ");
+        let rule_table = self.rule_table(rules);
+        let empty_rule = format!(
+            "(select null::bigint as id, {empty} where not exists (select 1 from {rule_table})) p"
+        );
+        (format!("{rule_table} p"), Some(empty_rule))
+    }
+
+    /// The rules of `rule_sources` as one FROM item, for the decision query.
     fn rules_from_item(&self, rules: Option<Key<'p'>>) -> String {
         let Some(rules) = rules else {
-            return "(select null::bigint) p(id)".into();
+            return "(select null::bigint as id) p".into();
         };
-        let policy = &self.policies[rules];
-        let empty = policy
+        let empty = self.policies[rules]
             .iter()
-            .map(|f| match f {
+            .map(|field| match field {
                 Field::Eft => "'allow'",
                 _ => "''",
             })
             .join(", ");
-        let columns = self
-            .field_columns(rules)
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format!("{c} as v{i}"))
-            .join(", ");
-        let p = self.rule_table(rules);
+        let rule_table = self.rule_table(rules);
         format!(
-            "(select id, {columns} from {p} union all select null, {empty} where not exists (select 1 from {p})) p"
+            "(select id, {columns} from {rule_table} union all \
+             select null, {empty} where not exists (select 1 from {rule_table})) p",
+            columns = self.field_columns(rules).join(", ")
         )
     }
 
-    /// Column `p.vN` of `field`, found by name, in the rules of policy definition `rules`.
+    /// Column `p.<name>` of `field`, found by name, in the rules of policy definition `rules`.
     fn rule_column(&self, rules: Option<Key<'p'>>, field: &Field) -> Option<String> {
         let i = self.policies[rules?].iter().position(|f| f == field)?;
-        Some(format!("p.v{i}"))
+        Some(format!(
+            "p.{column}",
+            column = self.field_columns(rules?)[i]
+        ))
     }
 
     /// The model with the definitions matcher `m` reads.
@@ -1103,12 +1128,16 @@ impl Model {
         let subject_priority = effect == Effect::SubjectPriority;
         let level_join = if subject_priority {
             format!(
-                " left join {subject_levels} l on {level_dom} = {policy_dom} and l.name = p.v0",
+                " left join {subject_levels} l on {level_dom} = {policy_dom} and l.name = {subject}",
                 subject_levels = self.subject_level_table(),
                 level_dom = self.dom_column(Key::default(), "l"),
                 policy_dom = self
                     .rule_column(rules, &Field::Dom)
                     .unwrap_or_else(|| "''".into()),
+                subject = rules.map_or_else(
+                    || "''".into(),
+                    |rules| format!("p.{subject}", subject = self.field_columns(rules)[0])
+                ),
             )
         } else {
             String::new()
@@ -1166,22 +1195,41 @@ impl Model {
                 format!(" where {conditions}")
             }
         };
-        let rules_from_item = self.rules_from_item(rules);
+        let (rules_from_item, empty_rule) = self.rule_sources(rules);
+        let rule_sources = std::iter::once((&rules_from_item, false))
+            .chain(empty_rule.iter().map(|empty_rule| (empty_rule, true)));
+        // The rule of a match: the columns a priority effect orders by.
+        let rule_columns = std::iter::once("p.id".to_owned())
+            .chain(
+                rules
+                    .iter()
+                    .flat_map(|&rules| self.field_columns(rules))
+                    .map(|column| format!("p.{column}")),
+            )
+            .join(", ");
         let decides = eft
             .as_ref()
             .filter(|_| by_priority)
             .map(|eft| format!("{eft} in ('allow', 'deny')"));
-        // `select <keys>[, p.*] from [keys join] <rules> p ..` per arm: the keys with the rules of
-        // effect `eft_value`, if given, matching them.
-        let matched = |with_rule: bool, eft_value: Option<&str>| {
+        // `select <keys>[, <rule>] from [keys join] <rules> p ..` per arm and rule source: the
+        // keys with the rules of effect `eft_value`, if given, matching them, but for the keys
+        // that `denied` selects, if given. The empty rule allows, and is read where no rule
+        // denies.
+        let matched = |with_rule: bool, eft_value: Option<&str>, denied: Option<&str>| {
             arms.iter()
-                .map(|arm| {
+                .cartesian_product(rule_sources.clone())
+                .filter(|&(_, (_, is_empty_rule))| !(is_empty_rule && eft_value == Some("deny")))
+                .map(|(arm, (rules_from_item, is_empty_rule))| {
                     let rule_conditions = arm.rule_conditions.iter().chain(&decides).cloned();
                     let eft_condition = eft.as_ref().zip(eft_value).map(|(eft, eft_value)| {
                         format!("{eft} = {eft_value}", eft_value = eft_value.quote_literal())
                     });
                     let rule_joins = arm.rule_joins.join("");
-                    let rule = if with_rule { ", p.*" } else { "" };
+                    let rule = if with_rule {
+                        format!(", {rule_columns}")
+                    } else {
+                        String::new()
+                    };
                     let rule_closure_joins = arm.rule_closure_joins.join("");
                     if reads_keys {
                         let on_clause = rule_conditions
@@ -1212,10 +1260,17 @@ impl Model {
                             .tuple_windows()
                             .map(|(a, b)| format!("{a} = {b}"))
                     });
+                    let not_denied = denied.filter(|_| !is_empty_rule).map(|denied| {
+                        format!(
+                            "({keys}) not in ({denied})",
+                            keys = key_list(&|i| columns_of(i).next().expect("a column per key field").clone())
+                        )
+                    });
                     let conditions = rule_conditions
                         .chain(same_key)
                         .chain(eft_condition)
                         .chain(arm.filters.iter().cloned())
+                        .chain(not_denied)
                         .join(" and ");
                     format!(
                         "select {key_columns}{rule} from {rules_from_item}{rule_joins}\
@@ -1234,13 +1289,19 @@ impl Model {
         let allowed = match (effect, &eft) {
             (Effect::DenyOverride, Some(_)) => format!(
                 "select {key_columns} from keys except ({denied})",
-                denied = matched(false, Some("deny"))
+                denied = matched(false, Some("deny"), None)
             ),
             (Effect::DenyOverride, None) => format!("select {key_columns} from keys"),
+            // Keys read from the rules are not NULL, as NOT IN needs: the allowed keys then stay
+            // joins that the query's rows can reach through.
+            (Effect::AllowAndNotDeny, Some(_)) if !reads_keys => {
+                let denied = matched(false, Some("deny"), None);
+                matched(false, Some("allow"), Some(&denied))
+            }
             (Effect::AllowAndNotDeny, Some(_)) => format!(
                 "({allowed}) except ({denied})",
-                allowed = matched(false, Some("allow")),
-                denied = matched(false, Some("deny"))
+                allowed = matched(false, Some("allow"), None),
+                denied = matched(false, Some("deny"), None)
             ),
             // The first rule matching a key decides it: the matches are rules `p` with their key.
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
@@ -1252,10 +1313,10 @@ impl Model {
                      order by {keys_order}, {order}) decided where decided.allowed",
                     decided_columns = key_list(&|i| format!("decided.k{i}")),
                     matched_keys = key_list(&|i| format!("p.k{i}")),
-                    matched = matched(true, None),
+                    matched = matched(true, None, None),
                 )
             }
-            _ => matched(false, Some("allow")),
+            _ => matched(false, Some("allow"), None),
         };
         Ok(AllowedQuery {
             sql: allowed.into(),
@@ -1281,8 +1342,8 @@ mod tests {
         let decision_query = merged.decision_query(Context::default());
         assert!(
             decision_query
-                .contains("(p.v3 = any (array(select $4 union all select '*' union all select $4 union all select c.role from")
-                && !decision_query.contains("p.v3 = '*'"),
+                .contains("(p.\"act\" = any (array(select $4 union all select '*' union all select $4 union all select c.role from")
+                && !decision_query.contains("p.\"act\" = '*'"),
             "{decision_query}"
         );
     }
@@ -1301,8 +1362,11 @@ mod tests {
         let sql = &allowed_query.sql;
         assert!(
             allowed_query.reads_keys
-                && sql.starts_with("(select keys.k1, keys.k2 from keys join pgcasbin._role_closure_test__g c1 on (c1.member = $1 and (c1.depth = 0 or c1.dom = keys.k1)) join pgcasbin._role_closure_test__g2 c2 on (c2.member = keys.k2) join (select id, ")
-                && sql.contains(" p on ($4 = p.v3) and c1.role = p.v0 and (keys.k1 = p.v1) and c2.role = p.v2 and p.v4 = 'allow') except (select keys.k1, keys.k2 from keys join ")
+                && sql.starts_with("(select keys.k1, keys.k2 from keys join pgcasbin._role_closure_test__g c1 on (c1.member = $1 and (c1.depth = 0 or c1.dom = keys.k1)) join pgcasbin._role_closure_test__g2 c2 on (c2.member = keys.k2) join pgcasbin.rule_test__p p on ($4 = p.\"act\") and c1.role = p.\"sub\" and (keys.k1 = p.\"dom\") and c2.role = p.\"obj\" and p.\"eft\" = 'allow' union all select keys.k1, keys.k2 from keys join ")
+                && sql.contains(" join (select null::bigint as id, '' as \"sub\", '' as \"dom\", '' as \"obj\", '' as \"act\", 'allow' as \"eft\" where not exists (select 1 from pgcasbin.rule_test__p)) p on ")
+                && sql.contains(" and p.\"eft\" = 'allow') except (select keys.k1, keys.k2 from keys join ")
+                // The empty rule allows: it is no arm of the denied keys.
+                && sql.ends_with(" join pgcasbin.rule_test__p p on ($4 = p.\"act\") and c1.role = p.\"sub\" and (keys.k1 = p.\"dom\") and c2.role = p.\"obj\" and p.\"eft\" = 'deny')")
                 && !sql.contains(" as (")
                 && !sql.contains("cross join")
                 && !sql.contains(" left join "),
@@ -1322,12 +1386,15 @@ mod tests {
         let object: FieldSet = std::iter::once(2).collect();
         let allowed_query = model.allowed_query(Context::default(), object);
         let sql = &allowed_query.sql;
+        let matched = "from pgcasbin.rule_test__p p join pgcasbin._role_closure_test__g c1 on (c1.member = $1 and c1.role = p.\"sub\" and (c1.depth = 0 or c1.dom = $2)) join pgcasbin._role_closure_test__g2 c2 on (c2.role = p.\"obj\") where ($2 = p.\"dom\") and ($4 = p.\"act\")";
         assert!(
             !allowed_query.reads_keys
                 && !sql.contains("keys")
                 && !sql.contains(" as (")
-                && sql.starts_with("(select c2.member as k2 from (select id, ")
-                && sql.contains(" p join pgcasbin._role_closure_test__g c1 on (c1.member = $1 and c1.role = p.v0 and (c1.depth = 0 or c1.dom = $2)) join pgcasbin._role_closure_test__g2 c2 on (c2.role = p.v2) where ($2 = p.v1) and ($4 = p.v3) and p.v4 = 'allow') except (select c2.member as k2 from "),
+                && !sql.contains(" except ")
+                // The rules that allow, but for the keys a rule denies; or the empty rule.
+                && sql.starts_with(&format!("select c2.member as k2 {matched} and p.\"eft\" = 'allow' and (c2.member) not in (select c2.member as k2 {matched} and p.\"eft\" = 'deny') union all select c2.member as k2 from (select null::bigint as id, "))
+                && sql.ends_with(" and p.\"eft\" = 'allow'"),
             "{sql}"
         );
         // A domain that is a key has no column to be read from.

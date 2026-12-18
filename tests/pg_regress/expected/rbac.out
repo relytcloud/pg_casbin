@@ -136,27 +136,22 @@ where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
  Limit
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
          ->  Nested Loop Semi Join
-               Join Filter: (rule_rbac__p.obj = vec.datasource_id)
+               Join Filter: (vec.datasource_id = p.obj)
                ->  Seq Scan on vec
                      Filter: (dataset_id = ANY ('{ds1,ds2}'::text[]))
                ->  Materialize
                      ->  Nested Loop
                            ->  Seq Scan on _role_closure_rbac__g c1
                                  Filter: (member = 'alice'::text)
-                           ->  Append
-                                 ->  Index Only Scan using rule_rbac__p_casbin2 on rule_rbac__p
-                                       Index Cond: ((act = 'write'::text) AND (sub = c1.role))
-                                 ->  Subquery Scan on "*SELECT* 2"
-                                       Filter: (c1.role = "*SELECT* 2"."?column?_1")
-                                       ->  Result
-                                             One-Time Filter: false
-(18 rows)
+                           ->  Index Only Scan using rule_rbac__p_casbin2 on rule_rbac__p p
+                                 Index Cond: ((act = 'write'::text) AND (sub = c1.role))
+(13 rows)
 
 set client_min_messages = debug1;
 select datasource_id, dataset_id from vec
@@ -168,21 +163,20 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT datasource_id,
     dataset_id
    FROM vec
-  WHERE (datasource_id COLLATE "default" IN ( SELECT p.v1 AS k1
-           FROM ( SELECT rule_rbac__p.id,
-                    rule_rbac__p.sub AS v0,
-                    rule_rbac__p.obj AS v1,
-                    rule_rbac__p.act AS v2
-                   FROM pgcasbin.rule_rbac__p
-                UNION ALL
-                 SELECT NULL::bigint,
-                    ''::text,
-                    ''::text,
-                    ''::text
+  WHERE (datasource_id COLLATE "default" IN ( SELECT p.obj AS k1
+           FROM pgcasbin.rule_rbac__p p
+             JOIN pgcasbin._role_closure_rbac__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
+          WHERE 'write'::text = p.act
+        UNION ALL
+         SELECT p.obj AS k1
+           FROM ( SELECT NULL::bigint AS id,
+                    ''::text AS sub,
+                    ''::text AS obj,
+                    ''::text AS act
                   WHERE NOT (EXISTS ( SELECT 1
                            FROM pgcasbin.rule_rbac__p))) p
-             JOIN pgcasbin._role_closure_rbac__g c1 ON c1.member = 'alice'::text AND c1.role = p.v0
-          WHERE 'write'::text = p.v2)) AND (dataset_id = ANY (ARRAY['ds1'::text, 'ds2'::text]))
+             JOIN pgcasbin._role_closure_rbac__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
+          WHERE 'write'::text = p.act)) AND (dataset_id = ANY (ARRAY['ds1'::text, 'ds2'::text]))
   ORDER BY (abs(v - 0.15::double precision))
  LIMIT 50
  datasource_id | dataset_id 

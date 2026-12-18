@@ -57,52 +57,51 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
   WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
-           FROM ( SELECT rule_docs__p.id,
-                    rule_docs__p.sub AS v0,
-                    rule_docs__p.obj AS v1,
-                    rule_docs__p.act AS v2
-                   FROM pgcasbin.rule_docs__p
-                UNION ALL
-                 SELECT NULL::bigint,
-                    ''::text,
-                    ''::text,
-                    ''::text
+           FROM pgcasbin.rule_docs__p p
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u50'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act
+        UNION ALL
+         SELECT c2.member AS k1
+           FROM ( SELECT NULL::bigint AS id,
+                    ''::text AS sub,
+                    ''::text AS obj,
+                    ''::text AS act
                   WHERE NOT (EXISTS ( SELECT 1
                            FROM pgcasbin.rule_docs__p))) p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u50'::text AND c1.role = p.v0
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.v1
-          WHERE 'read'::text = p.v2))
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u50'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                                 QUERY PLAN                                                                 
---------------------------------------------------------------------------------------------------------------------------------------------
+                                                                    QUERY PLAN                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: top-N heapsort  Memory: 25kB
-         ->  Nested Loop (actual rows=5000 loops=1)
-               ->  HashAggregate (actual rows=5050 loops=1)
-                     Group Key: c2.member
-                     Batches: 1  Memory Usage: 481kB
-                     ->  Nested Loop (actual rows=5050 loops=1)
-                           ->  Nested Loop (actual rows=50 loops=1)
-                                 ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
-                                       Filter: (member = 'u50'::text)
-                                       Rows Removed by Filter: 4
-                                 ->  Append (actual rows=50 loops=1)
-                                       ->  Seq Scan on rule_docs__p (actual rows=50 loops=1)
-                                             Filter: (('read'::text = act) AND (sub = c1.role))
-                                             Rows Removed by Filter: 21
-                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                                             Filter: (c1.role = "*SELECT* 2"."?column?_1")
-                                             ->  Result (actual rows=0 loops=1)
-                                                   One-Time Filter: false
-                           ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=50)
-                                 Index Cond: (role = rule_docs__p.obj)
-                                 Heap Fetches: 5050
-               ->  Index Scan using item_pkey on item (actual rows=1 loops=5050)
-                     Index Cond: (id = c2.member)
-(26 rows)
+         ->  Hash Join (actual rows=5000 loops=1)
+               Hash Cond: (item.id = c2.member)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=5050 loops=1)
+                     Buckets: 8192 (originally 1024)  Batches: 1 (originally 1)  Memory Usage: 251kB
+                     ->  HashAggregate (actual rows=5050 loops=1)
+                           Group Key: c2.member
+                           Batches: 1  Memory Usage: 481kB
+                           ->  Nested Loop (actual rows=5050 loops=1)
+                                 ->  Hash Join (actual rows=50 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=71 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u50'::text)
+                                                   Rows Removed by Filter: 4
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=50)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 5050
+(25 rows)
 
 reset client_min_messages;
 set client_min_messages = debug1;
@@ -115,52 +114,51 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
   WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
-           FROM ( SELECT rule_docs__p.id,
-                    rule_docs__p.sub AS v0,
-                    rule_docs__p.obj AS v1,
-                    rule_docs__p.act AS v2
-                   FROM pgcasbin.rule_docs__p
-                UNION ALL
-                 SELECT NULL::bigint,
-                    ''::text,
-                    ''::text,
-                    ''::text
+           FROM pgcasbin.rule_docs__p p
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u10'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act
+        UNION ALL
+         SELECT c2.member AS k1
+           FROM ( SELECT NULL::bigint AS id,
+                    ''::text AS sub,
+                    ''::text AS obj,
+                    ''::text AS act
                   WHERE NOT (EXISTS ( SELECT 1
                            FROM pgcasbin.rule_docs__p))) p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u10'::text AND c1.role = p.v0
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.v1
-          WHERE 'read'::text = p.v2))
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u10'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                                 QUERY PLAN                                                                 
---------------------------------------------------------------------------------------------------------------------------------------------
+                                                                    QUERY PLAN                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: top-N heapsort  Memory: 25kB
-         ->  Nested Loop (actual rows=1000 loops=1)
-               ->  HashAggregate (actual rows=1010 loops=1)
-                     Group Key: c2.member
-                     Batches: 1  Memory Usage: 145kB
-                     ->  Nested Loop (actual rows=1010 loops=1)
-                           ->  Nested Loop (actual rows=10 loops=1)
-                                 ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
-                                       Filter: (member = 'u10'::text)
-                                       Rows Removed by Filter: 4
-                                 ->  Append (actual rows=10 loops=1)
-                                       ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
-                                             Filter: (('read'::text = act) AND (sub = c1.role))
-                                             Rows Removed by Filter: 61
-                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                                             Filter: (c1.role = "*SELECT* 2"."?column?_1")
-                                             ->  Result (actual rows=0 loops=1)
-                                                   One-Time Filter: false
-                           ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=10)
-                                 Index Cond: (role = rule_docs__p.obj)
-                                 Heap Fetches: 1010
-               ->  Index Scan using item_pkey on item (actual rows=1 loops=1010)
-                     Index Cond: (id = c2.member)
-(26 rows)
+         ->  Hash Join (actual rows=1000 loops=1)
+               Hash Cond: (item.id = c2.member)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=1010 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 46kB
+                     ->  HashAggregate (actual rows=1010 loops=1)
+                           Group Key: c2.member
+                           Batches: 1  Memory Usage: 145kB
+                           ->  Nested Loop (actual rows=1010 loops=1)
+                                 ->  Hash Join (actual rows=10 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=71 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u10'::text)
+                                                   Rows Removed by Filter: 4
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=10)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 1010
+(25 rows)
 
 reset client_min_messages;
 set client_min_messages = debug1;
@@ -173,52 +171,51 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
   WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
-           FROM ( SELECT rule_docs__p.id,
-                    rule_docs__p.sub AS v0,
-                    rule_docs__p.obj AS v1,
-                    rule_docs__p.act AS v2
-                   FROM pgcasbin.rule_docs__p
-                UNION ALL
-                 SELECT NULL::bigint,
-                    ''::text,
-                    ''::text,
-                    ''::text
+           FROM pgcasbin.rule_docs__p p
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u1'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act
+        UNION ALL
+         SELECT c2.member AS k1
+           FROM ( SELECT NULL::bigint AS id,
+                    ''::text AS sub,
+                    ''::text AS obj,
+                    ''::text AS act
                   WHERE NOT (EXISTS ( SELECT 1
                            FROM pgcasbin.rule_docs__p))) p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u1'::text AND c1.role = p.v0
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.v1
-          WHERE 'read'::text = p.v2))
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u1'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                                QUERY PLAN                                                                 
--------------------------------------------------------------------------------------------------------------------------------------------
+                                                                   QUERY PLAN                                                                    
+-------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: top-N heapsort  Memory: 25kB
-         ->  Nested Loop (actual rows=100 loops=1)
-               ->  HashAggregate (actual rows=101 loops=1)
-                     Group Key: c2.member
-                     Batches: 1  Memory Usage: 24kB
-                     ->  Nested Loop (actual rows=101 loops=1)
-                           ->  Nested Loop (actual rows=1 loops=1)
-                                 ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
-                                       Filter: (member = 'u1'::text)
-                                       Rows Removed by Filter: 4
-                                 ->  Append (actual rows=1 loops=1)
-                                       ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
-                                             Filter: (('read'::text = act) AND (sub = c1.role))
-                                             Rows Removed by Filter: 70
-                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                                             Filter: (c1.role = "*SELECT* 2"."?column?_1")
-                                             ->  Result (actual rows=0 loops=1)
-                                                   One-Time Filter: false
-                           ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=1)
-                                 Index Cond: (role = rule_docs__p.obj)
-                                 Heap Fetches: 101
-               ->  Index Scan using item_pkey on item (actual rows=1 loops=101)
-                     Index Cond: (id = c2.member)
-(26 rows)
+         ->  Hash Join (actual rows=100 loops=1)
+               Hash Cond: (item.id = c2.member)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=101 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 12kB
+                     ->  HashAggregate (actual rows=101 loops=1)
+                           Group Key: c2.member
+                           Batches: 1  Memory Usage: 40kB
+                           ->  Nested Loop (actual rows=101 loops=1)
+                                 ->  Hash Join (actual rows=1 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=71 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u1'::text)
+                                                   Rows Removed by Filter: 4
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=1)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 101
+(25 rows)
 
 reset client_min_messages;
 set client_min_messages = debug1;
@@ -231,52 +228,51 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
   WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
-           FROM ( SELECT rule_docs__p.id,
-                    rule_docs__p.sub AS v0,
-                    rule_docs__p.obj AS v1,
-                    rule_docs__p.act AS v2
-                   FROM pgcasbin.rule_docs__p
-                UNION ALL
-                 SELECT NULL::bigint,
-                    ''::text,
-                    ''::text,
-                    ''::text
+           FROM pgcasbin.rule_docs__p p
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u01'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act
+        UNION ALL
+         SELECT c2.member AS k1
+           FROM ( SELECT NULL::bigint AS id,
+                    ''::text AS sub,
+                    ''::text AS obj,
+                    ''::text AS act
                   WHERE NOT (EXISTS ( SELECT 1
                            FROM pgcasbin.rule_docs__p))) p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u01'::text AND c1.role = p.v0
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.v1
-          WHERE 'read'::text = p.v2))
+             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u01'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+          WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                                QUERY PLAN                                                                
-------------------------------------------------------------------------------------------------------------------------------------------
+                                                                   QUERY PLAN                                                                   
+------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: quicksort  Memory: 25kB
-         ->  Nested Loop (actual rows=10 loops=1)
-               ->  HashAggregate (actual rows=10 loops=1)
-                     Group Key: c2.member
-                     Batches: 1  Memory Usage: 24kB
-                     ->  Nested Loop (actual rows=10 loops=1)
+         ->  Hash Join (actual rows=10 loops=1)
+               Hash Cond: (item.id = c2.member)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=10 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                     ->  HashAggregate (actual rows=10 loops=1)
+                           Group Key: c2.member
+                           Batches: 1  Memory Usage: 40kB
                            ->  Nested Loop (actual rows=10 loops=1)
-                                 ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
-                                       Filter: (member = 'u01'::text)
-                                       Rows Removed by Filter: 4
-                                 ->  Append (actual rows=10 loops=1)
-                                       ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
-                                             Filter: (('read'::text = act) AND (sub = c1.role))
-                                             Rows Removed by Filter: 61
-                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                                             Filter: (c1.role = "*SELECT* 2"."?column?_1")
-                                             ->  Result (actual rows=0 loops=1)
-                                                   One-Time Filter: false
-                           ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=1 loops=10)
-                                 Index Cond: (role = rule_docs__p.obj)
-                                 Heap Fetches: 10
-               ->  Index Scan using item_pkey on item (actual rows=1 loops=10)
-                     Index Cond: (id = c2.member)
-(26 rows)
+                                 ->  Hash Join (actual rows=10 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=71 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u01'::text)
+                                                   Rows Removed by Filter: 4
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=1 loops=10)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 10
+(25 rows)
 
 reset client_min_messages;
 -- Every result is permitted, and the results are the exact top 10 of the permitted items, up to

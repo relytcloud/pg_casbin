@@ -976,7 +976,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
         assert_eq!(c.field_names(ptype("p")).unwrap().len(), 6);
         assert!(decision_query.contains("c.dom in ($2, '*')"));
         assert!(
-            decision_query.contains("(p.v1 = any(array[$2, '*']::text[]))"),
+            decision_query.contains("(p.\"tenant\" = any(array[$2, '*']::text[]))"),
             "{decision_query}"
         );
         assert!(
@@ -1243,9 +1243,9 @@ m4 = r.sub == \"p3_admin\"
         assert!(!decision_query("r p2 e m4").contains("rule_test"));
         assert_eq!(decision_query("r p2 e2 m3"), "select true");
         assert!(decision_query("r2 p2 e m2").contains("pgcasbin.rule_test__p2 "));
-        assert!(decision_query("r2 p2 e m2").contains("($1 = p.v0)"));
+        assert!(decision_query("r2 p2 e m2").contains("($1 = p.\"sub\")"));
         // The eft field of the context's policy definition decides.
-        assert!(decision_query("r2 p2 e2 m2").contains("p.v2 = 'deny'"));
+        assert!(decision_query("r2 p2 e2 m2").contains("p.\"eft\" = 'deny'"));
         // Others are compiled on first use; contexts differing in an unread p share one.
         let m4 = &compiled()[3].2;
         assert_eq!(m4, &[(Allow, None), (Allow, Some(p3))]);
