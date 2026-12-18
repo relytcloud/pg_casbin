@@ -897,6 +897,124 @@ m = {matcher}
         );
     }
 
+    /// Calls on one key that an OR joins decide as the function does, wherever the OR is, with
+    /// NULL and '' fields, and are one semi-join where they filter rows.
+    #[pg_test]
+    fn enforce_of_one_key_under_or_is_one_semi_join() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+";
+        let policy = "p, alice, doc1, read, allow\np, editor, doc2, write, allow\n\
+             p, editor, doc3, read, allow\np, alice, doc3, read, deny\n\
+             p, bob, doc4, write, allow\np, alice, , read, allow\n\
+             g, alice, editor";
+        setup(
+            "or_allow",
+            &CONF.replace("{effect}", "some(where (p.eft == allow))"),
+            policy,
+        );
+        setup(
+            "or_deny",
+            &CONF.replace(
+                "{effect}",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+            policy,
+        );
+        setup(
+            "or_empty",
+            &CONF.replace("{effect}", "!some(where (p.eft == deny))"),
+            "",
+        );
+        Spi::run(
+            "create table or_docs (key text, other text);
+             insert into or_docs values ('doc1', 'doc2'), ('doc2', 'doc9'), ('doc3', 'doc3'),
+               ('doc4', null), ('doc9', 'doc1'), ('', 'doc9'), (null, 'doc1'), (null, null);",
+        )
+        .unwrap();
+        let call = |model: &str, forced: bool, user: &str, key: &str, act: &str| {
+            format!(
+                "pgcasbin.enforce(array[{user}, {key}, {act}], '{model}'{forced})",
+                forced = if forced { " || ''" } else { "" }
+            )
+        };
+        let users = [
+            "'alice'",
+            "'bob'",
+            "''",
+            "(select 'alice')",
+            "(select null::text)",
+        ];
+        let disjunctions = |forced: bool, user: &str| {
+            let call = |model, key, act| call(model, forced, user, key, act);
+            [
+                format!(
+                    "{read} or {write}",
+                    read = call("or_allow", "d.key", "'read'"),
+                    write = call("or_allow", "d.key", "'write'")
+                ),
+                format!(
+                    "{allow} or {deny} or {empty} or d.other = 'doc9'",
+                    allow = call("or_allow", "d.key", "'write'"),
+                    deny = call("or_deny", "d.key", "'read'"),
+                    empty = call("or_empty", "d.key", "''")
+                ),
+                format!(
+                    "{of_key} or {of_other} or {of_null}",
+                    of_key = call("or_deny", "d.key", "'read'"),
+                    of_other = call("or_allow", "d.other", "'read'"),
+                    of_null = call("or_allow", "d.key", "null")
+                ),
+                format!(
+                    "not ({read} or {write})",
+                    read = call("or_deny", "d.key", "'read'"),
+                    write = call("or_deny", "d.key", "'write'")
+                ),
+            ]
+        };
+        let decisions = |disjunction: &str| {
+            texts(&format!(
+                "select concat_ws(':', coalesce(d.key, 'NULL'), coalesce(d.other, 'NULL'), \
+                   coalesce(({disjunction})::text, 'NULL'), \
+                   exists (select from or_docs f where f.ctid = d.ctid and ({disjunction}))) \
+                 from or_docs d order by 1"
+            ))
+        };
+        for user in users {
+            for (inlined, forced) in disjunctions(false, user)
+                .iter()
+                .zip(disjunctions(true, user))
+            {
+                assert_eq!(decisions(inlined), decisions(&forced), "{inlined}");
+            }
+        }
+        assert_eq!(
+            texts(&format!(
+                "select d.key from or_docs d where {disjunction} order by 1",
+                disjunction = disjunctions(false, "'alice'")[0]
+            )),
+            ["", "doc1", "doc2", "doc3"]
+        );
+        let plan = texts(&format!(
+            "explain (costs off) select d.key from or_docs d where {disjunction}",
+            disjunction = disjunctions(false, "'alice'")[0]
+        ))
+        .join("\n");
+        assert!(
+            plan.contains("Semi Join") && !plan.contains("SubPlan"),
+            "{plan}"
+        );
+    }
+
     /// A domain no rule names matches none, also when a role call reads it: domains are decided
     /// as the function call decides them.
     #[pg_test]

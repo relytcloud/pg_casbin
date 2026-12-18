@@ -56,6 +56,12 @@ set client_min_messages = debug1;
 explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], model => 'card');
 reset client_min_messages;
 
+-- Either of two actions on a document: one join with the documents either allows.
+set client_min_messages = debug1;
+explain (costs off) select id from docs d
+where pgcasbin.enforce(array['carol', d.id, 'read'], 'card') or pgcasbin.enforce(array['carol', d.id, 'write'], 'card');
+reset client_min_messages;
+
 -- A prepared statement plans per user the same way.
 prepare readable(text) as select id from docs d where pgcasbin.enforce(array[$1, d.id, 'read'], 'card');
 set client_min_messages = debug1;

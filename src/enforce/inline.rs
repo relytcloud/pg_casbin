@@ -388,6 +388,92 @@ unsafe fn allowed_among_key_domain(
     allowed
 }
 
+/// The quals of `check` before its `key IN (<allowed query>)`, and that, where the query takes the
+/// keys from the rules.
+unsafe fn allowed_from_rules(
+    check: *mut pg_sys::Node,
+) -> Option<(Vec<*mut pg_sys::Node>, *mut pg_sys::SubLink)> {
+    let mut not_null = conjuncts(check, &[]);
+    let allowed = not_null.pop()?.cast::<pg_sys::SubLink>();
+    (is_node(allowed.cast(), NodeTag::T_SubLink)
+        && (*allowed).subLinkType == pg_sys::SubLinkType::ANY_SUBLINK
+        && (*(*allowed).subselect.cast::<pg_sys::Query>())
+            .cteList
+            .is_null())
+    .then_some((not_null, allowed))
+}
+
+/// The `disjuncts` of an OR, with those of `checks` that look one key up in the rules as one
+/// semi-join: IN is the OR of its key's equality with each row, so
+/// `key IN (<allowed query>) OR key IN (<allowed query>)` is
+///
+/// ```sql
+/// key IN (<allowed query> UNION ALL <allowed query>)
+/// ```
+pub(super) unsafe fn union_allowed(
+    disjuncts: impl IntoIterator<Item = *mut pg_sys::Node>,
+    checks: &[*mut pg_sys::Node],
+) -> Vec<*mut pg_sys::Node> {
+    let same_key = |a: *mut pg_sys::Node, b: *mut pg_sys::Node| {
+        let (Some((a_not_null, a_allowed)), Some((b_not_null, b_allowed))) =
+            (allowed_from_rules(a), allowed_from_rules(b))
+        else {
+            return false;
+        };
+        pg_sys::equal((*a_allowed).testexpr.cast(), (*b_allowed).testexpr.cast())
+            && a_not_null.len() == b_not_null.len()
+            && a_not_null
+                .iter()
+                .zip(&b_not_null)
+                .all(|(&a, &b)| pg_sys::equal(a.cast(), b.cast()))
+    };
+    let mut of_one_key: Vec<Vec<*mut pg_sys::Node>> = vec![];
+    for disjunct in disjuncts {
+        let is_check = |node: &*mut pg_sys::Node| checks.contains(node);
+        match of_one_key.iter_mut().find(|group| {
+            is_check(&disjunct) && is_check(&group[0]) && same_key(group[0], disjunct)
+        }) {
+            Some(group) => group.push(disjunct),
+            None => of_one_key.push(vec![disjunct]),
+        }
+    }
+    of_one_key
+        .into_iter()
+        .map(|group| {
+            if let [check, _, ..] = group[..] {
+                let (_, allowed) = allowed_from_rules(check).expect("a check of one key");
+                let subselects = group
+                    .iter()
+                    .map(|&check| allowed_from_rules(check).expect("a check of one key").1)
+                    .map(|allowed| (*allowed).subselect.cast::<pg_sys::Query>())
+                    .collect_vec();
+                (*allowed).subselect = union_all(&subselects).cast();
+            }
+            group[0]
+        })
+        .collect()
+}
+
+/// `queries[0] UNION ALL queries[1] ..`, of queries that return text columns.
+unsafe fn union_all(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query {
+    let columns = (1..=pg_sys::list_length((*queries[0]).targetList))
+        .map(|i| format!("null::text as k{i}"))
+        .join(", ");
+    let union_query = queries
+        .iter()
+        .map(|_| format!("select {columns}"))
+        .join(" union all ");
+    let union = parse_query(&union_query, &[]);
+    for (placeholder, &query) in PgList::<pg_sys::RangeTblEntry>::from_pg((*union).rtable)
+        .iter_ptr()
+        .zip(queries)
+    {
+        pg_sys::IncrementVarSublevelsUp(query.cast(), 1, 1);
+        (*placeholder).subquery = query;
+    }
+    union
+}
+
 /// Whether `query` only reads. A statement that locks rows decides a row again by the values
 /// another transaction gave it, with the rows it was first joined with.
 pub(super) unsafe fn reads_only(query: *mut pg_sys::Query) -> bool {

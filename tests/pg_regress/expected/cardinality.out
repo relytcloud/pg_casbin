@@ -158,6 +158,42 @@ DEBUG:  pgcasbin rewrote the query as:
 (10 rows)
 
 reset client_min_messages;
+-- Either of two actions on a document: one join with the documents either allows.
+set client_min_messages = debug1;
+explain (costs off) select id from docs d
+where pgcasbin.enforce(array['carol', d.id, 'read'], 'card') or pgcasbin.enforce(array['carol', d.id, 'write'], 'card');
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM docs d
+  WHERE id IS NOT NULL AND (id COLLATE "default" IN ( SELECT p.obj AS k1
+           FROM pgcasbin.rule_card__p p
+             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'carol'::text AND c1.role = p.sub
+          WHERE 'read'::text = p.act
+        UNION ALL
+         SELECT p.obj AS k1
+           FROM pgcasbin.rule_card__p p
+             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'carol'::text AND c1.role = p.sub
+          WHERE 'write'::text = p.act))
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Hash Semi Join
+   Hash Cond: (d.id = p.obj)
+   ->  Seq Scan on docs d
+   ->  Hash
+         ->  Append
+               ->  Nested Loop
+                     ->  Seq Scan on _role_closure_card__g c1
+                           Filter: (member = 'carol'::text)
+                     ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
+                           Index Cond: ((act = 'read'::text) AND (sub = c1.role))
+               ->  Nested Loop
+                     ->  Seq Scan on _role_closure_card__g c1_1
+                           Filter: (member = 'carol'::text)
+                     ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p_1
+                           Index Cond: ((act = 'write'::text) AND (sub = c1_1.role))
+(15 rows)
+
+reset client_min_messages;
 -- A prepared statement plans per user the same way.
 prepare readable(text) as select id from docs d where pgcasbin.enforce(array[$1, d.id, 'read'], 'card');
 set client_min_messages = debug1;

@@ -178,6 +178,8 @@ struct Rewrite {
     filtering_calls: Vec<*mut pg_sys::Node>,
     /// Whether a call was replaced.
     calls: bool,
+    /// The checks that replaced calls of this query level.
+    checks: Vec<*mut pg_sys::Node>,
     /// Set when subqueries were inserted into this query level.
     sublinks: bool,
 }
@@ -237,6 +239,7 @@ unsafe fn rewrite_query(query: *mut pg_sys::Query, enclosing_reads: usize) -> bo
         calls_in_from,
         filtering_calls,
         calls: false,
+        checks: vec![],
         sublinks: false,
     };
     pg_sys::query_tree_mutator_impl(
@@ -280,9 +283,27 @@ unsafe extern "C-unwind" fn mutate(
                 filters_rows,
                 enclosing_reads,
             )
-            .inspect(|_| {
+            .inspect(|&check| {
                 rewrite.sublinks = true;
                 rewrite.calls = true;
+                rewrite.checks.push(check);
+            })
+        }
+        NodeTag::T_BoolExpr
+            if (*node.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::OR_EXPR =>
+        {
+            let or = pg_sys::expression_tree_mutator_impl(node, Some(mutate), context)
+                .cast::<pg_sys::BoolExpr>();
+            let checks = &(*context.cast::<Rewrite>()).checks;
+            let disjuncts = PgList::<pg_sys::Node>::from_pg((*or).args);
+            let disjuncts = inline::union_allowed(disjuncts.iter_ptr(), checks);
+            Some(if let [check] = disjuncts[..] {
+                check
+            } else {
+                (*or).args = disjuncts
+                    .into_iter()
+                    .fold(null_mut(), |list, qual| pg_sys::lappend(list, qual.cast()));
+                or.cast()
             })
         }
         _ => None,
