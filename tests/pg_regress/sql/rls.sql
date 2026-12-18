@@ -60,9 +60,6 @@ $$;
 -- Whether the plan of `query` still calls pgcasbin.enforce() per row.
 create function calls_enforce(query text) returns bool language sql
   return plan_has(query, '%pgcasbin.enforce(%');
--- Whether the plan of `query` can look the documents the subject may read up by key.
-create function starts_from_allowed(query text) returns bool language sql
-  return plan_has(query, '%Index Cond: (id = ANY ((InitPlan %');
 -- Tells which rows it is called on, and is cheap enough to run before any other qual.
 create function leak(id text) returns bool language plpgsql cost 0.0001 as $$
 begin
@@ -88,23 +85,15 @@ from doc;
 select id from doc where id in ('d1', 'd2', 'd3', 'd7') order by id;
 select id from doc order by title limit 3;
 
--- The policies are inlined like calls in WHERE: no plan calls the function per row.
+-- The policies are inlined like calls in WHERE: no SELECT calls the function per row. A statement
+-- writing the table does, as it may decide a row by the values another transaction gave it.
 select calls_enforce($$select * from doc$$) as scan,
        calls_enforce($$select * from doc where id = 'd7'$$) as lookup,
        calls_enforce($$select id from doc order by title limit 3$$) as top_k,
        calls_enforce($$update doc set title = '' where id = 'd7'$$) as update,
        calls_enforce($$insert into doc values ('d0', 'f2', '')$$) as insert;
 
--- A plain SELECT looks the few documents its subject may read up by key, as with the call in
--- WHERE, and checks rows one by one for a subject who may read many. A query that looks a document
--- up by key just checks it.
-select starts_from_allowed($$select * from doc$$) as scan,
-       starts_from_allowed($$select id from doc order by title limit 3$$) as top_k,
-       starts_from_allowed($$select * from doc where id = 'd7'$$) as lookup,
-       starts_from_allowed($$select count(*) from doc$$) as aggregate;
-set pgcasbin.candidate_limit = 10;
 select id from doc order by title limit 3;
-reset pgcasbin.candidate_limit;
 
 -- The policy filters its table's rows, not the query's: the other side of an outer join stays.
 select wanted.id, doc.id as visible
@@ -116,9 +105,6 @@ set app.subject = 'bob';
 
 -- A function in WHERE sees only rows the policy allows, however cheap it is.
 select id from doc where id in ('d2', 'd7') and leak(id);
-set pgcasbin.candidate_limit = 10;
-select id from doc where id in ('d2', 'd7') and leak(id);
-reset pgcasbin.candidate_limit;
 
 -- A call in WHERE narrows what the policy allows: the documents both bob and alice may read.
 select count(*) from doc where pgcasbin.enforce(array['alice', id, 'read'], 'rls');
@@ -174,7 +160,7 @@ reset role;
 select count(*) from doc;
 
 reset app.subject;
-drop function calls_enforce, starts_from_allowed, plan_has, leak;
+drop function calls_enforce, plan_has, leak;
 drop table doc;
 drop role rls_app;
 select pgcasbin.drop_model('rls');

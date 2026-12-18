@@ -136,26 +136,36 @@ where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
-                                                                   QUERY PLAN                                                                   
-------------------------------------------------------------------------------------------------------------------------------------------------
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
  Limit
-   InitPlan 2
-     ->  Append
-           InitPlan 1
-             ->  Append
-                   ->  Result
-                   ->  Seq Scan on _role_closure_rbac__g c
-                         Filter: (member = 'alice'::text)
-           ->  Index Only Scan using rule_rbac__p_casbin2 on rule_rbac__p
-                 Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
-           ->  Subquery Scan on "*SELECT* 2"
-                 ->  Result
-                       One-Time Filter: false
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
-         ->  Seq Scan on vec
-               Filter: ((datasource_id IS NOT NULL) AND (dataset_id = ANY ('{ds1,ds2}'::text[])) AND (datasource_id = ANY ((InitPlan 2).col1)))
-(17 rows)
+         ->  Nested Loop Semi Join
+               Join Filter: ((vec.datasource_id)::text = ((vec_1.datasource_id)::text))
+               ->  Seq Scan on vec
+                     Filter: (dataset_id = ANY ('{ds1,ds2}'::text[]))
+               ->  Materialize
+                     ->  Hash Join
+                           Hash Cond: ((rule_rbac__p.obj)::text = ((vec_1.datasource_id)::text))
+                           InitPlan 1
+                             ->  Append
+                                   ->  Result
+                                   ->  Seq Scan on _role_closure_rbac__g c
+                                         Filter: (member = 'alice'::text)
+                           ->  Append
+                                 ->  Index Only Scan using rule_rbac__p_casbin2 on rule_rbac__p
+                                       Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
+                                 ->  Subquery Scan on "*SELECT* 2"
+                                       ->  Result
+                                             One-Time Filter: false
+                           ->  Hash
+                                 ->  Unique
+                                       ->  Sort
+                                             Sort Key: ((vec_1.datasource_id)::text) COLLATE "C"
+                                             ->  Seq Scan on vec vec_1
+                                                   Filter: (dataset_id = ANY ('{ds1,ds2}'::text[]))
+(27 rows)
 
 select datasource_id, dataset_id from vec
 where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')

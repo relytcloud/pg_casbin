@@ -7,7 +7,7 @@ mod cache;
 mod directives;
 mod lifecycle;
 
-use crate::matcher::{self, CandidateQueries, ExceptionQueries, FieldSet, Unescape};
+use crate::matcher::{self, FieldSet, Unescape};
 pub use cache::{model_relid_and_owner, register_relcache_callback};
 use casbin::Model as _;
 use directives::{Directive, Directives, parse_directives};
@@ -277,14 +277,6 @@ pub struct Context {
 pub(crate) enum Prepared {
     /// The decision query of a context.
     Decision(Context),
-    /// The query counting the candidates of a context's request field up to a limit.
-    Count(Context, usize, i64),
-    /// The exceptions query of a context's request field (see `pgcasbin._exceptions()`).
-    Exceptions(Context, usize),
-    /// The default decision query of a context's request field.
-    DefaultDecision(Context, usize),
-    /// The query telling whether a context's request field has no exceptions within a limit.
-    Undecided(Context, usize, i64),
     /// The has_link query of a role definition.
     HasLink(Key<'g'>),
 }
@@ -406,27 +398,12 @@ pub struct Matcher {
     pub r: Option<Key<'r'>>,
     /// The policy definition whose fields it reads, which an enforce context must name.
     pub p: Option<Key<'p'>>,
-    /// [`Model::compile_decision_query`] by effect, the policy definition whose rules it reads (see
-    /// [`Matcher::rules`]) and the correlated request fields, compiled on first use; enforce()
-    /// runs them and the planner hook inlines them.
-    decision_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
-    /// [`FieldQueries`] by effect, the policy definition whose rules it reads and the request
-    /// field, compiled on first use.
-    field_queries: Memo<(Effect, Option<Key<'p'>>, usize), FieldQueries>,
-}
-
-/// What the rules tell of one request field, given the others as $1..$n.
-#[derive(Clone)]
-pub struct FieldQueries {
-    /// The values it may take to be allowed (see [`Model::compile_candidates_query`]); None if
-    /// they cannot be listed.
-    pub candidates: Option<Rc<CandidateQueries>>,
-    /// Its default decision and the values that may be decided otherwise (see
-    /// [`Model::compile_exception_queries`]); None if it has none.
-    pub exceptions: Option<Rc<ExceptionQueries>>,
-    /// The values of it allowed among a set of them (see
-    /// [`Model::compile_unnested_decision_query`]); None if they cannot be decided at once.
-    pub unnested_decision_query: Option<Rc<str>>,
+    /// [`Model::compile_decision_query`] by effect and the policy definition whose rules it reads
+    /// (see [`Matcher::rules`]), compiled on first use; enforce() runs them.
+    decision_queries: Memo<(Effect, Option<Key<'p'>>), Rc<str>>,
+    /// [`Model::compile_allowed_query`] by effect, the policy definition whose rules it reads and
+    /// the key fields, compiled on first use; the planner hook inlines them.
+    allowed_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -569,7 +546,7 @@ impl Model {
                 r: None,
                 p: None,
                 decision_queries: Memo::default(),
-                field_queries: Memo::default(),
+                allowed_queries: Memo::default(),
             })
         });
         if role_domain_wildcard.is_some() && !roles.iter().any(|r| r.has_domain()) {
@@ -621,35 +598,45 @@ impl Model {
         for (matcher, (r, p)) in model.matchers.iter_mut().zip(reads) {
             (matcher.r, matcher.p) = (r, p);
         }
-        // Validates the matchers: their other decision queries differ only in effect, rules and which role
-        // calls join closures.
+        // Validates the matchers: their other queries differ only in effect, rules and which
+        // role calls join closures.
         for matcher in &model.matchers {
-            model.compiled_decision_query(
-                matcher,
-                model.effects[0],
-                matcher.p,
-                FieldSet::default(),
-            )?;
-            model.compiled_decision_query(matcher, model.effects[0], matcher.p, FieldSet::ALL)?;
+            model.compiled_decision_query(matcher, model.effects[0], matcher.p)?;
+            model.compiled_allowed_query(matcher, model.effects[0], matcher.p, FieldSet::ALL)?;
         }
         Ok(model)
     }
 
     /// The decision query of `matcher` with `effect` over the rules of policy definition `rules`,
-    /// correlated by the request fields in `correlated`, compiled on first use.
+    /// compiled on first use.
     fn compiled_decision_query(
         &self,
         matcher: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        correlated: FieldSet,
     ) -> Result<Rc<str>, Error> {
         matcher.decision_queries.get_or_try_insert_with(
-            (effect, rules, correlated),
+            (effect, rules),
+            |_| false,
+            || Ok(self.compile_decision_query(matcher, effect, rules)?.into()),
+        )
+    }
+
+    /// The allowed query of `matcher` with `effect` over the rules of policy definition `rules`
+    /// for key fields `keys`, compiled on first use.
+    fn compiled_allowed_query(
+        &self,
+        matcher: &Matcher,
+        effect: Effect,
+        rules: Option<Key<'p'>>,
+        keys: FieldSet,
+    ) -> Result<Rc<str>, Error> {
+        matcher.allowed_queries.get_or_try_insert_with(
+            (effect, rules, keys),
             |_| false,
             || {
                 Ok(self
-                    .compile_decision_query(matcher, effect, rules, correlated)?
+                    .compile_allowed_query(matcher, effect, rules, keys)?
                     .into())
             },
         )
@@ -739,39 +726,27 @@ impl Model {
         Ok(enforce_context)
     }
 
-    /// The decision query of `enforce_context`, which [`Model::context`] returned, correlated by
-    /// the request fields in `correlated`.
-    pub fn decision_query(&self, enforce_context: Context, correlated: FieldSet) -> Rc<str> {
+    /// The decision query of `enforce_context`, which [`Model::context`] returned.
+    pub fn decision_query(&self, enforce_context: Context) -> Rc<str> {
         let m = &self.matchers[enforce_context.m];
         self.compiled_decision_query(
             m,
             self.effects[enforce_context.e],
             m.rules(enforce_context.p),
-            correlated,
         )
         .expect("a matcher compiles with every effect and rules")
     }
 
-    /// The queries of request field `field` in `enforce_context`.
-    pub fn field_queries(&self, enforce_context: Context, field: usize) -> FieldQueries {
+    /// The allowed query of `enforce_context` for key fields `keys`.
+    pub fn allowed_query(&self, enforce_context: Context, keys: FieldSet) -> Rc<str> {
         let m = &self.matchers[enforce_context.m];
-        let (effect, rules) = (self.effects[enforce_context.e], m.rules(enforce_context.p));
-        let compile = || {
-            Ok::<_, matcher::Error>(FieldQueries {
-                candidates: self
-                    .compile_candidates_query(m, effect, rules, field)?
-                    .map(Rc::new),
-                exceptions: self
-                    .compile_exception_queries(m, effect, rules, field)?
-                    .map(Rc::new),
-                unnested_decision_query: self
-                    .compile_unnested_decision_query(m, effect, rules, field)?
-                    .map(Rc::from),
-            })
-        };
-        m.field_queries
-            .get_or_try_insert_with((effect, rules, field), |_| false, compile)
-            .expect("a matcher compiles")
+        self.compiled_allowed_query(
+            m,
+            self.effects[enforce_context.e],
+            m.rules(enforce_context.p),
+            keys,
+        )
+        .expect("a matcher compiles with every effect, rules and keys")
     }
 
     /// The value that `query` selects for `args`, with the plan the model keeps as `kept`, if
@@ -990,17 +965,14 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             c.ptypes().map(|t| t.to_string()).collect::<Vec<_>>(),
             ["p", "g", "g2"]
         );
-        assert!(
-            c.decision_query(Context::default(), FieldSet::default())
-                .contains("not exists")
-        );
+        assert!(c.decision_query(Context::default()).contains("not exists"));
     }
 
     #[test]
     fn compiles_tenant_model() {
         let c = compile(TENANT, 10, Some("*")).unwrap();
         assert_eq!(c.effects, [Effect::Priority]);
-        let decision_query = c.decision_query(Context::default(), FieldSet::default());
+        let decision_query = c.decision_query(Context::default());
         assert_eq!(
             c.ptypes().map(|t| t.to_string()).collect::<Vec<_>>(),
             ["p", "g"]
@@ -1241,43 +1213,23 @@ m4 = r.sub == \"p3_admin\"
                 .map(|m| {
                     let mut decision_queries: Vec<_> =
                         m.decision_queries.0.borrow().keys().copied().collect();
-                    decision_queries.sort_by_key(|&(e, rules, correlated)| {
-                        (format!("{e:?}"), rules, correlated)
-                    });
+                    decision_queries.sort_by_key(|&(e, rules)| (format!("{e:?}"), rules));
                     (m.r, m.p, decision_queries)
                 })
                 .collect::<Vec<_>>()
         };
         use Effect::{Allow, DenyOverride};
-        // Creating the model compiles two decision queries per matcher, which validates it: with no
-        // request field correlated, and with every one.
-        let (fixed, all) = (FieldSet::default(), FieldSet::ALL);
+        // Creating the model compiles a decision query per matcher, which validates it.
         let (r, r2) = (Key::new(1), Key::new(2));
         let (p, p2, p3) = (Key::new(1), Key::new(2), Key::new(3));
         assert_eq!(
             compiled(),
             [
-                (
-                    Some(r),
-                    Some(p),
-                    vec![(Allow, Some(p), fixed), (Allow, Some(p), all)]
-                ),
-                (
-                    Some(r2),
-                    Some(p2),
-                    vec![(Allow, Some(p2), fixed), (Allow, Some(p2), all)]
-                ),
+                (Some(r), Some(p), vec![(Allow, Some(p))]),
+                (Some(r2), Some(p2), vec![(Allow, Some(p2))]),
                 // m3 reads no p field: evaluated once against an empty rule, whatever the p.
-                (
-                    Some(r),
-                    None,
-                    vec![(Allow, None, fixed), (Allow, None, all)]
-                ),
-                (
-                    Some(r),
-                    None,
-                    vec![(Allow, None, fixed), (Allow, None, all)]
-                ),
+                (Some(r), None, vec![(Allow, None)]),
+                (Some(r), None, vec![(Allow, None)]),
             ]
         );
         let decision_query = |enforce_context: &str| {
@@ -1287,8 +1239,7 @@ m4 = r.sub == \"p3_admin\"
                     ["r", "p", "e", "m"].map(|s| context_part(enforce_context, s)),
                 )
                 .unwrap();
-            m.decision_query(enforce_context, FieldSet::default())
-                .to_string()
+            m.decision_query(enforce_context).to_string()
         };
         assert_eq!(decision_query("r p2 e m3"), decision_query("r p3 e m3"));
         assert!(!decision_query("r p e m3").contains("rule_test"));
@@ -1301,21 +1252,10 @@ m4 = r.sub == \"p3_admin\"
         assert!(decision_query("r2 p2 e2 m2").contains("p.v2 = 'deny'"));
         // Others are compiled on first use; contexts differing in an unread p share one.
         let m4 = &compiled()[3].2;
-        assert_eq!(
-            m4,
-            &[
-                (Allow, None, fixed),
-                (Allow, None, all),
-                (Allow, Some(p3), fixed)
-            ]
-        );
+        assert_eq!(m4, &[(Allow, None), (Allow, Some(p3))]);
         assert_eq!(
             compiled()[2].2,
-            [
-                (Allow, None, fixed),
-                (Allow, None, all),
-                (DenyOverride, None, fixed)
-            ],
+            [(Allow, None), (DenyOverride, None)],
             "m3 in contexts with p, p2, p3 and e, e2"
         );
         let ddl: Vec<String> = m.create_suggested_index_stmt_iter().collect();

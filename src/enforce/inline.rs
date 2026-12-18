@@ -2,16 +2,15 @@
 //! model and context as quals over the request fields, which the planner can join with the rest of
 //! the query.
 
-use super::candidates::{Candidates, Key, PlanTime};
-use super::unnested::Unnested;
 use crate::EXTSCHEMA;
 use crate::Error;
+use crate::matcher::FieldSet;
 use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
-use pgrx::{IntoDatum, PgBox, PgList};
+use pgrx::{PgBox, PgList};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -67,14 +66,12 @@ unsafe fn positional_args(call: *mut pg_sys::FuncExpr) -> PgList<pg_sys::Node> {
     PgList::from_pg(args)
 }
 
-/// An inlinable pgcasbin.enforce() call: its model and context, an expression per request field,
-/// and for a request that is not ARRAY[...], a guard sending arrays of another shape (or NULL) to
-/// the function itself.
+/// An inlinable pgcasbin.enforce() call: its model and context, and an expression per request
+/// field.
 struct Inlinable {
     model: Rc<Model>,
     enforce_context: Context,
     fields: Vec<*mut pg_sys::Node>,
-    guard: Option<*mut pg_sys::Node>,
 }
 
 unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined> {
@@ -102,7 +99,7 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
     let request = args
         .get_ptr(EnforceArg::Request as usize)
         .expect("enforce takes a request");
-    let (fields, guard) = request_fields(request, arity, || {
+    let fields = request_fields(request, arity, || {
         [model.name.as_str(), context, r, p, e, m]
             .map(Quote::quote_literal)
             .join(", ")
@@ -124,22 +121,20 @@ unsafe fn inlinable(call: *mut pg_sys::FuncExpr) -> Result<Inlinable, NotInlined
         model,
         enforce_context,
         fields,
-        guard,
     })
 }
 
 /// An expression per field of `request`, a text[] expression of a model with `arity` request
-/// fields, and its guard (see `Inlinable`), which calls pgcasbin.enforce() with the request and
-/// `enforce_args`, the other arguments as literals.
+/// fields. `enforce_args` are the other arguments of pgcasbin.enforce(), as literals.
 unsafe fn request_fields(
     request: *mut pg_sys::Node,
     arity: usize,
     enforce_args: impl FnOnce() -> String,
-) -> Result<(Vec<*mut pg_sys::Node>, Option<*mut pg_sys::Node>), NotInlined> {
+) -> Result<Vec<*mut pg_sys::Node>, NotInlined> {
     if is_node(request, NodeTag::T_ArrayExpr) && !(*request.cast::<pg_sys::ArrayExpr>()).multidims {
         let elements =
             PgList::<pg_sys::Node>::from_pg((*request.cast::<pg_sys::ArrayExpr>()).elements);
-        return Ok((elements.iter_ptr().collect(), None));
+        return Ok(elements.iter_ptr().collect());
     }
     // ARRAY[..] of another type cast to text[], as `current_user` makes it one of name: each
     // element, cast.
@@ -154,36 +149,37 @@ unsafe fn request_fields(
                     pg_sys::eval_const_expressions(null_mut(), cast)
                 })
                 .collect();
-            return Ok((fields, None));
+            return Ok(fields);
         }
     }
-    // Any other text[] expression E: its n elements, from whatever lower bound. The guard passes
+    // Any other text[] expression E: its n elements, from whatever lower bound. The first sends
     // other shapes and NULL to pgcasbin.enforce(E) itself, which raises their error or returns
-    // false; cheaper conditions may already deny such a request first.
+    // false, and is NULL then.
     if pg_sys::contain_volatile_functions(request) {
         return Err(NotInlined::VolatileRequest);
     }
-    let fields = (0..arity)
-        .map(|k| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]"))
-        .join(", ");
+    let element =
+        |k: usize| format!("$1[pg_catalog.array_lower($1, 1) OPERATOR(pg_catalog.+) {k}]");
     let sql = format!(
-        "SELECT {fields}, CASE
+        "SELECT CASE
             WHEN pg_catalog.array_ndims($1) OPERATOR(pg_catalog.=) 1
             AND pg_catalog.cardinality($1) OPERATOR(pg_catalog.=) {arity}
-            THEN true
-            ELSE {EXTSCHEMA}.enforce($1, {enforce_args})
-        END",
+            THEN {first}
+            WHEN {EXTSCHEMA}.enforce($1, {enforce_args}) THEN NULL
+        END{others}",
+        first = element(0),
+        others = (1..arity)
+            .map(|k| format!(", {element}", element = element(k)))
+            .join(""),
         enforce_args = enforce_args()
     );
     let request = [request];
     let mut substitution = Substitution::new(&request);
     let substitution_context = (&raw mut substitution).cast();
-    let mut exprs: Vec<*mut pg_sys::Node> = parse_select(&sql, &[pg_sys::TEXTARRAYOID])
+    Ok(parse_select(&sql, &[pg_sys::TEXTARRAYOID])
         .into_iter()
         .map(|expr| substitute(expr, substitution_context))
-        .collect();
-    let guard = exprs.pop();
-    Ok((exprs, guard))
+        .collect())
 }
 
 /// `node`, the cast of an array's element, with `context`, a `Node`, as that element.
@@ -198,88 +194,54 @@ unsafe extern "C-unwind" fn replace_case_test(
     pg_sys::expression_tree_mutator_impl(node, Some(replace_case_test), context)
 }
 
-/// An inlined pgcasbin.enforce() call: what it returns, as quals over the request fields that the
-/// planner can join with the rest of the query.
-pub(super) struct Check {
-    /// Without these the call is false whatever the rules: no request field is NULL, and the
-    /// request has the shape the model expects.
-    pub(super) quals: Vec<*mut pg_sys::Node>,
-    /// The decision of the context's rules.
-    decision: *mut pg_sys::Node,
-    pub(super) candidates: Option<Candidates>,
-    /// The decision for all rows at once, if an alternative of the query may take it.
-    pub(super) unnested: Option<Unnested>,
+/// Which rows of its query a call is decided for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Site {
+    /// Those of its FROM and WHERE: the call is in the WHERE, the target list or the like.
+    JoinedRows,
+    /// Those of the tables it reads: the call is in a join condition or a security qual.
+    TableRows,
 }
 
-impl Check {
-    /// The conjuncts of the expression to replace the call by: the qual of candidates counted
-    /// while planning, if any, and the others, which decide the same without it. Exact candidates
-    /// stand for the decision.
-    pub(super) fn conjuncts(&self) -> (Option<*mut pg_sys::Node>, Vec<*mut pg_sys::Node>) {
-        let (candidates_qual, decided) = match self.candidates {
-            Some(Candidates {
-                qual,
-                gating_qual: None,
-                exact,
-                ..
-            }) => (Some(qual), exact),
-            _ => (None, false),
-        };
-        let deciding = self
-            .quals
-            .iter()
-            .copied()
-            .chain((!decided).then_some(self.decision))
-            .collect();
-        (candidates_qual, deciding)
-    }
-
-    /// The expression to replace the call by.
-    pub(super) unsafe fn to_expr(&self) -> *mut pg_sys::Node {
-        let (candidates_qual, deciding) = self.conjuncts();
-        let (quals, decision) = deciding.split_at(self.quals.len());
-        make_and(
-            quals
-                .iter()
-                .copied()
-                .chain(candidates_qual)
-                .chain(decision.iter().copied()),
-        )
-    }
-}
-
-/// The check that pgcasbin.enforce(request, 'model', ...) inlines as. A call that cannot be
-/// inlined is left to run as a function call per row, with a NOTICE saying why. `queries` are the
-/// call's query and those enclosing it, innermost last; `at_run_time` allows candidates that only
-/// the executor can tell to be few, and `unnest` a decision for all rows at once.
+/// The expression that pgcasbin.enforce(request, 'model', ...) inlines as, deciding the same.
+/// A call that cannot be inlined is left to run as a function call per row. `query` is the
+/// call's query as written, `site` where the call is in it, and `filters_rows` whether NULL
+/// would do for false there.
+///
+/// The request fields that read columns of `query` are the call's key. The call is the
+/// dependent join of the query's rows with the decision of their key, which unnests (Neumann,
+/// "Unnesting Arbitrary Queries") into a semi-join with the keys allowed among those of the
+/// rows, the key domain:
+///
+/// ```sql
+/// key IS NOT NULL AND key IN (
+///   WITH keys AS (SELECT DISTINCT key FROM <key domain>),
+///   <allowed query>)
+/// ```
 pub(super) unsafe fn check(
     call: *mut pg_sys::FuncExpr,
-    queries: &[*mut pg_sys::Query],
-    plan_time: &PlanTime,
-    at_run_time: bool,
-    unnest: bool,
-) -> Option<Check> {
+    query: *mut pg_sys::Query,
+    site: Site,
+    filters_rows: bool,
+) -> Option<*mut pg_sys::Node> {
     // A call reading no column decides once per statement, which the function does with the plan
-    // it keeps; a decision planned inline would cost a statement planned each time more.
+    // it keeps.
     if !reads_column(call.cast()) && !pg_sys::contain_volatile_functions(call.cast()) {
         // Without FROM the call runs once as it is, and the statement stays an expression, as
         // PL/pgSQL takes it to be.
-        let query = *queries.last().expect("the call's query");
         if (*query).rtable.is_null() {
             return None;
         }
-        return Some(Check {
-            quals: vec![],
-            decision: inline_expr("SELECT (SELECT $1)", &[pg_sys::BOOLOID], &[call.cast()]),
-            candidates: None,
-            unnested: None,
-        });
+        return Some(inline_expr(
+            "SELECT (SELECT $1)",
+            &[pg_sys::BOOLOID],
+            &[call.cast()],
+        ));
     }
     let Inlinable {
         model,
         enforce_context,
         fields,
-        guard,
     } = inlinable(call)
         .inspect_err(|reason| {
             // The fallback reports a missing model, wrong context or wrong request as an error
@@ -294,37 +256,58 @@ pub(super) unsafe fn check(
             }
         })
         .ok()?;
-    let types = vec![pg_sys::TEXTOID; fields.len()];
-    // Fields reading columns of this query level correlate the decision with it.
-    let correlated = fields
+    let keys: FieldSet = fields
         .iter()
-        .positions(|&e| pg_sys::contain_var_clause(e))
+        .positions(|&field| pg_sys::contain_vars_of_level(field, 0))
         .collect();
-    let decision_query = model.decision_query(enforce_context, correlated);
-    let query = *queries.last().expect("the call's query");
-    let decision =
-        super::exceptions::decision(&model, enforce_context, &fields, query, &decision_query)
-            .unwrap_or_else(|| inline_expr(&decision_query, &types, &fields));
-    let candidates = Candidates::new(
-        &model,
-        enforce_context,
-        &fields,
-        queries,
-        plan_time,
-        at_run_time,
+    let key_fields = keys.iter().map(|i| fields[i]).collect_vec();
+    let key_domain = key_domain(query, &key_fields, site)?;
+    // The key domain is a subquery of the keys CTE of the IN subquery.
+    pg_sys::IncrementVarSublevelsUp(key_domain.cast(), 3, 1);
+
+    let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
+    let allowed_sublink_query = format!(
+        "select ({key_params}) in (\
+           with keys({key_columns}) as (\
+             select distinct {key_columns} from (select {placeholders}) key_domain{not_null}), \
+           {allowed_query})",
+        key_params = key_list(&|i| format!("${param} collate \"C\"", param = i + 1)),
+        key_columns = key_list(&|i| format!("k{i}")),
+        placeholders = key_list(&|i| format!("null::text collate \"C\" as k{i}")),
+        // A NULL key allowed would make IN NULL for the keys that are not.
+        not_null = if filters_rows {
+            String::new()
+        } else {
+            format!(
+                " where {not_null}",
+                not_null = keys
+                    .iter()
+                    .map(|i| format!("k{i} is not null"))
+                    .join(" and ")
+            )
+        },
+        allowed_query = model.allowed_query(enforce_context, keys),
     );
-    // Candidates counted while planning are few, and the rows they match with them.
-    let unnested = (unnest && candidates.as_ref().is_none_or(|c| c.gating_qual.is_some()))
-        .then(|| Unnested::new(&model, enforce_context, &fields, query, plan_time))
-        .flatten();
-    // enforce() is false, never NULL, when a request field is NULL: when its key or the prefix
-    // before it is, which a scan can test where it cannot test their concatenation.
+    let types = vec![pg_sys::TEXTOID; fields.len()];
+    let allowed = inline_expr(&allowed_sublink_query, &types, &fields).cast::<pg_sys::SubLink>();
+    let keys_cte = PgList::<pg_sys::CommonTableExpr>::from_pg(
+        (*(*allowed).subselect.cast::<pg_sys::Query>()).cteList,
+    )
+    .get_ptr(0)
+    .expect("the keys CTE");
+    let placeholder = PgList::<pg_sys::RangeTblEntry>::from_pg(
+        (*(*keys_cte).ctequery.cast::<pg_sys::Query>()).rtable,
+    )
+    .get_ptr(0)
+    .expect("the key domain");
+    (*placeholder).subquery = key_domain;
+
+    // enforce() is false when a request field is NULL, where IN is NULL for a key field.
     let not_null = fields
         .iter()
-        .flat_map(|&e| {
-            let key = Key::new(e);
-            key.prefix.into_iter().chain([key.expr])
-        })
+        .enumerate()
+        .filter(|&(i, _)| !(filters_rows && keys.contains(i)))
+        .map(|(_, &e)| e)
         .filter(|&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
         .map(|e| {
             let mut test = PgBox::<pg_sys::NullTest>::alloc_node(NodeTag::T_NullTest);
@@ -333,12 +316,169 @@ pub(super) unsafe fn check(
             test.location = -1;
             test.into_pg().cast()
         });
-    Some(Check {
-        quals: guard.into_iter().chain(not_null).collect(),
-        decision,
-        candidates,
-        unnested,
-    })
+    Some(make_and(not_null.chain([allowed.cast()])))
+}
+
+/// `SELECT key_fields FROM ..`: a query returning the key of every row of `query` that a call
+/// at `site` with `key_fields` is decided for, and maybe of others. None if no query can tell
+/// them from what `query` reads.
+unsafe fn key_domain(
+    query: *mut pg_sys::Query,
+    key_fields: &[*mut pg_sys::Node],
+    site: Site,
+) -> Option<*mut pg_sys::Query> {
+    // A data-modifying statement may decide a row by the values another transaction gave it.
+    let reads_only = (*query).commandType == pg_sys::CmdType::CMD_SELECT
+        && (*query).rowMarks.is_null()
+        && (*query).setOperations.is_null()
+        && !(*query).hasModifyingCTE;
+    let of_rows = |&field: &*mut pg_sys::Node| {
+        !pg_sys::contain_agg_clause(field)
+            && !pg_sys::contain_window_function(field)
+            && !pg_sys::expression_returns_set(field)
+            && !pg_sys::checkExprHasSubLink(field)
+            && !reads_group_rte(query, field)
+    };
+    if key_fields.is_empty() || !reads_only || !key_fields.iter().all(of_rows) {
+        return None;
+    }
+    let domain = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
+    (*domain).targetList = null_mut();
+    let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*domain).rtable);
+    let key_fields = match site {
+        Site::JoinedRows => {
+            let quals = &raw mut (*(*domain).jointree).quals;
+            let kept = conjuncts(*quals, &[])
+                .into_iter()
+                .filter(|&qual| {
+                    !qual.is_null()
+                        && !any_node(qual, |node| super::is_enforce(node))
+                        && !pg_sys::contain_volatile_functions(qual)
+                })
+                .collect_vec();
+            *quals = if kept.is_empty() {
+                null_mut()
+            } else {
+                make_and(kept)
+            };
+            key_fields
+                .iter()
+                .map(|&field| pg_sys::copyObjectImpl(field.cast()).cast())
+                .collect_vec()
+        }
+        Site::TableRows => {
+            let all_relids = (1..=rtable.len() as c_int).fold(null_mut(), |relids, rti| {
+                pg_sys::bms_add_member(relids, rti)
+            });
+            let key_fields = key_fields
+                .iter()
+                .map(|&field| {
+                    let field = pg_sys::flatten_join_alias_vars(null_mut(), domain, field);
+                    pg_sys::remove_nulling_relids(field, all_relids, null_mut())
+                })
+                .collect_vec();
+            let fields_list = key_fields.iter().fold(null_mut(), |list, &field| {
+                pg_sys::lappend(list, field.cast())
+            });
+            let relids = pg_sys::pull_varnos(null_mut(), fields_list.cast());
+            let read = (1..=rtable.len() as c_int)
+                .filter(|&rti| pg_sys::bms_is_member(rti, relids))
+                .collect_vec();
+            if read.iter().any(|&rti| {
+                (*rtable
+                    .get_ptr(rti as usize - 1)
+                    .expect("a range table entry"))
+                .lateral
+            }) {
+                return None;
+            }
+            let from_list = read.iter().fold(null_mut(), |list, &rti| {
+                let mut table = PgBox::<pg_sys::RangeTblRef>::alloc_node(NodeTag::T_RangeTblRef);
+                table.rtindex = rti;
+                pg_sys::lappend(list, table.into_pg().cast())
+            });
+            (*domain).jointree = pg_sys::makeFromExpr(from_list, null_mut());
+            for rte in rtable.iter_ptr() {
+                (*rte).securityQuals = null_mut();
+                // The tables are read as they are, not as the query joins them.
+                (*rte).jointype = pg_sys::JoinType::JOIN_INNER;
+            }
+            key_fields
+        }
+    };
+    (*domain).groupClause = null_mut();
+    (*domain).groupingSets = null_mut();
+    (*domain).groupDistinct = false;
+    (*domain).havingQual = null_mut();
+    (*domain).windowClause = null_mut();
+    (*domain).distinctClause = null_mut();
+    (*domain).hasDistinctOn = false;
+    (*domain).sortClause = null_mut();
+    (*domain).limitOffset = null_mut();
+    (*domain).limitCount = null_mut();
+    (*domain).hasAggs = false;
+    (*domain).hasWindowFuncs = false;
+    (*domain).hasTargetSRFs = false;
+    #[cfg(feature = "pg18")]
+    {
+        (*domain).hasGroupRTE = false;
+    }
+    for rte in rtable.iter_ptr() {
+        (*rte).tablesample = null_mut();
+    }
+    // What it reads returns the same rows each time it is read.
+    let repeatable = !pg_sys::contain_volatile_functions(domain.cast())
+        && !any_node(domain.cast(), |node| match (*node).type_ {
+            NodeTag::T_TableSampleClause => true,
+            NodeTag::T_Query => {
+                let subquery = node.cast::<pg_sys::Query>();
+                !(*subquery).limitCount.is_null()
+                    || !(*subquery).limitOffset.is_null()
+                    || (*subquery).hasDistinctOn
+            }
+            _ => false,
+        });
+    if !repeatable {
+        return None;
+    }
+    // Its own calls are rewritten, not those of the key fields, which are this call's.
+    super::rewrite_query(domain);
+    (*domain).targetList =
+        key_fields
+            .into_iter()
+            .enumerate()
+            .fold(null_mut(), |list, (i, field)| {
+                let mut collated = PgBox::<pg_sys::CollateExpr>::alloc_node(NodeTag::T_CollateExpr);
+                collated.arg = field.cast();
+                collated.collOid = pg_sys::C_COLLATION_OID;
+                collated.location = -1;
+                let entry = pg_sys::makeTargetEntry(
+                    collated.into_pg().cast(),
+                    i as i16 + 1,
+                    null_mut(),
+                    false,
+                );
+                pg_sys::lappend(list, entry.cast())
+            });
+    Some(domain)
+}
+
+/// Whether `expr` reads a grouping column of `query` through its RTE_GROUP entry.
+unsafe fn reads_group_rte(query: *mut pg_sys::Query, expr: *mut pg_sys::Node) -> bool {
+    #[cfg(feature = "pg18")]
+    {
+        let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
+        let relids = pg_sys::pull_varnos(null_mut(), expr);
+        rtable.iter_ptr().enumerate().any(|(i, rte)| {
+            (*rte).rtekind == pg_sys::RTEKind::RTE_GROUP
+                && pg_sys::bms_is_member(i as c_int + 1, relids)
+        })
+    }
+    #[cfg(not(feature = "pg18"))]
+    {
+        let _ = (query, expr);
+        false
+    }
 }
 
 /// Whether `expr` reads a column, of its query or an enclosing one.
@@ -448,21 +588,6 @@ unsafe fn parse_select(sql: &str, types: &[Oid]) -> Vec<*mut pg_sys::Node> {
         .iter_ptr()
         .map(|entry| (*entry).expr.cast())
         .collect()
-}
-
-/// A text constant; NULL for None.
-pub(super) unsafe fn make_text_const(value: Option<&str>) -> *mut pg_sys::Node {
-    let datum = value.and_then(IntoDatum::into_datum);
-    pg_sys::makeConst(
-        pg_sys::TEXTOID,
-        -1,
-        pg_sys::DEFAULT_COLLATION_OID,
-        -1,
-        datum.unwrap_or(pg_sys::Datum::from(0usize)),
-        datum.is_none(),
-        false,
-    )
-    .cast()
 }
 
 /// The analyzed `sql`, a single statement with parameters of `types`.

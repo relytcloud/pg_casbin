@@ -61,20 +61,33 @@ select obj from pgcasbin.rule_acl__p where sub = 'alice';
 set client_min_messages = debug1;
 select pgcasbin.enforce(array['alice', obj, 'read'], 'acl') from (values ('data1')) v(obj);
 DEBUG:  pgcasbin rewrote the query as:
- SELECT obj IS NOT NULL AND (obj = ANY ((ARRAY( SELECT p.v1
-           FROM ( SELECT rule_acl__p.id,
-                    rule_acl__p.sub AS v0,
-                    rule_acl__p.obj AS v1,
-                    rule_acl__p.act AS v2
-                   FROM pgcasbin.rule_acl__p
-                UNION ALL
-                 SELECT NULL::bigint,
-                    ''::text,
-                    ''::text,
-                    ''::text
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_acl__p))) p
-          WHERE 'alice'::text = p.v0 AND 'read'::text = p.v2)))) AS enforce
+ SELECT obj IS NOT NULL AND (obj COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT v_1.obj COLLATE "C"
+                           FROM ( VALUES ('data1'::text)) v_1(obj)) key_domain
+                  WHERE key_domain.k1 IS NOT NULL
+                ), rules AS (
+                 SELECT p_1.id,
+                    p_1.v0,
+                    p_1.v1,
+                    p_1.v2
+                   FROM ( SELECT rule_acl__p.id,
+                            rule_acl__p.sub AS v0,
+                            rule_acl__p.obj AS v1,
+                            rule_acl__p.act AS v2
+                           FROM pgcasbin.rule_acl__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_acl__p))) p_1
+                  WHERE 'alice'::text = p_1.v0 AND 'read'::text = p_1.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1)) AS enforce
    FROM ( VALUES ('data1'::text)) v(obj)
  enforce 
 ---------

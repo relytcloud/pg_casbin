@@ -71,8 +71,8 @@ mod tests {
         let plan = texts(&format!("explain (costs off) {query}")).join("\n");
         assert!(
             !plan.contains("pgcasbin.enforce")
-                && plan.contains("Semi Join")
-                && plan.contains("Anti Join"),
+                && plan.contains("Join")
+                && !plan.contains("SubPlan"),
             "{plan}"
         );
         let called = query.replace("'inl')", "'inl' || '')");
@@ -85,12 +85,10 @@ mod tests {
         assert_eq!(texts(query), texts(&called));
     }
 
-    /// With the subject known and few objects allowed, the inlined check lists them, so the plan
-    /// starts from them (here by the integer key the object field casts to text); with many, or
-    /// with pgcasbin.candidate_limit = 0, it does not.
-    /// Denied objects stay out either way.
+    /// Few or many objects allowed, rows are decided as the function call decides them; denied
+    /// objects stay out.
     #[pg_test]
-    fn enforce_lists_few_allowed_objects() {
+    fn enforce_allows_few_and_many_objects() {
         setup(
             "few",
             RBAC_DOM,
@@ -104,8 +102,7 @@ mod tests {
                select id::text, 'f' || folder from few_docs
                union all
                select 'f' || f, 'all' from generate_series(0, 19) f;
-             analyze few_docs;
-             set local pgcasbin.candidate_limit = 1000;",
+             analyze few_docs;",
         )
         .unwrap();
         let query = |user: &str| {
@@ -114,29 +111,18 @@ mod tests {
                  where pgcasbin.enforce(array['{user}', 'd1', d.id::text, 'read'], 'few') order by d.id"
             )
         };
-        let plan = |user: &str| {
-            texts(&format!("explain (costs off) {query}", query = query(user))).join("\n")
-        };
-        let listed = "Index Cond: (id = ANY";
-        assert!(plan("alice").contains(listed), "{}", plan("alice"));
-        assert!(!plan("root").contains(listed), "{}", plan("root"));
         let alice: Vec<String> = (1..=2000)
             .filter(|i| i % 20 == 1 && *i != 41)
             .map(|i| i.to_string())
             .collect();
         assert_eq!(texts(&query("alice")), alice);
         assert_eq!(texts(&query("root")).len(), 2000);
-        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
-        assert!(!plan("alice").contains(listed), "{}", plan("alice"));
-        assert_eq!(texts(&query("alice")), alice);
     }
 
-    /// With a priority effect, documents no rule names are decided alike, so rows are decided by
-    /// the exceptions among the named ones, listed once: as the function call decides them,
-    /// whether the default is to allow or to deny, and by the rules per row when a pattern tells
-    /// unnamed documents apart or more are named than `pgcasbin.candidate_limit`.
+    /// With a priority effect, rows are decided as the function call decides them, whether the
+    /// rules allow or deny most documents, by name, pattern or folder.
     #[pg_test]
-    fn enforce_decides_rows_by_the_default_decision() {
+    fn enforce_decides_rows_by_priority() {
         const CONF: &str = "
 [request_definition]
 r = sub, obj, act
@@ -183,64 +169,15 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
                 );
             }
         };
-        let exceptions = |user: &str| {
-            Spi::get_one::<pgrx::JsonB>(&format!(
-                "select pgcasbin._exceptions('byd', '{{\"\",r,p,e,m}}', 1, \
-                 array['{user}', null, 'read'], 'doc:', 1000)"
-            ))
-            .unwrap()
-            .map(|exceptions| exceptions.0.to_string())
-        };
-        let default_decision = |user: &str| {
-            Spi::get_one::<bool>(&format!(
-                "select pgcasbin._default_decision('byd', '{{\"\",r,p,e,m}}', 1, \
-                 array['{user}', null, 'read'], 'doc:')"
-            ))
-            .unwrap()
-        };
-        let plan = texts(&format!(
-            "explain (verbose, costs off) {q}",
-            q = query("bob", "'byd'")
-        ))
-        .join("\n");
-        assert!(plan.contains("_exceptions"), "{plan}");
         agree();
         assert_eq!(texts(&query("alice", "'byd'")).len(), 11);
         assert_eq!(texts(&query("bob", "'byd'")).len(), 28);
-        // alice is denied but for folder 1's documents and 7, bob allowed but for folder 2's, 8 and 11.
-        let allowed = exceptions("alice").unwrap();
-        assert!(
-            allowed.contains("doc:7") && !allowed.contains("doc:8"),
-            "{allowed}"
-        );
-        assert_eq!(default_decision("alice"), Some(false));
-        let denied = exceptions("bob").unwrap();
-        assert!(
-            denied.contains("doc:11") && denied.contains("doc:2\""),
-            "{denied}"
-        );
-        assert_eq!(default_decision("bob"), Some(true));
-        // carol's pattern goes on after the prefix; nothing is named for erin.
-        assert_eq!(exceptions("carol"), None);
-        assert_eq!(exceptions("erin").as_deref(), Some("{}"));
-        assert_eq!(default_decision("erin"), Some(false));
-        Spi::run("set local pgcasbin.candidate_limit = 5").unwrap();
-        agree();
-        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
-        let plan = texts(&format!(
-            "explain (verbose, costs off) {q}",
-            q = query("bob", "'byd'")
-        ))
-        .join("\n");
-        assert!(!plan.contains("_exceptions"), "{plan}");
-        agree();
     }
 
-    /// Post-filtered, a query checks the rows of the rest of it, whose scans keep the query's
-    /// quals alone: the rows the function call returns, in their order, whatever the query
-    /// sorts, limits, joins and selects, and whether keys are NULL.
+    /// A query returns the rows the function call allows, in their order, whatever it sorts,
+    /// limits, joins and selects, and whether keys are NULL.
     #[pg_test]
-    fn enforce_post_filters_as_the_function_decides() {
+    fn enforce_decides_under_sort_limit_and_join() {
         const CONF: &str = "
 [request_definition]
 r = sub, obj, act
@@ -317,29 +254,17 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
                     .iter()
                     .zip(queries(user, "'pf' || ''"))
                 {
-                    let post_filtered = crate::enforce::post_filtered_sql(query);
-                    assert!(post_filtered.contains("WITH rows("), "{post_filtered}");
-                    assert_eq!(texts(&post_filtered), texts(&called), "{user}: {query}");
                     assert_eq!(texts(query), texts(&called), "{user}: {query}");
                 }
             }
         };
         agree();
-        // Without candidates, a query that is no top-k has the one alternative.
-        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
-        agree();
-        Spi::run("reset pgcasbin.candidate_limit").unwrap();
         assert_eq!(texts(&queries("bob", "'pf'")[0]).len(), 26);
-        // A select list that is volatile is evaluated for the rows the checks allow alone.
-        let volatile = "select d.id || ':' || random() from pf_docs d \
-             where pgcasbin.enforce(array['bob', 'doc:' || d.key, 'read'], 'pf')";
-        let rewritten = crate::enforce::post_filtered_sql(volatile);
-        assert!(!rewritten.contains("WITH rows("), "{rewritten}");
     }
 
     /// Decided by joins for the distinct keys of all its rows, a query returns the rows the
     /// function call allows: through every arm of the matcher, by priority, for NULL keys and
-    /// without rules, whether the keys are many or few.
+    /// without rules.
     #[pg_test]
     fn enforce_unnests_as_the_function_decides() {
         const ARMS: &str = "
@@ -398,6 +323,20 @@ m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
                     "select d.id::text from un_docs d where {read} and {list} \
                      order by d.rank, d.id limit 5"
                 ),
+                // Where NULL is not false: negated, selected, and under OR.
+                format!("select d.id::text from un_docs d where not {read} order by d.id"),
+                format!("select d.id || ':' || {read} from un_docs d order by d.id"),
+                format!(
+                    "select d.id::text from un_docs d where {read} or d.rank = 3 order by d.id"
+                ),
+                // In a join condition, of an outer join as well.
+                format!(
+                    "select r.rank || ':' || count(d.id) from generate_series(0, 10) r(rank) \
+                     left join un_docs d on d.rank = r.rank and {read} group by r.rank order by r.rank"
+                ),
+                format!(
+                    "select count(*)::text from un_docs d join un_docs e on e.id = d.id + 1 and {read}"
+                ),
             ]
         };
         let agree = |model: &str| {
@@ -406,9 +345,6 @@ m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
                 for (query, called) in queries(user, &inlined).iter().zip(queries(user, &called)) {
                     assert_eq!(texts(query), texts(&called), "{user}: {query}");
                 }
-                let top_k = &queries(user, &inlined)[6];
-                let post_filtered = crate::enforce::post_filtered_sql(top_k);
-                assert_eq!(texts(&post_filtered), texts(top_k), "{user}");
             }
             Spi::run(&format!(
                 "prepare un_count(text) as select count(*)::text from un_docs d \
@@ -425,16 +361,12 @@ m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
             }
             Spi::run("deallocate un_count; reset plan_cache_mode;").unwrap();
         };
-        let agree_for_many_and_few_keys = || {
-            for limit in ["0", "2", "1000"] {
-                Spi::run(&format!("set local pgcasbin.candidate_limit = {limit}")).unwrap();
-                agree("arms");
-                agree("equal");
-            }
-            Spi::run("reset pgcasbin.candidate_limit").unwrap();
+        let agree_on_both_models = || {
+            agree("arms");
+            agree("equal");
         };
         // Without rules the matcher sees an empty rule, which allows root alone.
-        agree_for_many_and_few_keys();
+        agree_on_both_models();
         assert_eq!(texts(&queries("root", "'arms'")[0]), ["54"]);
         let policy = "p, owner, doc:*, read, allow, 9\np, reader, folder:1, read, allow, 5\n\
              p, reader, doc:7, read, allow, 5\np, reader, doc:8, read, deny, 1\n\
@@ -458,22 +390,21 @@ m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
                select 'doc:' || id, 'folder:' || id % 4 from un_docs",
         )
         .unwrap();
-        agree_for_many_and_few_keys();
+        agree_on_both_models();
         assert_eq!(texts(&queries("bob", "'arms'")[0]), ["39"]);
         assert_eq!(texts(&queries("bob", "'equal'")[0]), ["1"]);
-        Spi::run("set local pgcasbin.candidate_limit = 0").unwrap();
         for model in ["'arms'", "'equal'"] {
             for query in &queries("bob", model)[..3] {
                 let plan = texts(&format!("explain (costs off) {query}")).join("\n");
-                assert!(plan.contains("CTE keys"), "{plan}");
+                assert!(plan.contains("Join") && !plan.contains("SubPlan"), "{plan}");
             }
         }
     }
 
-    /// A domain no rule names matches none, also when a role call reads it, so domains are
-    /// decided by their default decision as the function call decides them.
+    /// A domain no rule names matches none, also when a role call reads it: domains are decided
+    /// as the function call decides them.
     #[pg_test]
-    fn enforce_decides_domains_by_the_default_decision() {
+    fn enforce_decides_domains() {
         const CONF: &str = "
 [request_definition]
 r = sub, dom, act
@@ -502,22 +433,16 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act
                  order by d.id"
             )
         };
-        let plan = texts(&format!(
-            "explain (verbose, costs off) {q}",
-            q = query("alice", "'dbd'")
-        ))
-        .join("\n");
-        assert!(plan.contains("_exceptions"), "{plan}");
         for (user, allowed) in [("alice", vec!["1"]), ("bob", vec!["3"]), ("erin", vec![])] {
             assert_eq!(texts(&query(user, "'dbd'")), allowed, "{user}");
             assert_eq!(texts(&query(user, "'dbd' || ''")), allowed, "{user}");
         }
     }
 
-    /// Subjects from `unnest` over literals are a known set: the objects any of them may read are
-    /// listed, and the plan looks them up by key. A set allowing too many is not listed.
+    /// Subjects from `unnest` in a subquery reading the enclosing query's object are decided as
+    /// the function call decides them.
     #[pg_test]
-    fn enforce_lists_objects_of_a_known_subject_set() {
+    fn enforce_decides_subjects_of_a_subquery() {
         setup(
             "kset",
             RBAC_RESOURCES,
@@ -540,31 +465,19 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act
                  where pgcasbin.enforce(array[s, d.id::text, 'read'], 'kset')) order by d.id"
             )
         };
-        let plan = |subjects: &str| {
-            texts(&format!(
-                "explain (costs off) {query}",
-                query = query(subjects)
-            ))
-            .join("\n")
-        };
-        let listed = "Index Cond: (id = ANY";
         let want: Vec<String> = (1..=2000)
             .filter(|i| i % 20 == 1 || i % 20 == 2)
             .map(|i| i.to_string())
             .collect();
         let few = "unnest(array['alice', 'bob']) s";
-        assert!(plan(few).contains(listed), "{}", plan(few));
         assert_eq!(texts(&query(few)), want);
         let all = "unnest(array['alice', 'root']) s";
-        assert!(!plan(all).contains(listed), "{}", plan(all));
         assert_eq!(texts(&query(all)).len(), 2000);
     }
 
     /// With the subject known only when the query runs (a generic plan's parameter, a lateral
-    /// reference), a plain SELECT becomes two copies, one looking the few allowed documents up by
-    /// key and one checking rows as before, of which only one runs; results are as the function
-    /// call gives them, also for hidden sort keys, DESC NULLS FIRST, LIMIT and OFFSET. An aggregate
-    /// is not copied.
+    /// reference), results are as the function call gives them, also for hidden sort keys, DESC
+    /// NULLS FIRST, LIMIT and OFFSET.
     #[pg_test]
     fn enforce_decides_when_the_query_runs() {
         setup(
@@ -593,11 +506,6 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act
              where pgcasbin.enforce(array[$1, d.id::text, 'read'], 'late') {tail}"
         ))
         .unwrap();
-        let plan = texts("explain (costs off) execute late('alice')").join("\n");
-        assert!(
-            plan.contains("Index Cond: (id = ANY") && plan.contains("One-Time Filter"),
-            "{plan}"
-        );
         let called = |user: &str| {
             texts(&format!(
                 "select d.id::text from late_docs d \
@@ -622,11 +530,6 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act
         assert_eq!(lateral("'late'"), lateral("'late' || ''"));
         let count = "select count(*)::text from late_docs d \
                      where pgcasbin.enforce(array[(select 'alice'), d.id::text, 'read'], 'late')";
-        assert!(
-            !texts(&format!("explain (costs off) {count}"))
-                .join("\n")
-                .contains("One-Time Filter: ((NOT")
-        );
         assert_eq!(texts(count), ["100"]);
     }
 

@@ -1,6 +1,5 @@
 -- Top-k vector search over the items a user may read, with a pgvecto.rs HNSW index. enforce is
--- inlined as a semi-join, so the index scan streams in distance order and stops after k
--- permitted rows instead of ranking every permitted item or every item.
+-- inlined as a semi-join with the items allowed.
 create extension vectors;
 set search_path = public, vectors;
 set max_parallel_workers_per_gather = 0;
@@ -41,9 +40,7 @@ select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
 select 'u01', 'i' || i from generate_series(1001, 1010) i;
 
--- u50 and u10 read many items: the index scan streams, reading about k / selectivity rows. The
--- 100 items of u1 and the 10 of u01 are few enough for enforce to list them (see
--- pgcasbin.candidate_limit), so the plan looks them up by key and ranks them.
+-- u50 and u10 read many items, u1 and u01 few.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u50', item.id, 'read'], 'docs')

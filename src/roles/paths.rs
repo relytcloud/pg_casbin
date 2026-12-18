@@ -349,7 +349,6 @@ impl Model {
         let holder = if leafy { anchor.as_str() } else { alias };
         let max = self.max_hierarchy_level;
         let conditions = [
-            leafy.then(|| format!("{alias}.member = {anchor}.anchor")),
             member.map(|member| format!("{holder}.member = {member}")),
             role.map(|role| format!("{alias}.path @> array[{role}]")),
             role.filter(|_| leafy).map(|role| {
@@ -377,7 +376,8 @@ impl Model {
         ClosureRows {
             from_clause: if leafy {
                 format!(
-                    "{anchors} {anchor}, {paths} {alias}",
+                    "{anchors} {anchor} join {paths} {alias} \
+                     on {alias}.member = {anchor}.anchor",
                     anchors = self.anchor_subquery(gtype)
                 )
             } else {

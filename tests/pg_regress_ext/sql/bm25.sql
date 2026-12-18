@@ -1,7 +1,6 @@
 -- Top-k full-text search over the items a user may read, with a ParadeDB (pg_search) BM25 index.
--- pg_search ranks inside the index only when LIMIT sits right above its scan. With enforce
--- inlined as a semi-join it would return every match, unordered, for a top-N sort; the query
--- checks its best matches first instead (see pgcasbin.overfetch).
+-- enforce is inlined as a semi-join with the items allowed among the matches: the scan returns
+-- every match, and the allowed ones are sorted for the top k.
 create extension pg_search cascade;
 set max_parallel_workers_per_gather = 0;
 
@@ -48,10 +47,7 @@ select 'u1', id from item where folder = 7 union all
 select 'u01', i from generate_series(1001, 1010) i union all
 select 'u5', id from u5;
 
--- For u50 and u10 the scan ranks inside the index, and its best 100 matches are checked until 10
--- are allowed. The items of u1 and u01 are few enough for enforce to list them, and the list
--- is all the check would allow, so pg_search filters by their keys and ranks inside the index,
--- reading k rows.
+-- Users who may read many items and few.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
@@ -73,7 +69,7 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'],
 order by pdb.score(id) desc, id
 limit 10;
 
--- Two checks are post-filtered as one: the best matches that both allow.
+-- Two checks: the best matches that both allow.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
@@ -88,8 +84,7 @@ select array(select id from item
     where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u10'))
     order by pdb.score(id) desc, id limit 10) as same;
 
--- A generic plan, taking the user as a parameter, holds a copy for few items and one for many,
--- and runs one: for u01 the first, ranking inside the index among the items listed.
+-- A generic plan, taking the user as a parameter.
 set plan_cache_mode = force_generic_plan;
 prepare search(text) as
 select id from item
@@ -106,24 +101,21 @@ select u.sub, array(select id from item
 from (values ('u50'), ('u01')) u(sub);
 reset plan_cache_mode;
 
--- As written, the scan returns all 4364 matches, and a hash join keeps those the user may read.
-set pgcasbin.overfetch = 0;
+-- The scan returns all 4364 matches, and a join keeps those the user may read.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-reset pgcasbin.overfetch;
 
--- The same plan as with the permitted items given as an array.
+-- The search with the permitted items given as an array.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u01'))
 order by pdb.score(id) desc, id
 limit 10;
 
--- The results are the top 10 matches among the permitted items, from whichever round gives
--- them; for u5 none does, so the query runs as written.
+-- The results are the top 10 matches among the permitted items.
 select u.sub, count(t.id) as results,
   array_agg(t.id order by t.score desc, t.id)
   = array(select id from item
@@ -140,10 +132,8 @@ order by pdb.score(id) desc, id
 limit 10;
 
 -- A scan computes pdb.score only when it is pg_search's own, and pg_search takes a scan only
--- with quals it can evaluate, which leaves out much of an inlined check: a subquery deciding by
--- priority, a NULL test or CASE over an expression, a qual reading no row. The plan as written
--- then has no such scan, and the query is planned post-filtered: every alternative checks rows
--- of the rest of the query, whose scan has the query's quals and those of candidates alone.
+-- with quals it can evaluate. An inlined check is a join with the keys allowed, which leaves the
+-- scan the query's quals alone.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -194,8 +184,8 @@ begin
       '$.** ? (@."Index Name" == "item_bm25_idx")'));
 end $$;
 
--- Two checks decided by priority on a prefixed key, ranked by score: the best matches, all
--- matches, and with the rules read per row (pgcasbin.candidate_limit = 0).
+-- Two checks decided by priority on a prefixed key, ranked by score: the best matches and all
+-- matches.
 create view ranked_searches as
 select u.sub, s.shape, format(
   'select id, pdb.score(id) as s from item where body ||| ''w7 w8''
@@ -206,14 +196,9 @@ from (values ('owner'), ('some'), ('nobody')) u(sub),
   (values ('top 20', ' order by s desc, id limit 20'), ('all', '')) s(shape, tail);
 select sub, shape, (scored(search)).*, scans_are_own(search)
 from ranked_searches order by sub, shape;
-set pgcasbin.candidate_limit = 0;
-select sub, shape, (scored(search)).*, scans_are_own(search)
-from ranked_searches order by sub, shape;
-reset pgcasbin.candidate_limit;
 
--- Other quals of a check that pg_search does not take: the NULL test of a key that is an
--- expression, the CASE guarding a request not written as ARRAY[..], a request reading no row,
--- and, where a rule matches in either of two ways, an OR of subqueries.
+-- Other shapes of a check: a key that is an expression, a request not written as ARRAY[..], a
+-- request reading no row, and a rule matching in either of two ways.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act

@@ -1,20 +1,14 @@
 //! casbin-rs's matcher syntax tree (a rhai expression) translated into SQL over
 //! one rule row `p`, combined over the p rules by the policy effect.
 
-mod candidates;
-mod exceptions;
-mod or_expansion;
-
 use crate::EXTSCHEMA;
 use crate::model::{Effect, Field, Key, Matcher, Model, Token};
 use crate::pg::Quote;
 use crate::roles::ClosureRows;
-pub use candidates::CandidateQueries;
-pub use exceptions::ExceptionQueries;
 use itertools::Itertools;
-use or_expansion::RuleScan;
 use pgrx::prelude::*;
 use rhai::{Engine, Expr, FnCallExpr, Stmt};
+use std::cell::{Cell, RefCell};
 use std::ops;
 
 /// A leaf of a matcher that names one value: the bound request field `R(i)` (`r.obj` with
@@ -202,6 +196,10 @@ impl FieldSet {
         Self(self.0 & !Self::bit(i))
     }
 
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
     pub fn contains(self, i: usize) -> bool {
         self.0 & Self::bit(i) != 0
     }
@@ -226,9 +224,186 @@ pub(crate) struct Bound<'model> {
     pub model: &'model Model,
     pub r: Option<Key<'r'>>,
     pub p: Option<Key<'p'>>,
+    /// The request fields read per key: field `i` is column `k<i>` of FROM item `keys`, where
+    /// the others are parameters.
+    keys: FieldSet,
+    /// ` left join ..`: the closures of the role calls deparsed that read a key or two rule
+    /// fields, each with a row where its call links them.
+    closure_joins: RefCell<Vec<String>>,
+    /// How many closures were joined, each under its own alias.
+    closures_joined: Cell<usize>,
 }
 
+/// One way a rule matches a key: an inner join of the keys with the rules.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct Arm {
+    /// Conditions on the rules alone.
+    rule_conditions: Vec<String>,
+    /// ` join ..`: the closures of the keys, which the rules join.
+    key_closure_joins: Vec<String>,
+    /// What the rules are joined on.
+    conditions: Vec<String>,
+    /// ` [left] join ..`: the closures joined with the rules.
+    rule_closure_joins: Vec<String>,
+    /// Conditions on the closures left joined.
+    filters: Vec<String>,
+}
+
+impl Arm {
+    fn new_with_condition(condition: String) -> Self {
+        Arm {
+            conditions: vec![condition],
+            ..Arm::default()
+        }
+    }
+
+    /// The arm both `self` and `other` hold in.
+    fn and(&self, other: &Arm) -> Arm {
+        let concat = |a: &[String], b: &[String]| [a, b].concat();
+        Arm {
+            rule_conditions: concat(&self.rule_conditions, &other.rule_conditions),
+            key_closure_joins: concat(&self.key_closure_joins, &other.key_closure_joins),
+            conditions: concat(&self.conditions, &other.conditions),
+            rule_closure_joins: concat(&self.rule_closure_joins, &other.rule_closure_joins),
+            filters: concat(&self.filters, &other.filters),
+        }
+    }
+}
+
+/// The most arms a matcher is expanded to; terms beyond stay one condition.
+const MAX_ARMS: usize = 16;
+
 impl Bound<'_> {
+    fn next_closure_alias(&self) -> String {
+        self.closures_joined.set(self.closures_joined.get() + 1);
+        format!("c{n}", n = self.closures_joined.get())
+    }
+
+    fn reads_key(&self, e: &Expr) -> bool {
+        walk(e).any(|x| matches!(self.resolve(x), Some(Operand::R(i)) if self.keys.contains(i)))
+    }
+
+    fn reads_rule(&self, e: &Expr) -> bool {
+        walk(e).any(|x| matches!(self.resolve(x), Some(Operand::P(_))))
+    }
+
+    /// The role definition of `call`, if it is a role call that joins its closure: per key, one
+    /// that reads a key or several rule fields.
+    fn closure_joined(&self, call: &FnCallExpr) -> Option<Key<'g'>> {
+        let g = call.name.parse().ok()?;
+        let arity = self.model.role(g)?.fields().len();
+        let varying = call.args.iter().filter(|arg| !self.is_fixed(arg)).count();
+        (call.op_token.is_none()
+            && call.args.len() == arity
+            && !self.keys.is_empty()
+            && (varying > 1 || call.args[2..].iter().any(|arg| !self.is_fixed(arg))))
+        .then_some(g)
+    }
+
+    /// `e` as one arm: a condition, on the closures its role calls left join if any.
+    fn to_arm(&self, e: &Expr) -> Result<Arm, Error> {
+        let condition = e.deparse(self)?.into_bool()?;
+        let closure_joins = std::mem::take(&mut *self.closure_joins.borrow_mut());
+        Ok(if !closure_joins.is_empty() {
+            Arm {
+                rule_closure_joins: closure_joins,
+                filters: vec![condition],
+                ..Arm::default()
+            }
+        } else if self.reads_key(e) {
+            Arm::new_with_condition(condition)
+        } else {
+            Arm {
+                rule_conditions: vec![condition],
+                ..Arm::default()
+            }
+        })
+    }
+
+    /// The arms `e` is the union of: an `||` reading a key holds in the arms of its terms, a
+    /// `keyMatch` by name or by pattern, and a role call by name or through its closure, so that
+    /// each arm joins the keys with the rules on equalities where the matcher has them.
+    fn to_arms(&self, e: &Expr) -> Result<Vec<Arm>, Error> {
+        let arms = match e {
+            Expr::And(terms, _) => terms.iter().try_fold(vec![Arm::default()], |arms, term| {
+                let term_arms = self.to_arms(term)?;
+                let term_arms = if arms.len() * term_arms.len() > MAX_ARMS {
+                    vec![self.to_arm(term)?]
+                } else {
+                    term_arms
+                };
+                Ok::<_, Error>(
+                    arms.iter()
+                        .cartesian_product(&term_arms)
+                        .map(|(arm, term_arm)| arm.and(term_arm))
+                        .collect(),
+                )
+            })?,
+            Expr::Or(terms, _) if self.reads_key(e) => terms
+                .iter()
+                .map(|term| self.to_arms(term))
+                .flatten_ok()
+                .try_collect()?,
+            _ if let Some((key, pattern)) = key_match_call(e)
+                && self.reads_key(e) =>
+            {
+                let KeyMatch {
+                    exact,
+                    has_wildcard,
+                    prefixed,
+                } = KeyMatch::try_new(self, key, pattern)?;
+                vec![
+                    Arm::new_with_condition(exact),
+                    Arm {
+                        conditions: vec![has_wildcard, prefixed],
+                        ..Arm::default()
+                    },
+                ]
+            }
+            Expr::FnCall(call, _) if let Some(g) = self.closure_joined(call) => {
+                let text_arg = |i: usize| call.args[i].deparse(self).and_then(Sql::into_text);
+                let (member, role) = (text_arg(0)?, text_arg(1)?);
+                let alias = self.next_closure_alias();
+                // The closure of a key is joined before the rules, which join its roles.
+                let of_key = !self.reads_rule(&call.args[0]) && !self.model.is_deep(g);
+                let rows = self.closure_rows(call, g, &alias, of_key.then_some(1))?;
+                let closure_join = format!(
+                    " join {closure} on {conditions}",
+                    closure = rows.join_item(),
+                    conditions = rows.where_clause
+                );
+                let through_closure = if of_key {
+                    Arm {
+                        key_closure_joins: vec![closure_join],
+                        conditions: vec![format!("{linked} = {role}", linked = rows.role)],
+                        ..Arm::default()
+                    }
+                } else {
+                    Arm {
+                        rule_closure_joins: vec![closure_join],
+                        ..Arm::default()
+                    }
+                };
+                vec![
+                    Arm::new_with_condition(format!("{member} = {role}")),
+                    through_closure,
+                ]
+            }
+            _ => vec![self.to_arm(e)?],
+        };
+        Ok(arms.into_iter().unique().collect())
+    }
+
+    /// Whether `e` is the same for every key and rule: a literal, or a request field that is a
+    /// parameter.
+    fn is_fixed(&self, e: &Expr) -> bool {
+        match self.resolve(e) {
+            Some(Operand::R(i)) => !self.keys.contains(i),
+            Some(Operand::Literal(_)) => true,
+            _ => false,
+        }
+    }
+
     /// Resolves `e` to the request field, rule field or literal it names, if any.
     pub(crate) fn resolve<'expr>(&self, e: &'expr Expr) -> Option<Operand<'expr>> {
         match e {
@@ -265,6 +440,72 @@ impl Bound<'_> {
             .collect::<Option<Vec<_>>>()?;
         let column = pairs.iter().map(|&(p, _)| p).all_equal_value().ok()?;
         Some((column, pairs.into_iter().map(|(_, v)| v)))
+    }
+
+    /// The rule field that `e` asks to be one of some values, and `select ..` of them: `e` equates
+    /// it with a request field or literal, or is a role call linking it with one.
+    fn values_of<'expr>(&self, e: &'expr Expr) -> Result<Option<(Operand<'expr>, String)>, Error> {
+        let column = |e: &'expr Expr| self.resolve(e).filter(|o| matches!(o, Operand::P(_)));
+        if let Some((left, right)) = equality(e) {
+            let (column, value) = match (column(left), column(right)) {
+                (Some(p), _) if self.is_fixed(right) => (p, right),
+                (_, Some(p)) if self.is_fixed(left) => (p, left),
+                _ => return Ok(None),
+            };
+            let value = value.deparse(self)?.sql;
+            return Ok(Some((column, format!("select {value}"))));
+        }
+        let Expr::FnCall(call, _) = e else {
+            return Ok(None);
+        };
+        let Ok(g) = call.name.parse() else {
+            return Ok(None);
+        };
+        let arity = self.model.role(g).map(|role| role.fields().len());
+        if call.op_token.is_some() || arity != Some(call.args.len()) {
+            return Ok(None);
+        }
+        if !call.args[2..].iter().all(|arg| self.is_fixed(arg)) {
+            return Ok(None);
+        }
+        let (member, role) = (&call.args[0], &call.args[1]);
+        let (column, linked, value) = match (column(member), column(role)) {
+            (Some(p), _) if self.is_fixed(role) => (p, 0, 1),
+            (_, Some(p)) if self.is_fixed(member) => (p, 1, 0),
+            _ => return Ok(None),
+        };
+        let rows = self.closure_rows(call, g, "c", Some(linked))?;
+        Ok(Some((
+            column,
+            format!(
+                "select {value} union all select {linked} from {from} where {conditions}",
+                value = call.args[value].deparse(self)?.into_text()?,
+                linked = if linked == 0 { rows.member } else { rows.role },
+                from = rows.from_clause,
+                conditions = rows.where_clause
+            ),
+        )))
+    }
+
+    /// Recognizes a group of `||` conditions that each ask one rule field to be one of some
+    /// values (see `values_of`): `p.x == a || p.x == "*" || g(a, p.x)` is then
+    /// `p.x = any (array(select a union all select '*' union all <a and its roles>))`.
+    fn one_of(&self, disjuncts: &[Expr]) -> Result<Option<String>, Error> {
+        let values: Option<Vec<_>> = disjuncts
+            .iter()
+            .map(|disjunct| self.values_of(disjunct))
+            .try_collect()?;
+        let Some(values) = values else {
+            return Ok(None);
+        };
+        let Ok(column) = values.iter().map(|&(p, _)| p).all_equal_value() else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "({column} = any (array({values})))",
+            column = column.deparse(self)?.sql,
+            values = values.iter().map(|(_, values)| values).join(" union all ")
+        )))
     }
 
     /// A role call `g(a, b)` or `g(a, b, dom)` comparing request field `R(i)` with rule field
@@ -308,19 +549,12 @@ impl Bound<'_> {
             .model
             .closure_rows(g, alias, member.as_deref(), role.as_deref(), dom.as_deref()))
     }
-
-    /// Whether `e` reads request field `R(i)`.
-    fn reads(&self, e: &Expr, i: usize) -> bool {
-        walk(e).any(|x| self.resolve(x) == Some(Operand::R(i)))
-    }
 }
 
-/// The most disjuncts a matcher's disjunctive normal form is taken to.
-const MAX_DISJUNCTS: usize = 16;
-
 impl Deparse for Operand<'_> {
-    fn deparse(&self, _: &Bound) -> Result<Sql, Error> {
+    fn deparse(&self, bound: &Bound) -> Result<Sql, Error> {
         let sql = match self {
+            Operand::R(i) if bound.keys.contains(*i) => format!("keys.k{i}"),
             Operand::R(i) => format!("${param}", param = i + 1),
             Operand::P(i) => format!("p.v{i}"),
             Operand::Literal(s) => s.quote_literal(),
@@ -344,6 +578,9 @@ impl Deparse for Expr {
                     ),
                     SqlType::Bool,
                 ))
+            }
+            Expr::Or(terms, _) if let Some(one_of) = bound.one_of(terms)? => {
+                Ok(Sql::new(one_of, SqlType::Bool))
             }
             Expr::And(terms, _) | Expr::Or(terms, _) => {
                 let op = if matches!(self, Expr::And(..)) {
@@ -424,8 +661,21 @@ impl Deparse for FnCallExpr {
                 });
             }
             let (member, role) = (text_arg(0)?, text_arg(1)?);
-            let rule_bound =
-                |a: &Expr| !matches!(bound.resolve(a), Some(Operand::R(_) | Operand::Literal(_)));
+            let rule_bound = |a: &Expr| !bound.is_fixed(a);
+            // A call that joins its closure where it may be under an `||` or a `!`: a left join.
+            if bound.closure_joined(self).is_some() {
+                let alias = bound.next_closure_alias();
+                let rows = bound.closure_rows(self, g, &alias, None)?;
+                bound.closure_joins.borrow_mut().push(format!(
+                    " left join {closure} on {conditions}",
+                    closure = rows.join_item(),
+                    conditions = rows.where_clause
+                ));
+                return Ok(Sql::new(
+                    format!("({member} = {role} or {alias}.member is not null)"),
+                    SqlType::Bool,
+                ));
+            }
             // With the request side fixed, the rule column takes one of a few values: as an array,
             // they probe the rule indexes, where an IN join could scan every rule of the other fields.
             let sql = match (rule_bound(&args[0]), rule_bound(&args[1])) {
@@ -638,28 +888,52 @@ impl Model {
             model: self,
             r: m.r,
             p: m.p,
+            keys: FieldSet::default(),
+            closure_joins: RefCell::default(),
+            closures_joined: Cell::default(),
         }
     }
 
     /// `select <decision>` of matcher `m` and `effect` for request fields $1..$n, over the rules of
-    /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs, and what
-    /// the planner hook inlines in its place as a subquery correlated with the enclosing query by
-    /// the request fields in `correlated`, those reading its columns.
+    /// policy definition `rules` (see `Matcher::rules`): what pgcasbin.enforce() runs.
     pub(crate) fn compile_decision_query(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        correlated: FieldSet,
     ) -> Result<String, Error> {
-        let fields = rules.map_or(0, |p| self.policies[p].len());
-        let (joins, scans) =
-            self.bound(m)
-                .rule_scans(&m.root, &self.rules_from_item(rules), fields, correlated)?;
-        Ok(format!(
-            "select {decision}",
-            decision = self.decision(effect, rules, &joins, &scans)
-        ))
+        let matches = m.root.deparse(&self.bound(m))?.into_bool()?;
+        let rules_from_item = self.rules_from_item(rules);
+        let column = |field: Field| self.rule_column(rules, &field);
+        let exists_matching = |eft_value: &str| {
+            let eft_condition = column(Field::Eft).map_or_else(String::new, |eft| {
+                format!(
+                    "{eft} = {eft_value} and ",
+                    eft_value = eft_value.quote_literal()
+                )
+            });
+            format!("exists (select 1 from {rules_from_item} where {eft_condition}{matches})")
+        };
+        let decision = match (effect, column(Field::Eft)) {
+            (Effect::DenyOverride, Some(_)) => {
+                format!("not {denied}", denied = exists_matching("deny"))
+            }
+            (Effect::DenyOverride, None) => "true".into(),
+            (Effect::AllowAndNotDeny, Some(_)) => format!(
+                "{allowed} and not {denied}",
+                allowed = exists_matching("allow"),
+                denied = exists_matching("deny")
+            ),
+            (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
+                let (level_join, order) = self.priority_order(effect, rules);
+                format!(
+                    "coalesce((select {eft} = 'allow' from {rules_from_item}{level_join} \
+                     where {eft} in ('allow', 'deny') and {matches} order by {order} limit 1), false)"
+                )
+            }
+            _ => exists_matching("allow"),
+        };
+        Ok(format!("select {decision}"))
     }
 
     /// How a priority `effect` orders rules `p` of policy definition `rules`, the first deciding:
@@ -688,135 +962,169 @@ impl Model {
         (level_join, order)
     }
 
-    /// `select key from ..`: the keys, values of request field `field` in FROM item `keys(key)`,
-    /// that matcher `m` allows with `effect` over the rules of policy definition `rules`, given
-    /// the field as its parameter and the others as theirs. It is `compile_decision_query`
-    /// unnested: the keys join the rules each disjunct matches, and a key's first rule decides.
-    /// None unless the effect is by priority, or if no join serves the matcher (see
-    /// `Bound::keyed_rule_scans`).
-    pub(crate) fn compile_unnested_decision_query(
+    /// `rules as (..) select k<i>, .. from ..`, the rest of a query `with keys(k<i>, ..) as (..), `:
+    /// the values of request fields `keys`, among the rows of `keys`, that matcher `m` allows with `effect` over the rules of policy
+    /// definition `rules`, the other fields being $1..$n. It is `compile_decision_query` unnested
+    /// (Neumann, "Unnesting Arbitrary Queries"): the keys join the rules they match, and the
+    /// effect is taken per key.
+    pub(crate) fn compile_allowed_query(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        field: usize,
-    ) -> Result<Option<String>, Error> {
-        let Some(eft) = self.rule_column(rules, &Field::Eft) else {
-            return Ok(None);
+        keys: FieldSet,
+    ) -> Result<String, Error> {
+        let bound = Bound {
+            keys,
+            ..self.bound(m)
         };
-        if !matches!(effect, Effect::Priority | Effect::SubjectPriority) {
-            return Ok(None);
-        }
-        let Some(scans) = self.bound(m).keyed_rule_scans(&m.root, field)? else {
-            return Ok(None);
+        let arms = bound.to_arms(&m.root)?;
+        let key_list = |key: &dyn Fn(usize) -> String| {
+            keys.iter()
+                .take_while(|&i| i < self.requests[m.r.unwrap_or_default()].len())
+                .map(key)
+                .join(", ")
         };
-        let rules_from_item = self.rules_from_item(rules);
-        let (level_join, order) = self.priority_order(effect, rules);
-        let matching_rules = scans
+        let key_columns = key_list(&|i| format!("keys.k{i}"));
+        let eft = self.rule_column(rules, &Field::Eft);
+        let by_priority = matches!(effect, Effect::Priority | Effect::SubjectPriority);
+        // The rules every arm joins: those meeting the conditions on rules alone that all share.
+        let shared_conditions = arms[0]
+            .rule_conditions
             .iter()
-            .map(|scan| {
-                let where_clause = &scan.where_clause;
-                if scan.reads_key {
-                    format!(
-                        "select keys.key, p.* from keys, {rules_from_item}{joins} where {where_clause}",
-                        joins = scan.joins
-                    )
-                } else {
-                    // The same rules match every key, of which the first alone can decide.
-                    format!(
-                        "select keys.key, p.* from keys, (select p.* from {rules_from_item}{level_join} \
-                         where {eft} in ('allow', 'deny') and {where_clause} order by {order} limit 1) p"
-                    )
-                }
+            .filter(|&condition| {
+                arms.iter()
+                    .all(|arm| arm.rule_conditions.contains(condition))
             })
-            .join(" union all ");
-        Ok(Some(format!(
-            "select key from (select distinct on (p.key collate \"C\") p.key, {eft} as eft \
-             from ({matching_rules}) p{level_join} where {eft} in ('allow', 'deny') \
-             order by p.key collate \"C\", {order}) decided where eft = 'allow'"
-        )))
-    }
-
-    /// The decision of `effect` over the rules of policy definition `rules` that `scans` match,
-    /// each joining the closures of `joins`.
-    fn decision(
-        &self,
-        effect: Effect,
-        rules: Option<Key<'p'>>,
-        joins: &str,
-        scans: &[RuleScan],
-    ) -> String {
-        let column = |field: Field| self.rule_column(rules, &field);
-        let exists_matching = |eft_value: &str| {
-            let eft_condition = column(Field::Eft).map_or_else(String::new, |eft_column| {
-                format!(
-                    "{eft_column} = {eft_value} and ",
-                    eft_value = eft_value.quote_literal()
-                )
-            });
-            let exists = scans
-                .iter()
-                .map(|scan| {
+            .cloned()
+            .collect_vec();
+        let rules_conditions = shared_conditions
+            .iter()
+            .cloned()
+            .chain(
+                eft.as_ref()
+                    .filter(|_| by_priority)
+                    .map(|eft| format!("{eft} in ('allow', 'deny')")),
+            )
+            .join(" and ");
+        let rules_cte = format!(
+            "rules as (select p.* from {rules_from_item}{where_clause})",
+            rules_from_item = self.rules_from_item(rules),
+            where_clause = if rules_conditions.is_empty() {
+                String::new()
+            } else {
+                format!(" where {rules_conditions}")
+            },
+        );
+        // `select <columns> from keys join rules p ..` per arm: the keys with the rules of
+        // effect `eft_value`, if given, matching them.
+        let matched = |columns: &str, eft_value: Option<&str>| {
+            arms.iter()
+                .map(|arm| {
+                    let on_clause = arm
+                        .rule_conditions
+                        .iter()
+                        .filter(|&condition| !shared_conditions.contains(condition))
+                        .chain(&arm.conditions)
+                        .cloned()
+                        .chain(eft.as_ref().zip(eft_value).map(|(eft, eft_value)| {
+                            format!("{eft} = {eft_value}", eft_value = eft_value.quote_literal())
+                        }))
+                        .join(" and ");
                     format!(
-                        "exists (select 1 from {rules}{joins} where {eft_condition}{where_clause})",
-                        rules = scan.rules,
-                        where_clause = scan.where_clause
+                        "select {columns} from keys{key_closure_joins} join rules p \
+                         on {on_clause}{rule_closure_joins}{where_clause}",
+                        key_closure_joins = arm.key_closure_joins.join(""),
+                        on_clause = if on_clause.is_empty() {
+                            "true"
+                        } else {
+                            &on_clause
+                        },
+                        rule_closure_joins = arm.rule_closure_joins.join(""),
+                        where_clause = if arm.filters.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" where {filters}", filters = arm.filters.join(" and "))
+                        },
                     )
                 })
-                .join(" or ");
-            match scans.len() {
-                1 => exists,
-                _ => format!("({exists})"),
-            }
+                .join(" union all ")
         };
-        match (effect, column(Field::Eft)) {
-            (Effect::DenyOverride, Some(_)) => {
-                format!("not {denied}", denied = exists_matching("deny"))
-            }
-            (Effect::DenyOverride, None) => "true".into(),
-            (Effect::AllowAndNotDeny, Some(_)) => {
-                format!(
-                    "{allowed} and not {denied}",
-                    allowed = exists_matching("allow"),
-                    denied = exists_matching("deny")
-                )
-            }
+        let allowed = match (effect, &eft) {
+            (Effect::DenyOverride, Some(_)) => format!(
+                "select {key_columns} from keys except ({denied})",
+                denied = matched(&key_columns, Some("deny"))
+            ),
+            (Effect::DenyOverride, None) => format!("select {key_columns} from keys"),
+            (Effect::AllowAndNotDeny, Some(_)) => format!(
+                "({allowed}) except ({denied})",
+                allowed = matched(&key_columns, Some("allow")),
+                denied = matched(&key_columns, Some("deny"))
+            ),
+            // The first rule matching a key decides it: the matches are rules `p` with their key.
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
                 let (level_join, order) = self.priority_order(effect, rules);
-                // The first of the matching rules: those of the one scan, or the union of several.
-                let (rules, joins, matching_condition) = match scans {
-                    [scan] => (
-                        scan.rules.clone(),
-                        joins,
-                        format!(" and {where_clause}", where_clause = scan.where_clause),
-                    ),
-                    scans => {
-                        let matching_rules = scans
-                            .iter()
-                            .map(|scan| {
-                                format!(
-                                    "select p.* from {rules}{joins} where {where_clause}",
-                                    rules = scan.rules,
-                                    where_clause = scan.where_clause
-                                )
-                            })
-                            .join(" union all ");
-                        (format!("({matching_rules}) p"), "", String::new())
-                    }
-                };
+                let keys_order = key_list(&|i| format!("p.k{i} collate \"C\""));
                 format!(
-                    "coalesce((select {eft} = 'allow' from {rules}{level_join}{joins} \
-                     where {eft} in ('allow', 'deny'){matching_condition} order by {order} limit 1), false)"
+                    "select {decided_columns} from (select distinct on ({keys_order}) {matched_keys}, \
+                     {eft} = 'allow' as allowed from ({matched}) p{level_join} \
+                     order by {keys_order}, {order}) decided where decided.allowed",
+                    decided_columns = key_list(&|i| format!("decided.k{i}")),
+                    matched_keys = key_list(&|i| format!("p.k{i}")),
+                    matched = matched(&format!("{key_columns}, p.*"), None),
                 )
             }
-            _ => exists_matching("allow"),
-        }
+            _ => matched(&key_columns, Some("allow")),
+        };
+        Ok(format!("{rules_cte} {allowed}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Unescape;
+
+    #[test]
+    fn merges_alternatives_of_one_rule_field() {
+        use crate::model::Context;
+        use crate::model::tests::{RBAC_DOM, compile};
+
+        let conf = RBAC_DOM.replace(
+            "r.act == p.act",
+            "(r.act == p.act || p.act == \"*\" || g2(r.act, p.act))",
+        );
+        let merged = compile(&conf, 10, None).unwrap();
+        let decision_query = merged.decision_query(Context::default());
+        assert!(
+            decision_query
+                .contains("(p.v3 = any (array(select $4 union all select '*' union all select $4 union all select c.role from")
+                && !decision_query.contains("p.v3 = '*'"),
+            "{decision_query}"
+        );
+    }
+
+    /// The allowed query joins the keys with the rules, in an arm per way a rule matches: a role
+    /// call reading a key by name or through its closure. One reading none stays a list of the
+    /// rule field's values.
+    #[test]
+    fn allowed_query_joins_keys_with_rules() {
+        use crate::matcher::FieldSet;
+        use crate::model::Context;
+        use crate::model::tests::{RBAC_DOM, compile};
+
+        let model = compile(RBAC_DOM, 10, None).unwrap();
+        let keys: FieldSet = std::iter::once(2).collect();
+        let allowed_query = model.allowed_query(Context::default(), keys);
+        assert!(
+            allowed_query.starts_with("rules as (select p.* from ")
+                && allowed_query.contains(" (select keys.k2 from keys join rules p on keys.k2 = p.v2 and p.v4 = 'allow' union all select keys.k2 from keys join pgcasbin._role_closure_test__g2 c1 on ")
+                && allowed_query.contains(" except (select keys.k2 from keys join rules p on ")
+                && !allowed_query.contains("cross join")
+                && !allowed_query.contains(" left join ")
+                && allowed_query.contains("p.v0 = any (array(select $1 union all"),
+            "{allowed_query}"
+        );
+    }
 
     #[test]
     fn unescapes_casbin_identifiers() {

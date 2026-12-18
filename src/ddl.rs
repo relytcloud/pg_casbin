@@ -196,6 +196,10 @@ impl Model {
                 Suggested::Closure(gtype, ClosureKind::Statistics),
             ]
             .into_iter()
+            .chain(
+                self.has_domain(gtype)
+                    .then_some(Suggested::Closure(gtype, ClosureKind::MemberRole)),
+            )
             .chain((self.is_leafy(gtype) || self.is_deep(gtype)).then_some(Suggested::Links(gtype)))
             .chain(self.is_deep(gtype).then_some(Suggested::Paths(gtype)))
         });
@@ -423,6 +427,8 @@ enum ClosureKind {
     Index,
     /// Over the key.
     Statistics,
+    /// By member and role, whatever the domain, which the key has between them.
+    MemberRole,
 }
 
 impl Suggested {
@@ -490,6 +496,9 @@ impl Suggested {
                             "role, member"
                         }
                     ),
+                    ClosureKind::MemberRole => {
+                        format!("CREATE INDEX {name} ON {table} (member, role)")
+                    }
                     ClosureKind::Statistics => format!(
                         "CREATE STATISTICS {EXTSCHEMA}.{name} ON {columns} FROM {table}",
                         columns = if has_domain {

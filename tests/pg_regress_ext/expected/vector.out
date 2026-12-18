@@ -1,6 +1,5 @@
 -- Top-k vector search over the items a user may read, with a pgvecto.rs HNSW index. enforce is
--- inlined as a semi-join, so the index scan streams in distance order and stops after k
--- permitted rows instead of ranking every permitted item or every item.
+-- inlined as a semi-join with the items allowed.
 create extension vectors;
 set search_path = public, vectors;
 set max_parallel_workers_per_gather = 0;
@@ -47,140 +46,234 @@ select 'u50', id from item where folder < 50 union all
 select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
 select 'u01', 'i' || i from generate_series(1001, 1010) i;
--- u50 and u10 read many items: the index scan streams, reading about k / selectivity rows. The
--- 100 items of u1 and the 10 of u01 are few enough for enforce to list them (see
--- pgcasbin.candidate_limit), so the plan looks them up by key and ranks them.
+-- u50 and u10 read many items, u1 and u01 few.
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u50', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                                        QUERY PLAN                                                         
----------------------------------------------------------------------------------------------------------------------------
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
-   InitPlan 1
-     ->  Append (actual rows=2 loops=1)
-           ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                 Filter: (member = 'u50'::text)
-                 Rows Removed by Filter: 4
-   ->  Nested Loop Semi Join (actual rows=10 loops=1)
-         ->  Index Scan using item_emb_idx on item (actual rows=22 loops=1)
-               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
-         ->  Nested Loop (actual rows=0 loops=22)
-               ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1 (actual rows=1 loops=22)
-                     Index Cond: (member = item.id)
-                     Heap Fetches: 22
-               ->  Append (actual rows=0 loops=22)
-                     ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=0 loops=22)
-                           Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (obj = c1.role))
-                           Heap Fetches: 10
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=12)
-                           Filter: (c1.role = "*SELECT* 2"."?column?_2")
-                           ->  Result (actual rows=0 loops=12)
-                                 One-Time Filter: false
-(22 rows)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=5000 loops=1)
+               Hash Cond: ((item.id)::text = keys.k1)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=5000 loops=1)
+                     Buckets: 8192 (originally 1024)  Batches: 1 (originally 1)  Memory Usage: 250kB
+                     ->  HashAggregate (actual rows=5000 loops=1)
+                           Group Key: keys.k1
+                           Batches: 1  Memory Usage: 481kB
+                           ->  Append (actual rows=5000 loops=1)
+                                 CTE keys
+                                   ->  HashAggregate (actual rows=10000 loops=1)
+                                         Group Key: (item_1.id)::text
+                                         Batches: 1  Memory Usage: 913kB
+                                         ->  Seq Scan on item item_1 (actual rows=10000 loops=1)
+                                 CTE rules
+                                   ->  Append (actual rows=50 loops=1)
+                                         InitPlan 2
+                                           ->  Append (actual rows=2 loops=1)
+                                                 ->  Result (actual rows=1 loops=1)
+                                                 ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
+                                                       Filter: (member = 'u50'::text)
+                                                       Rows Removed by Filter: 4
+                                         ->  Seq Scan on rule_docs__p (actual rows=50 loops=1)
+                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 2).col1)))
+                                               Rows Removed by Filter: 21
+                                         ->  Result (actual rows=0 loops=1)
+                                               One-Time Filter: false
+                                 ->  Hash Join (actual rows=0 loops=1)
+                                       Hash Cond: (keys.k1 = (p.v1)::text)
+                                       ->  CTE Scan on keys (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=50 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                                             ->  CTE Scan on rules p (actual rows=50 loops=1)
+                                 ->  Hash Join (actual rows=5000 loops=1)
+                                       Hash Cond: (keys_1.k1 = (c1.member)::text)
+                                       ->  CTE Scan on keys keys_1 (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=5050 loops=1)
+                                             Buckets: 8192  Batches: 1  Memory Usage: 251kB
+                                             ->  Hash Join (actual rows=5050 loops=1)
+                                                   Hash Cond: (c1.role = p_1.v1)
+                                                   ->  Seq Scan on _role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                                   ->  Hash (actual rows=50 loops=1)
+                                                         Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                                                         ->  CTE Scan on rules p_1 (actual rows=50 loops=1)
+(48 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u10', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                                        QUERY PLAN                                                         
----------------------------------------------------------------------------------------------------------------------------
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
-   InitPlan 1
-     ->  Append (actual rows=2 loops=1)
-           ->  Result (actual rows=1 loops=1)
-           ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                 Filter: (member = 'u10'::text)
-                 Rows Removed by Filter: 4
-   ->  Nested Loop Semi Join (actual rows=10 loops=1)
-         ->  Index Scan using item_emb_idx on item (actual rows=98 loops=1)
-               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
-         ->  Nested Loop (actual rows=0 loops=98)
-               ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1 (actual rows=1 loops=98)
-                     Index Cond: (member = item.id)
-                     Heap Fetches: 98
-               ->  Append (actual rows=0 loops=98)
-                     ->  Index Only Scan using rule_docs__p_casbin2 on rule_docs__p (actual rows=0 loops=98)
-                           Index Cond: ((act = 'read'::text) AND (sub = ANY ((InitPlan 1).col1)) AND (obj = c1.role))
-                           Heap Fetches: 10
-                     ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=88)
-                           Filter: (c1.role = "*SELECT* 2"."?column?_2")
-                           ->  Result (actual rows=0 loops=88)
-                                 One-Time Filter: false
-(22 rows)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=1000 loops=1)
+               Hash Cond: ((item.id)::text = keys.k1)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=1000 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 45kB
+                     ->  HashAggregate (actual rows=1000 loops=1)
+                           Group Key: keys.k1
+                           Batches: 1  Memory Usage: 145kB
+                           ->  Append (actual rows=1000 loops=1)
+                                 CTE keys
+                                   ->  HashAggregate (actual rows=10000 loops=1)
+                                         Group Key: (item_1.id)::text
+                                         Batches: 1  Memory Usage: 913kB
+                                         ->  Seq Scan on item item_1 (actual rows=10000 loops=1)
+                                 CTE rules
+                                   ->  Append (actual rows=10 loops=1)
+                                         InitPlan 2
+                                           ->  Append (actual rows=2 loops=1)
+                                                 ->  Result (actual rows=1 loops=1)
+                                                 ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
+                                                       Filter: (member = 'u10'::text)
+                                                       Rows Removed by Filter: 4
+                                         ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
+                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 2).col1)))
+                                               Rows Removed by Filter: 61
+                                         ->  Result (actual rows=0 loops=1)
+                                               One-Time Filter: false
+                                 ->  Hash Join (actual rows=0 loops=1)
+                                       Hash Cond: (keys.k1 = (p.v1)::text)
+                                       ->  CTE Scan on keys (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=10 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  CTE Scan on rules p (actual rows=10 loops=1)
+                                 ->  Hash Join (actual rows=1000 loops=1)
+                                       Hash Cond: (keys_1.k1 = (c1.member)::text)
+                                       ->  CTE Scan on keys keys_1 (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=1010 loops=1)
+                                             Buckets: 8192  Batches: 1  Memory Usage: 102kB
+                                             ->  Hash Join (actual rows=1010 loops=1)
+                                                   Hash Cond: (c1.role = p_1.v1)
+                                                   ->  Seq Scan on _role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                                   ->  Hash (actual rows=10 loops=1)
+                                                         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                         ->  CTE Scan on rules p_1 (actual rows=10 loops=1)
+(48 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u1', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
-   InitPlan 2
-     ->  Nested Loop (actual rows=101 loops=1)
-           InitPlan 1
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                         Filter: (member = 'u1'::text)
-                         Rows Removed by Filter: 4
-           ->  Append (actual rows=1 loops=1)
-                 ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
-                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                       Rows Removed by Filter: 70
-                 ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                       ->  Result (actual rows=0 loops=1)
-                             One-Time Filter: false
-           ->  Bitmap Heap Scan on _role_closure_docs__g2 c_1 (actual rows=101 loops=1)
-                 Recheck Cond: (role = rule_docs__p.obj)
-                 Heap Blocks: exact=55
-                 ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=101 loops=1)
-                       Index Cond: (role = rule_docs__p.obj)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: top-N heapsort  Memory: 25kB
-         ->  Index Scan using item_pkey on item (actual rows=100 loops=1)
-               Index Cond: (id = ANY ((InitPlan 2).col1))
-(26 rows)
+         ->  Hash Join (actual rows=100 loops=1)
+               Hash Cond: ((item.id)::text = keys.k1)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=100 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 12kB
+                     ->  HashAggregate (actual rows=100 loops=1)
+                           Group Key: keys.k1
+                           Batches: 1  Memory Usage: 40kB
+                           ->  Append (actual rows=100 loops=1)
+                                 CTE keys
+                                   ->  HashAggregate (actual rows=10000 loops=1)
+                                         Group Key: (item_1.id)::text
+                                         Batches: 1  Memory Usage: 913kB
+                                         ->  Seq Scan on item item_1 (actual rows=10000 loops=1)
+                                 CTE rules
+                                   ->  Append (actual rows=1 loops=1)
+                                         InitPlan 2
+                                           ->  Append (actual rows=2 loops=1)
+                                                 ->  Result (actual rows=1 loops=1)
+                                                 ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
+                                                       Filter: (member = 'u1'::text)
+                                                       Rows Removed by Filter: 4
+                                         ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
+                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 2).col1)))
+                                               Rows Removed by Filter: 70
+                                         ->  Result (actual rows=0 loops=1)
+                                               One-Time Filter: false
+                                 ->  Hash Join (actual rows=0 loops=1)
+                                       Hash Cond: (keys.k1 = (p.v1)::text)
+                                       ->  CTE Scan on keys (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  CTE Scan on rules p (actual rows=1 loops=1)
+                                 ->  Hash Join (actual rows=100 loops=1)
+                                       Hash Cond: (keys_1.k1 = (c1.member)::text)
+                                       ->  CTE Scan on keys keys_1 (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=101 loops=1)
+                                             Buckets: 8192  Batches: 1  Memory Usage: 68kB
+                                             ->  Hash Join (actual rows=101 loops=1)
+                                                   Hash Cond: (c1.role = p_1.v1)
+                                                   ->  Seq Scan on _role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                                   ->  Hash (actual rows=1 loops=1)
+                                                         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                         ->  CTE Scan on rules p_1 (actual rows=1 loops=1)
+(48 rows)
 
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
-   InitPlan 2
-     ->  Nested Loop (actual rows=10 loops=1)
-           InitPlan 1
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                         Filter: (member = 'u01'::text)
-                         Rows Removed by Filter: 4
-           ->  Append (actual rows=10 loops=1)
-                 ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
-                       Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                       Rows Removed by Filter: 61
-                 ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                       ->  Result (actual rows=0 loops=1)
-                             One-Time Filter: false
-           ->  Bitmap Heap Scan on _role_closure_docs__g2 c_1 (actual rows=1 loops=10)
-                 Recheck Cond: (role = rule_docs__p.obj)
-                 Heap Blocks: exact=10
-                 ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=1 loops=10)
-                       Index Cond: (role = rule_docs__p.obj)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: ((item.emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector))
          Sort Method: quicksort  Memory: 25kB
-         ->  Index Scan using item_pkey on item (actual rows=10 loops=1)
-               Index Cond: (id = ANY ((InitPlan 2).col1))
-(26 rows)
+         ->  Hash Join (actual rows=10 loops=1)
+               Hash Cond: ((item.id)::text = keys.k1)
+               ->  Seq Scan on item (actual rows=10000 loops=1)
+               ->  Hash (actual rows=10 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                     ->  HashAggregate (actual rows=10 loops=1)
+                           Group Key: keys.k1
+                           Batches: 1  Memory Usage: 40kB
+                           ->  Append (actual rows=20 loops=1)
+                                 CTE keys
+                                   ->  HashAggregate (actual rows=10000 loops=1)
+                                         Group Key: (item_1.id)::text
+                                         Batches: 1  Memory Usage: 913kB
+                                         ->  Seq Scan on item item_1 (actual rows=10000 loops=1)
+                                 CTE rules
+                                   ->  Append (actual rows=10 loops=1)
+                                         InitPlan 2
+                                           ->  Append (actual rows=2 loops=1)
+                                                 ->  Result (actual rows=1 loops=1)
+                                                 ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
+                                                       Filter: (member = 'u01'::text)
+                                                       Rows Removed by Filter: 4
+                                         ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
+                                               Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 2).col1)))
+                                               Rows Removed by Filter: 61
+                                         ->  Result (actual rows=0 loops=1)
+                                               One-Time Filter: false
+                                 ->  Hash Join (actual rows=10 loops=1)
+                                       Hash Cond: (keys.k1 = (p.v1)::text)
+                                       ->  CTE Scan on keys (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=10 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  CTE Scan on rules p (actual rows=10 loops=1)
+                                 ->  Hash Join (actual rows=10 loops=1)
+                                       Hash Cond: (keys_1.k1 = (c1.member)::text)
+                                       ->  CTE Scan on keys keys_1 (actual rows=10000 loops=1)
+                                       ->  Hash (actual rows=10 loops=1)
+                                             Buckets: 8192  Batches: 1  Memory Usage: 65kB
+                                             ->  Hash Join (actual rows=10 loops=1)
+                                                   Hash Cond: (c1.role = p_1.v1)
+                                                   ->  Seq Scan on _role_closure_docs__g2 c1 (actual rows=10061 loops=1)
+                                                   ->  Hash (actual rows=10 loops=1)
+                                                         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                         ->  CTE Scan on rules p_1 (actual rows=10 loops=1)
+(48 rows)
 
 -- Every result is permitted, and the results are the exact top 10 of the permitted items, up to
 -- the index's approximation.
