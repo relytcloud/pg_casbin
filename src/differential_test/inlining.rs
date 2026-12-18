@@ -702,6 +702,93 @@ m = {matcher}
         }
     }
 
+    /// The keys of a key domain are equated with rule and closure columns byte by byte, whatever
+    /// the collation of their own column, and through the indexes of those columns.
+    #[pg_test]
+    fn enforce_equates_keys_through_the_column_indexes() {
+        const CONF: &str = "
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act, eft
+[role_definition]
+g = _, _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))
+";
+        let policy = "p, reader, d1, doc:7, read, allow\np, reader, d1, DOC:8, read, allow\n\
+             p, reader, d1, doc:9, read, deny\np, reader, d1, doc:9*, read, allow\n\
+             p, reader, D1, doc:7, read, deny\np, reader, d2, Folder, read, allow\n\
+             p, reader, d1, , read, allow\n\
+             g, alice, reader, d1\ng, alice, reader, d2\ng, ALICE, reader, D1\n\
+             g2, doc:1, Folder\ng2, DOC:2, folder";
+        setup("eq_deny", CONF, policy);
+        setup(
+            "eq_override",
+            &CONF.replace("some(where (p.eft == allow)) && ", ""),
+            policy,
+        );
+        Spi::run(
+            "create collation eq_nocase (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             create table eq_docs (key text collate eq_nocase, dom text collate eq_nocase);
+             insert into eq_docs select k, d
+               from unnest(array['doc:7', 'DOC:7', 'doc:8', 'DOC:8', 'doc:9', 'doc:91', 'Doc:91',
+                                 'doc:1', 'DOC:1', 'doc:2', 'DOC:2', '', null]) k,
+                 unnest(array['d1', 'D1', 'd2', '', null]) d;
+             analyze eq_docs;",
+        )
+        .unwrap();
+        let queries = |model: &str| {
+            let check = |sub: &str, dom: &str| {
+                format!("pgcasbin.enforce(array[{sub}, {dom}, d.key, 'read'], {model})")
+            };
+            let row = "coalesce(d.key collate \"C\", 'NULL') || '/' || coalesce(d.dom, 'NULL')";
+            [
+                check("'alice'", "'d1'"),
+                check("'ALICE'", "'D1'"),
+                check("'alice'", "d.dom"),
+                check("'ALICE'", "d.dom"),
+            ]
+            .map(|check| {
+                [
+                    format!("select {row} from eq_docs d where {check} order by 1"),
+                    format!("select {row} || ':' || {check} from eq_docs d order by 1"),
+                ]
+            })
+            .concat()
+        };
+        for model in ["eq_deny", "eq_override"] {
+            let (inlined, called) = (format!("'{model}'"), format!("'{model}' || ''"));
+            for (query, called) in queries(&inlined).iter().zip(queries(&called)) {
+                assert_eq!(texts(query), texts(&called), "{query}");
+            }
+        }
+        assert_eq!(
+            texts(&queries("'eq_deny'")[4]),
+            ["/d1", "DOC:8/d1", "doc:1/d2", "doc:7/d1", "doc:91/d1"]
+        );
+        // Many rules of one role: the keys reach theirs by the index on the object.
+        Spi::run(
+            "insert into pgcasbin.rule_eq_deny__p (sub, dom, obj, act, eft)
+               select 'reader', 'd1', 'item:' || g, 'read', 'allow' from generate_series(1, 5000) g;
+             analyze pgcasbin.rule_eq_deny__p;",
+        )
+        .unwrap();
+        let plan = texts(&format!(
+            "explain (costs off) {query}",
+            query = queries("'eq_deny'")[0].replace(" where ", " where d.key = 'doc:7' and ")
+        ))
+        .join("\n");
+        assert!(
+            plan.lines()
+                .any(|line| line.contains("Index Cond") && line.contains("obj = ")),
+            "{plan}"
+        );
+    }
+
     /// A domain no rule names matches none, also when a role call reads it: domains are decided
     /// as the function call decides them.
     #[pg_test]

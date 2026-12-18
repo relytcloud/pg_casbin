@@ -77,7 +77,7 @@ DEBUG:  pgcasbin rewrote the query as:
         (
                  SELECT keys.k1
                    FROM keys
-                     JOIN pgcasbin.rule_ctx__p2 p ON keys.k1 = p.obj AND p.eft = 'allow'::text
+                     JOIN pgcasbin.rule_ctx__p2 p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'allow'::text
                      JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
                 UNION ALL
                  SELECT keys.k1
@@ -89,12 +89,12 @@ DEBUG:  pgcasbin rewrote the query as:
                    FROM keys
                      JOIN ( SELECT
                           WHERE NOT (EXISTS ( SELECT 1
-                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON keys.k1 = ''::text
+                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
                      JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = ''::text
         ) EXCEPT (
                  SELECT keys.k1
                    FROM keys
-                     JOIN pgcasbin.rule_ctx__p2 p ON keys.k1 = p.obj AND p.eft = 'deny'::text
+                     JOIN pgcasbin.rule_ctx__p2 p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'deny'::text
                      JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
                 UNION ALL
                  SELECT keys.k1
@@ -118,7 +118,7 @@ DEBUG:  pgcasbin rewrote the query as:
                            ->  Result
                                  ->  Append
                                        ->  Hash Join
-                                             Hash Cond: (keys.k1 = (p.obj)::text)
+                                             Hash Cond: ((keys.k1)::text = p.obj)
                                              ->  CTE Scan on keys
                                              ->  Hash
                                                    ->  Nested Loop
@@ -141,13 +141,13 @@ DEBUG:  pgcasbin rewrote the query as:
                                                ->  Seq Scan on rule_ctx__p2
                                              ->  Nested Loop
                                                    ->  CTE Scan on keys keys_2
-                                                         Filter: (k1 = ''::text)
+                                                         Filter: ((k1)::text = ''::text)
                                                    ->  Seq Scan on _role_closure_ctx__g c1_2
-                                                         Filter: ((member = 'alice'::text) AND (role = ''::text))
+                                                         Filter: ((role = ''::text) AND (member = 'alice'::text))
                            ->  Result
                                  ->  Append
                                        ->  Hash Join
-                                             Hash Cond: (keys_3.k1 = (p_2.obj)::text)
+                                             Hash Cond: ((keys_3.k1)::text = p_2.obj)
                                              ->  CTE Scan on keys keys_3
                                              ->  Hash
                                                    ->  Nested Loop

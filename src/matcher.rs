@@ -340,6 +340,24 @@ impl Bound<'_> {
         walk(e).any(|x| matches!(self.resolve(x), Some(Operand::R(i)) if self.keys.contains(i)))
     }
 
+    /// ` collate ..` for `e` equated with a rule or closure column: a key takes the collation
+    /// of the columns, which their indexes have.
+    fn column_collation(&self, e: &Expr) -> &'static str {
+        match self.resolve(e) {
+            Some(Operand::R(i)) if self.keys.contains(i) => " collate \"default\"",
+            _ => "",
+        }
+    }
+
+    /// `e` as text to equate with a rule or closure column.
+    fn equated(&self, e: &Expr) -> Result<String, Error> {
+        Ok(format!(
+            "{text}{collation}",
+            text = e.deparse(self)?.into_text()?,
+            collation = self.column_collation(e)
+        ))
+    }
+
     fn reads_rule(&self, e: &Expr) -> bool {
         walk(e).any(|x| matches!(self.resolve(x), Some(Operand::P(_))))
     }
@@ -525,8 +543,7 @@ impl Bound<'_> {
                 by_name.into_iter().chain(by_pattern).collect()
             }
             Expr::FnCall(call, _) if let Some(g) = self.closure_joined(call) => {
-                let text_arg = |i: usize| call.args[i].deparse(self).and_then(Sql::into_text);
-                let (member, role) = (text_arg(0)?, text_arg(1)?);
+                let (member, role) = (self.equated(&call.args[0])?, self.equated(&call.args[1])?);
                 let alias = self.next_closure_alias();
                 let reads_key = |args: &[Expr]| args.iter().any(|arg| self.reads_key(arg));
                 let reads_rule = |args: &[Expr]| args.iter().any(|arg| self.reads_rule(arg));
@@ -762,7 +779,7 @@ impl Bound<'_> {
     ) -> Result<ClosureRows, Error> {
         let arg = |i: usize| {
             (omit != Some(i) && i < call.args.len())
-                .then(|| call.args[i].deparse(self).and_then(Sql::into_text))
+                .then(|| self.equated(&call.args[i]))
                 .transpose()
         };
         let (member, role, dom) = (arg(0)?, arg(1)?, arg(2)?);
@@ -849,14 +866,19 @@ impl Deparse for FnCallExpr {
                     if left.sql_type != right.sql_type {
                         return Err(Error::IncomparableTypes(left.sql_type, right.sql_type));
                     }
-                    let collate = if left.sql_type == SqlType::Text && ordered {
-                        " collate \"C\""
+                    let (collate, right_collate) = if left.sql_type != SqlType::Text {
+                        ("", "")
+                    } else if ordered {
+                        (" collate \"C\"", "")
                     } else {
-                        ""
+                        (
+                            bound.column_collation(&args[0]),
+                            bound.column_collation(&args[1]),
+                        )
                     };
                     Ok(Sql::new(
                         format!(
-                            "({left}{collate} {sql_op} {right})",
+                            "({left}{collate} {sql_op} {right}{right_collate})",
                             left = left.sql,
                             right = right.sql
                         ),
@@ -881,7 +903,7 @@ impl Deparse for FnCallExpr {
                     got: args.len(),
                 });
             }
-            let (member, role) = (text_arg(0)?, text_arg(1)?);
+            let (member, role) = (bound.equated(&args[0])?, bound.equated(&args[1])?);
             let rule_bound = |a: &Expr| !bound.is_fixed(a);
             // A call that joins its closure where it may be under an `||` or a `!`: a left join.
             if bound.closure_joined(self).is_some() {
@@ -985,10 +1007,15 @@ struct KeyMatch {
 
 impl KeyMatch {
     fn try_new(bound: &Bound, key: &Expr, pattern: &Expr) -> Result<Self, Error> {
+        let exact = format!(
+            "{key} = {pattern}",
+            key = bound.equated(key)?,
+            pattern = bound.equated(pattern)?
+        );
         let key = key.deparse(bound)?.into_text()?;
         let pattern = pattern.deparse(bound)?.into_text()?;
         Ok(KeyMatch {
-            exact: format!("{key} = {pattern}"),
+            exact,
             has_wildcard: format!("strpos({pattern}, '*') > 0"),
             prefixed: format!("starts_with({key}, left({pattern}, strpos({pattern}, '*') - 1))"),
         })
@@ -1455,11 +1482,11 @@ mod tests {
         let sql = &allowed_query.sql;
         assert!(
             allowed_query.reads_keys
-                && sql.starts_with("(select keys.k1, keys.k2 from keys join pgcasbin._role_closure_test__g c1 on (c1.member = $1 and (c1.depth = 0 or c1.dom = keys.k1)) join pgcasbin._role_closure_test__g2 c2 on (c2.member = keys.k2) join pgcasbin.rule_test__p p on ($4 = p.\"act\") and c1.role = p.\"sub\" and (keys.k1 = p.\"dom\") and c2.role = p.\"obj\" and p.\"eft\" = 'allow' union all select keys.k1, keys.k2 from keys join ")
+                && sql.starts_with("(select keys.k1, keys.k2 from keys join pgcasbin._role_closure_test__g c1 on (c1.member = $1 and (c1.depth = 0 or c1.dom = keys.k1 collate \"default\")) join pgcasbin._role_closure_test__g2 c2 on (c2.member = keys.k2 collate \"default\") join pgcasbin.rule_test__p p on ($4 = p.\"act\") and c1.role = p.\"sub\" and (keys.k1 collate \"default\" = p.\"dom\") and c2.role = p.\"obj\" and p.\"eft\" = 'allow' union all select keys.k1, keys.k2 from keys join ")
                 // The empty rule, with its fields as literals, allows.
-                && sql.contains(" join (select where not exists (select 1 from pgcasbin.rule_test__p)) no_rules on ($4 = '') and c1.role = '' and (keys.k1 = '') and c2.role = '') except (select keys.k1, keys.k2 from keys join ")
+                && sql.contains(" join (select where not exists (select 1 from pgcasbin.rule_test__p)) no_rules on ($4 = '') and c1.role = '' and (keys.k1 collate \"default\" = '') and c2.role = '') except (select keys.k1, keys.k2 from keys join ")
                 // It is no arm of the denied keys.
-                && sql.ends_with(" join pgcasbin.rule_test__p p on ($4 = p.\"act\") and c1.role = p.\"sub\" and (keys.k1 = p.\"dom\") and c2.role = p.\"obj\" and p.\"eft\" = 'deny')")
+                && sql.ends_with(" join pgcasbin.rule_test__p p on ($4 = p.\"act\") and c1.role = p.\"sub\" and (keys.k1 collate \"default\" = p.\"dom\") and c2.role = p.\"obj\" and p.\"eft\" = 'deny')")
                 && !sql.contains(" as (")
                 && !sql.contains("cross join")
                 && !sql.contains(" left join "),
