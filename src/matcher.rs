@@ -313,6 +313,21 @@ pub struct AllowedQuery {
     pub reads_keys: bool,
 }
 
+/// A value a rule field is asked to be: an expression, and the ` from ..` it reads, if any.
+struct ColumnValue {
+    expression: String,
+    from_clause: String,
+}
+
+impl ColumnValue {
+    fn new(expression: String) -> Self {
+        ColumnValue {
+            expression,
+            from_clause: String::new(),
+        }
+    }
+}
+
 /// The most arms a matcher is expanded to; terms beyond stay one condition.
 const MAX_ARMS: usize = 16;
 
@@ -471,8 +486,18 @@ impl Bound<'_> {
             let alias = self.next_closure_alias();
             return Ok(Arm {
                 rule_joins: vec![format!(
-                    " join ({values}) {alias}(name) on {column} = {alias}.name",
-                    values = values.join(" union "),
+                    " join ({values}) {alias} on {column} = {alias}.name",
+                    values = values
+                        .iter()
+                        .map(
+                            |ColumnValue {
+                                 expression,
+                                 from_clause,
+                             }| {
+                                format!("select {expression} as name{from_clause}")
+                            }
+                        )
+                        .join(" union "),
                     column = column.deparse(self)?.sql
                 )],
                 ..Arm::default()
@@ -661,12 +686,13 @@ impl Bound<'_> {
         Some((column, pairs.into_iter().map(|(_, v)| v)))
     }
 
-    /// The rule field that `e` asks to be one of some values, and each `select ..` of them: `e`
-    /// equates it with a request field or literal, or is a role call linking it with one.
+    /// The rule field that `e` asks to be one of some values, and each of them as an expression
+    /// and the ` from ..` it reads, if any: `e` equates the field with a request field or
+    /// literal, or is a role call linking it with one.
     fn values_of<'expr>(
         &self,
         e: &'expr Expr,
-    ) -> Result<Option<(Operand<'expr>, Vec<String>)>, Error> {
+    ) -> Result<Option<(Operand<'expr>, Vec<ColumnValue>)>, Error> {
         let column = |e: &'expr Expr| self.resolve(e).filter(|o| matches!(o, Operand::P(_)));
         if let Some((left, right)) = equality(e) {
             let (column, value) = match (column(left), column(right)) {
@@ -675,7 +701,7 @@ impl Bound<'_> {
                 _ => return Ok(None),
             };
             let value = value.deparse(self)?.sql;
-            return Ok(Some((column, vec![format!("select {value}")])));
+            return Ok(Some((column, vec![ColumnValue::new(value)])));
         }
         let Expr::FnCall(call, _) = e else {
             return Ok(None);
@@ -700,13 +726,15 @@ impl Bound<'_> {
         let named = (!self.links_equal_values(call, g))
             .then(|| call.args[value].deparse(self).and_then(Sql::into_text))
             .transpose()?
-            .map(|value| format!("select {value}"));
-        let linked = format!(
-            "select {linked} from {from} where {conditions}",
-            linked = if linked == 0 { rows.member } else { rows.role },
-            from = rows.from_clause,
-            conditions = rows.where_clause
-        );
+            .map(ColumnValue::new);
+        let linked = ColumnValue {
+            expression: if linked == 0 { rows.member } else { rows.role },
+            from_clause: format!(
+                " from {from} where {conditions}",
+                from = rows.from_clause,
+                conditions = rows.where_clause
+            ),
+        };
         Ok(Some((column, named.into_iter().chain([linked]).collect())))
     }
 
@@ -720,16 +748,24 @@ impl Bound<'_> {
         Ok(Some(format!(
             "({column} = any (array({values})))",
             column = column.deparse(self)?.sql,
-            values = values.join(" union all ")
+            values = values
+                .iter()
+                .map(
+                    |ColumnValue {
+                         expression,
+                         from_clause,
+                     }| { format!("select {expression}{from_clause}") }
+                )
+                .join(" union all ")
         )))
     }
 
-    /// The rule field that every one of `disjuncts` asks to be one of some values, and each
-    /// `select ..` of them (see `values_of`).
+    /// The rule field that every one of `disjuncts` asks to be one of some values, and each of
+    /// them (see `values_of`).
     fn one_of_values<'expr>(
         &self,
         disjuncts: &'expr [Expr],
-    ) -> Result<Option<(Operand<'expr>, Vec<String>)>, Error> {
+    ) -> Result<Option<(Operand<'expr>, Vec<ColumnValue>)>, Error> {
         let values: Option<Vec<_>> = disjuncts
             .iter()
             .map(|disjunct| self.values_of(disjunct))
@@ -1134,11 +1170,12 @@ impl Model {
         )
     }
 
-    /// Column `p.<name>` of `field`, found by name, in the rules of policy definition `rules`.
-    fn rule_column(&self, rules: Option<Key<'p'>>, field: &Field) -> Option<String> {
+    /// Column `<alias>.<name>` of `field`, found by name, in the rules of policy definition
+    /// `rules`.
+    fn rule_column(&self, alias: &str, rules: Option<Key<'p'>>, field: &Field) -> Option<String> {
         let i = self.policies[rules?].iter().position(|f| f == field)?;
         Some(format!(
-            "p.{column}",
+            "{alias}.{column}",
             column = self.field_columns(rules?)[i]
         ))
     }
@@ -1168,7 +1205,7 @@ impl Model {
     ) -> Result<String, Error> {
         let matches = m.root.deparse(&self.bound(m))?.into_bool()?;
         let rules_from_item = self.rules_from_item(rules);
-        let column = |field: Field| self.rule_column(rules, &field);
+        let column = |field: Field| self.rule_column("p", rules, &field);
         let exists_matching = |eft_value: &str| {
             let eft_condition = column(Field::Eft).map_or_else(String::new, |eft| {
                 format!(
@@ -1189,7 +1226,7 @@ impl Model {
                 denied = exists_matching("deny")
             ),
             (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
-                let (level_join, order) = self.priority_order(effect, rules);
+                let (level_join, order) = self.priority_order(effect, rules, "p");
                 format!(
                     "coalesce((select {eft} = 'allow' from {rules_from_item}{level_join} \
                      where {eft} in ('allow', 'deny') and {matches} order by {order} limit 1), false)"
@@ -1200,9 +1237,14 @@ impl Model {
         Ok(format!("select {decision}"))
     }
 
-    /// How a priority `effect` orders rules `p` of policy definition `rules`, the first deciding:
-    /// ` left join <subject levels> l ..`, if it reads them, and the ORDER BY list.
-    fn priority_order(&self, effect: Effect, rules: Option<Key<'p'>>) -> (String, String) {
+    /// How a priority `effect` orders rules `alias` of policy definition `rules`, the first
+    /// deciding: ` left join <subject levels> l ..`, if it reads them, and the ORDER BY list.
+    fn priority_order(
+        &self,
+        effect: Effect,
+        rules: Option<Key<'p'>>,
+        alias: &str,
+    ) -> (String, String) {
         let subject_priority = effect == Effect::SubjectPriority;
         let level_join = if subject_priority {
             format!(
@@ -1210,22 +1252,22 @@ impl Model {
                 subject_levels = self.subject_level_table(),
                 level_dom = self.dom_column(Key::default(), "l"),
                 policy_dom = self
-                    .rule_column(rules, &Field::Dom)
+                    .rule_column(alias, rules, &Field::Dom)
                     .unwrap_or_else(|| "''".into()),
                 subject = rules.map_or_else(
                     || "''".into(),
-                    |rules| format!("p.{subject}", subject = self.field_columns(rules)[0])
+                    |rules| format!("{alias}.{subject}", subject = self.field_columns(rules)[0])
                 ),
             )
         } else {
             String::new()
         };
         let order = self
-            .rule_column(rules, &Field::Priority)
+            .rule_column(alias, rules, &Field::Priority)
             .map(|priority| format!("nullif({priority}, '')::int nulls last"))
             .into_iter()
             .chain(subject_priority.then(|| "coalesce(l.level, 0) desc".into()))
-            .chain(["p.id".into()])
+            .chain([format!("{alias}.id")])
             .join(", ");
         (level_join, order)
     }
@@ -1270,7 +1312,7 @@ impl Model {
         let key_list =
             |key: &dyn Fn(usize) -> String| key_fields.iter().map(|&i| key(i)).join(", ");
         let key_columns = key_list(&|i| format!("keys.k{i}"));
-        let eft = self.rule_column(rules, &Field::Eft);
+        let eft = self.rule_column("p", rules, &Field::Eft);
         let by_priority = matches!(effect, Effect::Priority | Effect::SubjectPriority);
         // Deny-override allows the keys that no rule matches.
         let reads_keys = effect == Effect::DenyOverride
@@ -1287,24 +1329,31 @@ impl Model {
                 format!(" where {conditions}")
             }
         };
-        // The rule of a match: the columns a priority effect orders by.
-        let field_columns = rules.map_or_else(Vec::new, |rules| self.field_columns(rules));
+        // The rule of a match: its id and the fields a priority effect reads.
+        let priority_fields = rules
+            .iter()
+            .flat_map(|&rules| self.policies[rules].iter().zip(self.field_columns(rules)))
+            .enumerate()
+            .filter(|(j, (field, _))| {
+                matches!(field, Field::Eft | Field::Priority)
+                    || effect == Effect::SubjectPriority && (*j == 0 || **field == Field::Dom)
+            })
+            .map(|(_, field_column)| field_column)
+            .collect_vec();
         let rule_columns = std::iter::once("p.id".to_owned())
-            .chain(field_columns.iter().map(|column| format!("p.{column}")))
+            .chain(
+                priority_fields
+                    .iter()
+                    .map(|(_, column)| format!("p.{column}")),
+            )
             .join(", ");
         let empty_rule_columns = std::iter::once("null::bigint as id".to_owned())
-            .chain(
-                rules
-                    .iter()
-                    .flat_map(|&rules| &self.policies[rules])
-                    .zip(&field_columns)
-                    .map(|(field, column)| {
-                        format!(
-                            "{value} as {column}",
-                            value = empty_rule_value(field).quote_literal()
-                        )
-                    }),
-            )
+            .chain(priority_fields.iter().map(|(field, column)| {
+                format!(
+                    "{value} as {column}",
+                    value = empty_rule_value(field).quote_literal()
+                )
+            }))
             .join(", ");
         let rule_sources = std::iter::once((&arms, &rules_from_item, &rule_columns, false))
             .chain(
@@ -1423,16 +1472,21 @@ impl Model {
                 allowed = matched(false, Some("allow"), None),
                 denied = matched(false, Some("deny"), None)
             ),
-            // The first rule matching a key decides it: the matches are rules `p` with their key.
-            (Effect::Priority | Effect::SubjectPriority, Some(eft)) => {
-                let (level_join, order) = self.priority_order(effect, rules);
-                let keys_order = key_list(&|i| format!("p.k{i} collate \"C\""));
+            // The first rule matching a key decides it: `matched` are rules with their key.
+            (Effect::Priority | Effect::SubjectPriority, Some(_)) => {
+                let (level_join, order) = self.priority_order(effect, rules, "matched");
+                // Keys read from the rules are sorted by bytes, as those of a key domain are.
+                let collation = if reads_keys { "" } else { " collate \"C\"" };
+                let keys_order = key_list(&|i| format!("matched.k{i}{collation}"));
                 format!(
                     "select {decided_columns} from (select distinct on ({keys_order}) {matched_keys}, \
-                     {eft} = 'allow' as allowed from ({matched}) p{level_join} \
+                     {eft} = 'allow' as allowed from ({matched}) matched{level_join} \
                      order by {keys_order}, {order}) decided where decided.allowed",
                     decided_columns = key_list(&|i| format!("decided.k{i}")),
-                    matched_keys = key_list(&|i| format!("p.k{i}")),
+                    matched_keys = key_list(&|i| format!("matched.k{i}")),
+                    eft = self
+                        .rule_column("matched", rules, &Field::Eft)
+                        .expect("the effect of a rule"),
                     matched = matched(true, None, None),
                 )
             }

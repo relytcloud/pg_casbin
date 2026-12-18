@@ -377,6 +377,13 @@ unsafe fn allowed_among_key_domain(
     )
     .get_ptr(0)
     .expect("the key domain");
+    for (entry, i) in PgList::<pg_sys::TargetEntry>::from_pg((*key_domain).targetList)
+        .iter_ptr()
+        .zip(keys.iter())
+    {
+        let name = CString::new(format!("k{i}")).expect("no NUL in a name");
+        (*entry).resname = pg_sys::pstrdup(name.as_ptr());
+    }
     (*placeholder).subquery = key_domain;
     allowed
 }

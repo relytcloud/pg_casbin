@@ -789,6 +789,114 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.act == p.act && (keyMatch(r.ob
         );
     }
 
+    /// The first matching rule decides a key, by priority and by the level of its subject, with
+    /// the keys read from the rules or from a key domain, and a subject that is one of several
+    /// values.
+    #[pg_test]
+    fn enforce_orders_matches_as_the_function_does() {
+        let conf = |policy_fields: &str, effect: &str, matcher: &str| {
+            format!(
+                "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = {policy_fields}
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = {matcher}
+"
+            )
+        };
+        let by_level = "p, root, data1, read, deny\np, admin, data1, read, deny\n\
+             p, editor, data1, read, deny\np, subscriber, data1, read, allow\n\
+             p, jane, data1, read, allow\np, alice, data*, read, allow\n\
+             p, admin, data2, read, allow\np, alice, data2, read, deny\n\
+             g, admin, root\ng, editor, admin\ng, subscriber, admin\n\
+             g, jane, editor\ng, alice, subscriber";
+        let by_priority = "p, *, data1, read, allow, 9\np, *, data*, read, deny, 7\n\
+             p, editor, data1, read, deny, 5\np, jane, data1, read, allow, 3\n\
+             p, alice, folder, read, allow, 8\np, *, data3, read, allow, \n\
+             g, jane, editor\ng, alice, editor\ng2, data2, folder\ng2, data3, folder";
+        let models = [
+            (
+                "om_level",
+                "sub, obj, act, eft",
+                "subjectPriority(p.eft) || deny",
+                "g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act",
+                by_level,
+            ),
+            (
+                "om_level_pattern",
+                "sub, obj, act, eft",
+                "subjectPriority(p.eft) || deny",
+                "g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act",
+                by_level,
+            ),
+            (
+                "om_any",
+                "sub, obj, act, eft, priority",
+                "priority(p.eft) || deny",
+                "(p.sub == \"*\" || g(r.sub, p.sub)) && r.act == p.act && (r.obj == p.obj || g2(r.obj, p.obj))",
+                by_priority,
+            ),
+            (
+                "om_any_pattern",
+                "sub, obj, act, eft, priority",
+                "priority(p.eft) || deny",
+                "(p.sub == \"*\" || g(r.sub, p.sub)) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj))",
+                by_priority,
+            ),
+        ];
+        Spi::run(
+            "create table om_docs (key text);
+             insert into om_docs values ('data1'), ('data2'), ('data3'), ('data'), ('other'), (''), (null);",
+        )
+        .unwrap();
+        let decisions = |user: &str, model: &str| {
+            texts(&format!(
+                "select coalesce(d.key, 'NULL') || ':' || pgcasbin.enforce(array[u.sub, d.key, 'read'], {model}) \
+                   || ':' || ((d.key in (select o.key from om_docs o \
+                     where pgcasbin.enforce(array['{user}', o.key, 'read'], {model}))) is true) \
+                 from om_docs d, (values ('{user}')) u(sub) order by 1"
+            ))
+        };
+        for (model, policy_fields, effect, matcher, policy) in models {
+            setup(model, &conf(policy_fields, effect, matcher), "");
+            for loaded in [false, true] {
+                if loaded {
+                    load(model, policy);
+                }
+                for user in ["root", "admin", "jane", "alice", "nobody", "*", ""] {
+                    assert_eq!(
+                        decisions(user, &format!("'{model}'")),
+                        decisions(user, &format!("'{model}' || ''")),
+                        "{model}: {user}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            decisions("alice", "'om_level'"),
+            [
+                ":false:false",
+                "NULL:false:false",
+                "data1:true:true",
+                "data2:false:false",
+                "data3:false:false",
+                "data:false:false",
+                "other:false:false"
+            ]
+        );
+        assert_eq!(
+            decisions("jane", "'om_any_pattern'")[2..5],
+            ["data1:true:true", "data2:false:false", "data3:false:false"]
+        );
+    }
+
     /// A domain no rule names matches none, also when a role call reads it: domains are decided
     /// as the function call decides them.
     #[pg_test]

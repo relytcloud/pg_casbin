@@ -71,7 +71,7 @@ DEBUG:  pgcasbin rewrote the query as:
    FROM ctx_docs d
   WHERE (path COLLATE "C" IN ( WITH keys(k1) AS (
                  SELECT DISTINCT key_domain.k1
-                   FROM ( SELECT d_1.path COLLATE "C"
+                   FROM ( SELECT d_1.path COLLATE "C" AS k1
                            FROM ctx_docs d_1) key_domain
                 )
         (
