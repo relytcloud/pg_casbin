@@ -105,12 +105,60 @@ order by 1, 2;
 (40 rows)
 
 -- Listing a directory where few children are visible to a set of subjects.
+set client_min_messages = debug1;
 explain (costs off)
 select i.id from inode i
 where i.parent = 'homes' and exists (
   select 1 from unnest(array['u1', 'tenant']) s
   where pgcasbin.enforce(array[s, 'd', i.id, 'read', '2026-06-01T00:00:00Z'], 'drive'))
 order by i.id limit 100;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM inode i
+  WHERE parent = 'homes'::text AND (EXISTS ( SELECT 1
+           FROM unnest(ARRAY['u1'::text, 'tenant'::text]) s(s)
+          WHERE i.id IS NOT NULL AND (s.s COLLATE "C" IN ( WITH keys(k0) AS (
+                         SELECT DISTINCT key_domain.k0
+                           FROM ( SELECT s_1.s COLLATE "C"
+                                   FROM unnest(ARRAY['u1'::text, 'tenant'::text]) s_1(s)) key_domain
+                        ), rules AS (
+                         SELECT p_1.id,
+                            p_1.v0,
+                            p_1.v1,
+                            p_1.v2,
+                            p_1.v3,
+                            p_1.v4
+                           FROM ( SELECT rule_drive__p.id,
+                                    rule_drive__p.sub AS v0,
+                                    rule_drive__p.dom AS v1,
+                                    rule_drive__p.obj AS v2,
+                                    rule_drive__p.act AS v3,
+                                    rule_drive__p.exp AS v4
+                                   FROM pgcasbin.rule_drive__p
+                                UNION ALL
+                                 SELECT NULL::bigint,
+                                    ''::text,
+                                    ''::text,
+                                    ''::text,
+                                    ''::text,
+                                    ''::text
+                                  WHERE NOT (EXISTS ( SELECT 1
+   FROM pgcasbin.rule_drive__p))) p_1
+                          WHERE 'd'::text = p_1.v1 AND (p_1.v2 = ANY ((ARRAY( SELECT i.id AS "?column?"
+                                UNION ALL
+                                 SELECT c.role
+                                   FROM pgcasbin._role_closure_drive__g2 c
+                                  WHERE c.member = i.id)))) AND (p_1.v3 = ANY ((ARRAY( SELECT 'read'::text
+                                UNION ALL
+                                 SELECT c.member
+                                   FROM pgcasbin._role_closure_drive__g c
+                                  WHERE c.role = 'read'::text)))) AND (p_1.v4 = ''::text OR ('2026-06-01T00:00:00Z'::text COLLATE "C") < p_1.v4)
+                        )
+                 SELECT keys.k0
+                   FROM keys
+                     JOIN rules p ON keys.k0 = p.v0))))
+  ORDER BY id
+ LIMIT 100
                                                                 QUERY PLAN                                                                 
 -------------------------------------------------------------------------------------------------------------------------------------------
  Limit
@@ -148,6 +196,7 @@ order by i.id limit 100;
                                    ->  Function Scan on unnest s_1
 (33 rows)
 
+reset client_min_messages;
 select i.id from inode i
 where i.parent = 'homes' and exists (
   select 1 from unnest(array['u1', 'tenant']) s

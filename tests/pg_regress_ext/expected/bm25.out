@@ -55,11 +55,53 @@ select 'u1', id from item where folder = 7 union all
 select 'u01', i from generate_series(1001, 1010) i union all
 select 'u5', id from u5;
 -- Users who may read many items and few.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT 'u50'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = 'u50'::text)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
                                                                                                                QUERY PLAN                                                                                                               
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -131,11 +173,54 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
                                                          ->  CTE Scan on keys keys_1 (actual rows=4364 loops=1)
 (66 rows)
 
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT 'u10'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = 'u10'::text)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
                                                                                                                QUERY PLAN                                                                                                               
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -207,11 +292,54 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
                                                          ->  CTE Scan on keys keys_1 (actual rows=4364 loops=1)
 (66 rows)
 
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u1', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT 'u1'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = 'u1'::text)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
                                                                                                                QUERY PLAN                                                                                                               
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -283,11 +411,54 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
                                                          ->  CTE Scan on keys keys_1 (actual rows=4364 loops=1)
 (66 rows)
 
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT 'u01'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = 'u01'::text)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
                                                                                                                QUERY PLAN                                                                                                               
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -359,13 +530,91 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
                                                          ->  CTE Scan on keys keys_1 (actual rows=4364 loops=1)
 (66 rows)
 
+reset client_min_messages;
 -- Two checks: the best matches that both allow.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
   and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT 'u50'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = 'u50'::text)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1)) AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT 'u10'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = 'u10'::text)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
                                                                                                                   QUERY PLAN                                                                                                                  
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -489,6 +738,7 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
                                                          ->  CTE Scan on keys keys_3 (actual rows=4364 loops=1)
 (118 rows)
 
+reset client_min_messages;
 select array(select id from item
     where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
       and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
@@ -509,7 +759,49 @@ select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off) execute search('u01');
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND $1 IS NOT NULL AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT $1
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = $1)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
                                                                                                                   QUERY PLAN                                                                                                                  
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -583,6 +875,7 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
                                                                ->  CTE Scan on keys keys_1 (actual rows=4364 loops=1)
 (68 rows)
 
+reset client_min_messages;
 execute search('u50');
   id  
 ------
@@ -620,11 +913,53 @@ from (values ('u50'), ('u01')) u(sub);
 
 reset plan_cache_mode;
 -- The scan returns all 4364 matches, and a join keeps those the user may read.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id::text COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT item_1.id::text COLLATE "C"
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                ), rules AS (
+                 SELECT p.id,
+                    p.v0,
+                    p.v1,
+                    p.v2
+                   FROM ( SELECT rule_docs__p.id,
+                            rule_docs__p.sub AS v0,
+                            rule_docs__p.obj AS v1,
+                            rule_docs__p.act AS v2
+                           FROM pgcasbin.rule_docs__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_docs__p))) p
+                  WHERE (p.v0 = ANY ((ARRAY( SELECT 'u50'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_docs__g c
+                          WHERE c.member = 'u50'::text)))) AND 'read'::text = p.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin._role_closure_docs__g2 c1 ON c1.member = keys.k1
+             JOIN rules p ON c1.role = p.v1))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
                                                                                                                QUERY PLAN                                                                                                               
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -696,7 +1031,9 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
                                                          ->  CTE Scan on keys keys_1 (actual rows=4364 loops=1)
 (66 rows)
 
+reset client_min_messages;
 -- The search with the permitted items given as an array.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u01'))
@@ -724,6 +1061,7 @@ limit 10;
          Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $1, false)"}}}]}}
 (18 rows)
 
+reset client_min_messages;
 -- The results are the top 10 matches among the permitted items.
 select u.sub, count(t.id) as results,
   array_agg(t.id order by t.score desc, t.id)

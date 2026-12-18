@@ -36,20 +36,34 @@ analyze pgcasbin._role_closure_card__g;
 
 -- alice's role grants 5 documents, bob's 15000: roles, then an index lookup of their rules,
 -- joined with docs.
+set client_min_messages = debug1;
 explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], 'card');
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card');
+reset client_min_messages;
 
 -- So do carol's one role (50 documents) and dave's 200 (10000).
+set client_min_messages = debug1;
 explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', d.id, 'write'], 'card');
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d.id, 'write'], 'card');
+reset client_min_messages;
 
 -- A named model argument is inlined like a positional one.
+set client_min_messages = debug1;
 explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', d.id, 'read'], model => 'card');
+reset client_min_messages;
 
 -- A prepared statement plans per user the same way.
 prepare readable(text) as select id from docs d where pgcasbin.enforce(array[$1, d.id, 'read'], 'card');
+set client_min_messages = debug1;
 explain (costs off) execute readable('alice');
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (costs off) execute readable('bob');
+reset client_min_messages;
 deallocate readable;
 
 -- The answers do not depend on the plan.
@@ -62,7 +76,9 @@ create table numbered (id int primary key);
 insert into numbered select generate_series(1, 100);
 insert into pgcasbin.rule_card__p (sub, obj, act)
   values ('frank', '7', 'read'), ('frank', '007', 'read'), ('frank', '08', 'read'), ('frank', 'x', 'read');
+set client_min_messages = debug1;
 explain (costs off) select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
+reset client_min_messages;
 select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
 
 -- So is a key under a prefix that is the same for every row, with the rule objects starting with
@@ -83,9 +99,11 @@ select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::te
 drop table numbered;
 
 -- A top-k decides the documents of its rows, then sorts the allowed ones.
+set client_min_messages = debug1;
 explain (costs off)
 select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card')
 order by md5(id) limit 10;
+reset client_min_messages;
 
 -- Decided by priority, a document takes the first matching rule's effect. frank may read every
 -- document but 2000 named ones.

@@ -48,34 +48,44 @@ select 'u01', i from generate_series(1001, 1010) i union all
 select 'u5', id from u5;
 
 -- Users who may read many items and few.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u1', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+reset client_min_messages;
 
 -- Two checks: the best matches that both allow.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
   and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+reset client_min_messages;
 select array(select id from item
     where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
       and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
@@ -91,7 +101,9 @@ select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off) execute search('u01');
+reset client_min_messages;
 execute search('u50');
 execute search('u01');
 deallocate search;
@@ -102,18 +114,22 @@ from (values ('u50'), ('u01')) u(sub);
 reset plan_cache_mode;
 
 -- The scan returns all 4364 matches, and a join keeps those the user may read.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+reset client_min_messages;
 
 -- The search with the permitted items given as an array.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u01'))
 order by pdb.score(id) desc, id
 limit 10;
+reset client_min_messages;
 
 -- The results are the top 10 matches among the permitted items.
 select u.sub, count(t.id) as results,

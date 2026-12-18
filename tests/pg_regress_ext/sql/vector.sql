@@ -41,26 +41,34 @@ select 'u1', id from item where folder = 7 union all
 select 'u01', 'i' || i from generate_series(1001, 1010) i;
 
 -- u50 and u10 read many items, u1 and u01 few.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u50', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u10', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u1', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where pgcasbin.enforce(array['u01', item.id, 'read'], 'docs')
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
+reset client_min_messages;
 
 -- Every result is permitted, and the results are the exact top 10 of the permitted items, up to
 -- the index's approximation.

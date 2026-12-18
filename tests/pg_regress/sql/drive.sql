@@ -62,12 +62,14 @@ from (values (array['u1', 'tenant']), (array['u2', 'tenant', 'team1']),
 order by 1, 2;
 
 -- Listing a directory where few children are visible to a set of subjects.
+set client_min_messages = debug1;
 explain (costs off)
 select i.id from inode i
 where i.parent = 'homes' and exists (
   select 1 from unnest(array['u1', 'tenant']) s
   where pgcasbin.enforce(array[s, 'd', i.id, 'read', '2026-06-01T00:00:00Z'], 'drive'))
 order by i.id limit 100;
+reset client_min_messages;
 select i.id from inode i
 where i.parent = 'homes' and exists (
   select 1 from unnest(array['u1', 'tenant']) s

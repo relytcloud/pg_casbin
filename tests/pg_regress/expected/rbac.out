@@ -167,17 +167,56 @@ limit 50;
                                                    Filter: (dataset_id = ANY ('{ds1,ds2}'::text[]))
 (27 rows)
 
+set client_min_messages = debug1;
 select datasource_id, dataset_id from vec
 where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT datasource_id,
+    dataset_id
+   FROM vec
+  WHERE (datasource_id COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT vec_1.datasource_id COLLATE "C"
+                           FROM vec vec_1
+                          WHERE vec_1.dataset_id = ANY (ARRAY['ds1'::text, 'ds2'::text])) key_domain
+                ), rules AS (
+                 SELECT p_1.id,
+                    p_1.v0,
+                    p_1.v1,
+                    p_1.v2
+                   FROM ( SELECT rule_rbac__p.id,
+                            rule_rbac__p.sub AS v0,
+                            rule_rbac__p.obj AS v1,
+                            rule_rbac__p.act AS v2
+                           FROM pgcasbin.rule_rbac__p
+                        UNION ALL
+                         SELECT NULL::bigint,
+                            ''::text,
+                            ''::text,
+                            ''::text
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_rbac__p))) p_1
+                  WHERE (p_1.v0 = ANY ((ARRAY( SELECT 'alice'::text
+                        UNION ALL
+                         SELECT c.role
+                           FROM pgcasbin._role_closure_rbac__g c
+                          WHERE c.member = 'alice'::text)))) AND 'write'::text = p_1.v2
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN rules p ON keys.k1 = p.v1)) AND (dataset_id = ANY (ARRAY['ds1'::text, 'ds2'::text]))
+  ORDER BY (abs(v - 0.15::double precision))
+ LIMIT 50
  datasource_id | dataset_id 
 ---------------+------------
  data          | ds1
  data          | ds2
 (2 rows)
 
+reset client_min_messages;
 drop table vec;
 reset client_min_messages;
 -- The role closure follows changes to the rule tables.
