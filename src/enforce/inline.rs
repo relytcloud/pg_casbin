@@ -218,11 +218,16 @@ pub(super) enum Site {
 ///   WITH keys AS (SELECT DISTINCT key FROM <key domain>),
 ///   <allowed query>)
 /// ```
+///
+/// An allowed query that takes the keys from the rules reads no key domain: the join with the
+/// rows binds them. Its key then includes the fields that read columns of the
+/// `enclosing_reads` nearest enclosing queries, which all only read.
 pub(super) unsafe fn check(
     call: *mut pg_sys::FuncExpr,
     query: *mut pg_sys::Query,
     site: Site,
     filters_rows: bool,
+    enclosing_reads: usize,
 ) -> Option<*mut pg_sys::Node> {
     // A call reading no column decides once per statement, which the function does with the plan
     // it keeps.
@@ -256,51 +261,54 @@ pub(super) unsafe fn check(
             }
         })
         .ok()?;
-    let keys: FieldSet = fields
-        .iter()
-        .positions(|&field| pg_sys::contain_vars_of_level(field, 0))
-        .collect();
+    if !reads_only(query) {
+        return None;
+    }
+    let fields_of_levels = |levels: usize| -> FieldSet {
+        fields
+            .iter()
+            .positions(|&field| {
+                (0..=levels).any(|level| pg_sys::contain_vars_of_level(field, level as c_int))
+            })
+            .collect()
+    };
+    // Keys read from the rules need not be the query's own: those of the enclosing queries
+    // join them too, where a key domain holds the query's rows only.
+    let row_keys = fields_of_levels(0);
+    let (keys, allowed_query) = [fields_of_levels(enclosing_reads), row_keys]
+        .into_iter()
+        .filter(|keys| !keys.is_empty())
+        .map(|keys| (keys, model.allowed_query(enforce_context, keys)))
+        .find_or_last(|(_, allowed_query)| !allowed_query.reads_keys)?;
+    if allowed_query.reads_keys && keys != row_keys {
+        return None;
+    }
     let key_fields = keys.iter().map(|i| fields[i]).collect_vec();
-    let key_domain = key_domain(query, &key_fields, site)?;
-    // The key domain is a subquery of the keys CTE of the IN subquery.
-    pg_sys::IncrementVarSublevelsUp(key_domain.cast(), 3, 1);
-
-    let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
-    let allowed_sublink_query = format!(
-        "select ({key_params}) in (\
-           with keys({key_columns}) as (\
-             select distinct {key_columns} from (select {placeholders}) key_domain{not_null}), \
-           {allowed_query})",
-        key_params = key_list(&|i| format!("${param} collate \"C\"", param = i + 1)),
-        key_columns = key_list(&|i| format!("k{i}")),
-        placeholders = key_list(&|i| format!("null::text collate \"C\" as k{i}")),
-        // A NULL key allowed would make IN NULL for the keys that are not.
-        not_null = if filters_rows {
-            String::new()
-        } else {
-            format!(
-                " where {not_null}",
-                not_null = keys
-                    .iter()
-                    .map(|i| format!("k{i} is not null"))
-                    .join(" and ")
-            )
-        },
-        allowed_query = model.allowed_query(enforce_context, keys),
-    );
     let types = vec![pg_sys::TEXTOID; fields.len()];
-    let allowed = inline_expr(&allowed_sublink_query, &types, &fields).cast::<pg_sys::SubLink>();
-    let keys_cte = PgList::<pg_sys::CommonTableExpr>::from_pg(
-        (*(*allowed).subselect.cast::<pg_sys::Query>()).cteList,
-    )
-    .get_ptr(0)
-    .expect("the keys CTE");
-    let placeholder = PgList::<pg_sys::RangeTblEntry>::from_pg(
-        (*(*keys_cte).ctequery.cast::<pg_sys::Query>()).rtable,
-    )
-    .get_ptr(0)
-    .expect("the key domain");
-    (*placeholder).subquery = key_domain;
+    let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
+    let allowed = if allowed_query.reads_keys {
+        allowed_among_key_domain(
+            &allowed_query.sql,
+            key_domain(query, &key_fields, site, enclosing_reads)?,
+            keys,
+            &fields,
+            filters_rows,
+        )
+    } else {
+        if key_fields
+            .iter()
+            .any(|&field| pg_sys::expression_returns_set(field))
+        {
+            return None;
+        }
+        // The rule columns are of the default collation, as the indexes on them are.
+        let allowed_sublink_query = format!(
+            "select ({key_params}) in ({allowed_query})",
+            key_params = key_list(&|i| format!("${param} collate \"default\"", param = i + 1)),
+            allowed_query = allowed_query.sql,
+        );
+        inline_expr(&allowed_sublink_query, &types, &fields).cast::<pg_sys::SubLink>()
+    };
 
     // enforce() is false when a request field is NULL, where IN is NULL for a key field.
     let not_null = fields
@@ -319,6 +327,65 @@ pub(super) unsafe fn check(
     Some(make_and(not_null.chain([allowed.cast()])))
 }
 
+/// `key IN (WITH keys AS (SELECT DISTINCT key FROM <key_domain>), <allowed_query>)` for the
+/// `keys` among request `fields`.
+unsafe fn allowed_among_key_domain(
+    allowed_query: &str,
+    key_domain: *mut pg_sys::Query,
+    keys: FieldSet,
+    fields: &[*mut pg_sys::Node],
+    filters_rows: bool,
+) -> *mut pg_sys::SubLink {
+    // The key domain is a subquery of the keys CTE of the IN subquery.
+    pg_sys::IncrementVarSublevelsUp(key_domain.cast(), 3, 1);
+
+    let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
+    let allowed_sublink_query = format!(
+        "select ({key_params}) in (\
+           with keys({key_columns}) as (\
+             select distinct {key_columns} from (select {placeholders}) key_domain{not_null}) \
+           {allowed_query})",
+        key_params = key_list(&|i| format!("${param} collate \"C\"", param = i + 1)),
+        key_columns = key_list(&|i| format!("k{i}")),
+        placeholders = key_list(&|i| format!("null::text collate \"C\" as k{i}")),
+        // A NULL key allowed would make IN NULL for the keys that are not.
+        not_null = if filters_rows {
+            String::new()
+        } else {
+            format!(
+                " where {not_null}",
+                not_null = keys
+                    .iter()
+                    .map(|i| format!("k{i} is not null"))
+                    .join(" and ")
+            )
+        },
+    );
+    let types = vec![pg_sys::TEXTOID; fields.len()];
+    let allowed = inline_expr(&allowed_sublink_query, &types, fields).cast::<pg_sys::SubLink>();
+    let keys_cte = PgList::<pg_sys::CommonTableExpr>::from_pg(
+        (*(*allowed).subselect.cast::<pg_sys::Query>()).cteList,
+    )
+    .get_ptr(0)
+    .expect("the keys CTE");
+    let placeholder = PgList::<pg_sys::RangeTblEntry>::from_pg(
+        (*(*keys_cte).ctequery.cast::<pg_sys::Query>()).rtable,
+    )
+    .get_ptr(0)
+    .expect("the key domain");
+    (*placeholder).subquery = key_domain;
+    allowed
+}
+
+/// Whether `query` only reads. A statement that locks rows decides a row again by the values
+/// another transaction gave it, with the rows it was first joined with.
+pub(super) unsafe fn reads_only(query: *mut pg_sys::Query) -> bool {
+    (*query).commandType == pg_sys::CmdType::CMD_SELECT
+        && (*query).rowMarks.is_null()
+        && (*query).setOperations.is_null()
+        && !(*query).hasModifyingCTE
+}
+
 /// `SELECT key_fields FROM ..`: a query returning the key of every row of `query` that a call
 /// at `site` with `key_fields` is decided for, and maybe of others. None if no query can tell
 /// them from what `query` reads.
@@ -326,12 +393,8 @@ unsafe fn key_domain(
     query: *mut pg_sys::Query,
     key_fields: &[*mut pg_sys::Node],
     site: Site,
+    enclosing_reads: usize,
 ) -> Option<*mut pg_sys::Query> {
-    // A data-modifying statement may decide a row by the values another transaction gave it.
-    let reads_only = (*query).commandType == pg_sys::CmdType::CMD_SELECT
-        && (*query).rowMarks.is_null()
-        && (*query).setOperations.is_null()
-        && !(*query).hasModifyingCTE;
     let of_rows = |&field: &*mut pg_sys::Node| {
         !pg_sys::contain_agg_clause(field)
             && !pg_sys::contain_window_function(field)
@@ -339,7 +402,7 @@ unsafe fn key_domain(
             && !pg_sys::checkExprHasSubLink(field)
             && !reads_group_rte(query, field)
     };
-    if key_fields.is_empty() || !reads_only || !key_fields.iter().all(of_rows) {
+    if !key_fields.iter().all(of_rows) {
         return None;
     }
     let domain = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
@@ -442,7 +505,7 @@ unsafe fn key_domain(
         return None;
     }
     // Its own calls are rewritten, not those of the key fields, which are this call's.
-    super::rewrite_query(domain);
+    super::rewrite_query(domain, enclosing_reads);
     (*domain).targetList =
         key_fields
             .into_iter()

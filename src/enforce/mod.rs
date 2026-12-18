@@ -119,7 +119,7 @@ unsafe extern "C-unwind" fn planner_hook(
         None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
     };
     wrappers::inline_calls(parse);
-    if rewrite_query(parse) && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
+    if rewrite_query(parse, 0) && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
         let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
         debug1!(
             "{EXTSCHEMA} rewrote the query as:\n{sql}",
@@ -168,6 +168,9 @@ unsafe fn enforce_oid() -> Oid {
 struct Rewrite {
     /// The query as written, which key domains are taken from.
     as_written: *mut pg_sys::Query,
+    /// How many of the queries enclosing its subqueries, from the query itself, only read (see
+    /// `inline::reads_only`).
+    reading_levels: usize,
     /// The calls in the query's FROM: in a join condition or a security qual.
     calls_in_from: Vec<*mut pg_sys::Node>,
     /// The calls that filter rows, for which NULL is false: the top-level quals of the WHERE, a
@@ -180,8 +183,9 @@ struct Rewrite {
 }
 
 /// Rewrites `query` and its subqueries: each call becomes its check (see `inline::check`).
+/// `enclosing_reads` is how many of the queries enclosing it, from the nearest, only read.
 /// Returns whether a call was replaced.
-unsafe fn rewrite_query(query: *mut pg_sys::Query) -> bool {
+unsafe fn rewrite_query(query: *mut pg_sys::Query, enclosing_reads: usize) -> bool {
     if !any_node(query.cast(), |node| is_enforce(node)) {
         return false;
     }
@@ -225,6 +229,11 @@ unsafe fn rewrite_query(query: *mut pg_sys::Query) -> bool {
     }
     let mut rewrite = Rewrite {
         as_written: pg_sys::copyObjectImpl(query.cast()).cast(),
+        reading_levels: if inline::reads_only(query) {
+            enclosing_reads + 1
+        } else {
+            0
+        },
         calls_in_from,
         filtering_calls,
         calls: false,
@@ -253,7 +262,7 @@ unsafe extern "C-unwind" fn mutate(
     let rewrite = &mut *context.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
-            rewrite.calls |= rewrite_query(node.cast());
+            rewrite.calls |= rewrite_query(node.cast(), rewrite.reading_levels);
             Some(node)
         }
         NodeTag::T_FuncExpr if is_enforce(node) => {
@@ -263,7 +272,15 @@ unsafe extern "C-unwind" fn mutate(
                 Site::JoinedRows
             };
             let filters_rows = rewrite.filtering_calls.contains(&node);
-            inline::check(node.cast(), rewrite.as_written, site, filters_rows).inspect(|_| {
+            let enclosing_reads = rewrite.reading_levels.saturating_sub(1);
+            inline::check(
+                node.cast(),
+                rewrite.as_written,
+                site,
+                filters_rows,
+                enclosing_reads,
+            )
+            .inspect(|_| {
                 rewrite.sublinks = true;
                 rewrite.calls = true;
             })

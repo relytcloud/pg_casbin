@@ -262,6 +262,168 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         assert_eq!(texts(&queries("bob", "'pf'")[0]).len(), 26);
     }
 
+    /// Where the matcher equates the key with rule columns or closure members, the allowed keys
+    /// are read from the rules alone, for any expression of the rows.
+    #[pg_test]
+    fn enforce_reads_keys_from_the_rules() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && (r.obj == p.obj || g2(r.obj, p.obj))
+";
+        let policy = "p, reader, folder:1, read, allow, 5\np, reader, doc:7, read, allow, 5\n\
+             p, reader, doc:8, read, deny, 1\np, bob, doc:11, read, deny, 1\n\
+             p, bob, folder:2, read, deny, 2\np, bob, doc:13, read, allow, 1\n\
+             p, owner, folder:2, read, allow, 9\np, owner, folder:3, read, allow, 9\n\
+             g, alice, reader\ng, bob, owner\ng, bob, reader";
+        let effects = [
+            ("kl_allow", "some(where (p.eft == allow))"),
+            (
+                "kl_deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+            ("kl_priority", "priority(p.eft) || deny"),
+        ];
+        Spi::run(
+            "create table kl_docs as
+               select g as id, case when g % 9 > 0 then 'doc:' || g end as key, g * 7 % 11 as rank
+               from generate_series(1, 60) g;
+             analyze kl_docs;",
+        )
+        .unwrap();
+        for (model, effect) in effects {
+            setup(
+                model,
+                &CONF.replace("some(where (p.eft == allow))", effect),
+                policy,
+            );
+            Spi::run(&format!(
+                "insert into pgcasbin.rule_{model}__g2 (member, role)
+                   select 'doc:' || id, 'folder:' || id % 4 from kl_docs"
+            ))
+            .unwrap();
+        }
+        let queries = |user: &str, model: &str| {
+            let check =
+                |key: &str| format!("pgcasbin.enforce(array['{user}', {key}, 'read'], {model})");
+            let row_check = check("d.key");
+            [
+                format!("select d.id::text from kl_docs d where {row_check} order by d.id"),
+                format!("select d.id::text from kl_docs d where not {row_check} order by d.id"),
+                format!("select d.id || ':' || {row_check} from kl_docs d order by d.id"),
+                format!(
+                    "select d.id::text from kl_docs d where {row_check} \
+                     order by d.rank desc, d.id limit 5"
+                ),
+                format!(
+                    "select d.id::text from kl_docs d where d.rank > 3 or {row_check} order by d.id"
+                ),
+                // Keys that the query's own rows do not have: of an aggregate and of a subquery.
+                format!(
+                    "select d.rank::text from kl_docs d group by d.rank having {aggregate_check} \
+                     order by d.rank",
+                    aggregate_check = check("min(d.key)")
+                ),
+                format!(
+                    "select d.id::text from kl_docs d where {subquery_check} order by d.id",
+                    subquery_check =
+                        check("(select max(o.key) from kl_docs o where o.rank = d.rank)")
+                ),
+                // Keys of an enclosing query, with a key of the subquery and alone.
+                format!(
+                    "select d.id::text from kl_docs d where exists (\
+                       select from unnest(array['nobody', '{user}']) s \
+                       where pgcasbin.enforce(array[s, d.key, 'read'], {model})) order by d.id"
+                ),
+                format!(
+                    "select d.id::text from kl_docs d where (select {row_check}) order by d.id"
+                ),
+                format!(
+                    "select d.id::text from kl_docs d where {row_check} order by d.id for update"
+                ),
+                format!(
+                    "with updated as (update kl_docs d set rank = d.rank where {row_check} \
+                       returning d.id) select id::text from updated order by id"
+                ),
+            ]
+        };
+        for (model, _) in effects {
+            let inlined = format!("'{model}'");
+            let called = format!("'{model}' || ''");
+            for user in ["alice", "bob", "carol"] {
+                for (query, called) in queries(user, &inlined).iter().zip(queries(user, &called)) {
+                    assert_eq!(texts(query), texts(&called), "{user}: {query}");
+                }
+            }
+            let query = &queries("bob", &inlined)[0];
+            assert!(!texts(query).is_empty(), "{query}");
+            // The rows are read once: there is no key domain.
+            let plan = texts(&format!("explain (costs off) {query}")).join("\n");
+            assert_eq!(plan.matches("kl_docs").count(), 1, "{plan}");
+            assert!(plan.contains("Join") && !plan.contains("SubPlan"), "{plan}");
+            // With a key of an enclosing query the allowed keys are still read once: hashed.
+            let query = &queries("bob", &inlined)[7];
+            let plan = texts(&format!("explain (costs off) {query}")).join("\n");
+            assert!(
+                !plan.contains("pgcasbin.enforce") && !plan.contains("(SubPlan"),
+                "{plan}"
+            );
+        }
+
+        // The subject's roles in the rule's domain, and objects in the folders of a leafy
+        // role definition.
+        const DOMAINS: &str = "
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act, eft
+[role_definition]
+g = _, _, _
+g2 = _, _
+#[pg_casbin.hints] leafy
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub, p.dom) && r.dom == p.dom && (r.obj == p.obj || g2(r.obj, p.obj)) && r.act == p.act
+";
+        setup(
+            "kl_dom",
+            DOMAINS,
+            "p, reader, d1, folder:1, read, allow\np, reader, d1, doc:5, read, deny\n\
+             p, alice, d1, doc:6, read, allow\np, reader, d2, folder:2, read, allow\n\
+             p, root, d1, area, read, allow\n\
+             g, alice, reader, d1\ng, bob, reader, d2\ng, bob, root, d1\n\
+             g2, folder:0, area\ng2, folder:3, area",
+        );
+        Spi::run(
+            "insert into pgcasbin.rule_kl_dom__g2 (member, role)
+               select 'doc:' || id, 'folder:' || id % 4 from kl_docs",
+        )
+        .unwrap();
+        let counts = |model: &str| {
+            texts(&format!(
+                "select u || d || ':' || (\
+                   select count(*) from kl_docs k \
+                   where pgcasbin.enforce(array[u, d, k.key, 'read'], {model})) || ':' || (\
+                   select count(*) from kl_docs k \
+                   where pgcasbin.enforce(\
+                     array[u, 'd' || 1 + k.id % 2, k.key, 'read'], {model})) \
+                 from (values ('alice'), ('bob'), ('carol')) users(u), \
+                   (values ('d1'), ('d2')) domains(d) order by 1"
+            ))
+        };
+        assert_eq!(counts("'kl_dom'"), counts("'kl_dom' || ''"));
+        assert_eq!(counts("'kl_dom'")[0], "aliced1:13:1");
+    }
+
     /// Decided by joins for the distinct keys of all its rows, a query returns the rows the
     /// function call allows: through every arm of the matcher, by priority, for NULL keys and
     /// without rules.

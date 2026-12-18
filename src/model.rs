@@ -7,7 +7,7 @@ mod cache;
 mod directives;
 mod lifecycle;
 
-use crate::matcher::{self, FieldSet, Unescape};
+use crate::matcher::{self, AllowedQuery, FieldSet, Unescape};
 pub use cache::{model_relid_and_owner, register_relcache_callback};
 use casbin::Model as _;
 use directives::{Directive, Directives, parse_directives};
@@ -403,7 +403,7 @@ pub struct Matcher {
     decision_queries: Memo<(Effect, Option<Key<'p'>>), Rc<str>>,
     /// [`Model::compile_allowed_query`] by effect, the policy definition whose rules it reads and
     /// the key fields, compiled on first use; the planner hook inlines them.
-    allowed_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), Rc<str>>,
+    allowed_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), AllowedQuery>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -630,15 +630,11 @@ impl Model {
         effect: Effect,
         rules: Option<Key<'p'>>,
         keys: FieldSet,
-    ) -> Result<Rc<str>, Error> {
+    ) -> Result<AllowedQuery, Error> {
         matcher.allowed_queries.get_or_try_insert_with(
             (effect, rules, keys),
             |_| false,
-            || {
-                Ok(self
-                    .compile_allowed_query(matcher, effect, rules, keys)?
-                    .into())
-            },
+            || Ok(self.compile_allowed_query(matcher, effect, rules, keys)?),
         )
     }
 
@@ -738,7 +734,7 @@ impl Model {
     }
 
     /// The allowed query of `enforce_context` for key fields `keys`.
-    pub fn allowed_query(&self, enforce_context: Context, keys: FieldSet) -> Rc<str> {
+    pub fn allowed_query(&self, enforce_context: Context, keys: FieldSet) -> AllowedQuery {
         let m = &self.matchers[enforce_context.m];
         self.compiled_allowed_query(
             m,
