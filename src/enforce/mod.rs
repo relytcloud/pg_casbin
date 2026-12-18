@@ -15,10 +15,10 @@ use crate::EXTSCHEMA;
 use crate::model::{Context, Model, Prepared};
 use crate::pg::{any_node, is_node};
 use inline::Site;
-use pgrx::PgList;
 use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
+use pgrx::{PgBox, PgList};
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
@@ -119,7 +119,9 @@ unsafe extern "C-unwind" fn planner_hook(
         None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
     };
     wrappers::inline_calls(parse);
-    if rewrite_query(parse, 0) && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
+    if rewrite_query(parse, 0, false)
+        && pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int)
+    {
         let sql = CStr::from_ptr(pg_sys::pg_get_querydef(parse, true));
         debug1!(
             "{EXTSCHEMA} rewrote the query as:\n{sql}",
@@ -178,6 +180,12 @@ struct Rewrite {
     filtering_calls: Vec<*mut pg_sys::Node>,
     /// Whether a call was replaced.
     calls: bool,
+    /// The subqueries of EXISTS and IN, which are true for a row however often it repeats.
+    existence_tests: Vec<*mut pg_sys::Node>,
+    /// The quals of the WHERE, if the query's rows may repeat (see `inline::rows_may_repeat`).
+    where_quals: Vec<*mut pg_sys::Node>,
+    /// The allowed keys that checks join with the query's rows, to add to its FROM.
+    allowed_from_items: Vec<*mut pg_sys::RangeTblEntry>,
     /// The checks that replaced calls of this query level.
     checks: Vec<*mut pg_sys::Node>,
     /// Set when subqueries were inserted into this query level.
@@ -185,9 +193,14 @@ struct Rewrite {
 }
 
 /// Rewrites `query` and its subqueries: each call becomes its check (see `inline::check`).
-/// `enclosing_reads` is how many of the queries enclosing it, from the nearest, only read.
+/// `enclosing_reads` is how many of the queries enclosing it, from the nearest, only read, and
+/// `existence_test` whether it is the subquery of an EXISTS or IN.
 /// Returns whether a call was replaced.
-unsafe fn rewrite_query(query: *mut pg_sys::Query, enclosing_reads: usize) -> bool {
+unsafe fn rewrite_query(
+    query: *mut pg_sys::Query,
+    enclosing_reads: usize,
+    existence_test: bool,
+) -> bool {
     if !any_node(query.cast(), |node| is_enforce(node)) {
         return false;
     }
@@ -239,6 +252,14 @@ unsafe fn rewrite_query(query: *mut pg_sys::Query, enclosing_reads: usize) -> bo
         calls_in_from,
         filtering_calls,
         calls: false,
+        existence_tests: vec![],
+        where_quals: match (*query).jointree.as_ref() {
+            Some(jointree) if existence_test && inline::rows_may_repeat(query) => {
+                inline::conjuncts(jointree.quals, &[])
+            }
+            _ => vec![],
+        },
+        allowed_from_items: vec![],
         checks: vec![],
         sublinks: false,
     };
@@ -250,6 +271,13 @@ unsafe fn rewrite_query(query: *mut pg_sys::Query, enclosing_reads: usize) -> bo
     );
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
+    }
+    for from_item in rewrite.allowed_from_items {
+        (*query).rtable = pg_sys::lappend((*query).rtable, from_item.cast());
+        let mut table = PgBox::<pg_sys::RangeTblRef>::alloc_node(NodeTag::T_RangeTblRef);
+        table.rtindex = pg_sys::list_length((*query).rtable);
+        let from_list = &raw mut (*(*query).jointree).fromlist;
+        *from_list = pg_sys::lappend(*from_list, table.into_pg().cast());
     }
     rewrite.calls
 }
@@ -265,8 +293,19 @@ unsafe extern "C-unwind" fn mutate(
     let rewrite = &mut *context.cast::<Rewrite>();
     let new = match n.type_ {
         NodeTag::T_Query => {
-            rewrite.calls |= rewrite_query(node.cast(), rewrite.reading_levels);
+            let existence_test = rewrite.existence_tests.contains(&node);
+            rewrite.calls |= rewrite_query(node.cast(), rewrite.reading_levels, existence_test);
             Some(node)
+        }
+        NodeTag::T_SubLink => {
+            let sublink = node.cast::<pg_sys::SubLink>();
+            if matches!(
+                (*sublink).subLinkType,
+                pg_sys::SubLinkType::EXISTS_SUBLINK | pg_sys::SubLinkType::ANY_SUBLINK
+            ) {
+                rewrite.existence_tests.push((*sublink).subselect);
+            }
+            None
         }
         NodeTag::T_FuncExpr if is_enforce(node) => {
             let site = if rewrite.calls_in_from.contains(&node) {
@@ -276,12 +315,17 @@ unsafe extern "C-unwind" fn mutate(
             };
             let filters_rows = rewrite.filtering_calls.contains(&node);
             let enclosing_reads = rewrite.reading_levels.saturating_sub(1);
+            let allowed_from_items = rewrite
+                .where_quals
+                .contains(&node)
+                .then_some(&mut rewrite.allowed_from_items);
             inline::check(
                 node.cast(),
                 rewrite.as_written,
                 site,
                 filters_rows,
                 enclosing_reads,
+                allowed_from_items,
             )
             .inspect(|&check| {
                 rewrite.sublinks = true;

@@ -1015,6 +1015,123 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         );
     }
 
+    /// A call in the subquery of EXISTS or IN, with a key the enclosing query takes part in,
+    /// decides as the function does: joined with the allowed keys where the subquery's rows may
+    /// repeat, and not where it counts or limits them.
+    #[pg_test]
+    fn enforce_in_an_existence_test_joins_the_allowed_keys() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+";
+        let policy = "p, alice, doc1, read, allow\np, editor, doc2, read, allow\n\
+             p, editor, doc3, read, allow\np, alice, doc3, read, deny\n\
+             p, bob, doc3, read, allow\np, bob, doc4, write, allow\n\
+             p, alice, , read, allow\np, , doc5, read, allow\n\
+             g, alice, editor\ng, carol, editor";
+        let models = [
+            ("in_allow", "some(where (p.eft == allow))"),
+            (
+                "in_deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+            ("in_no_deny", "!some(where (p.eft == deny))"),
+        ];
+        Spi::run(
+            "create table in_docs (key text);
+             insert into in_docs values ('doc1'), ('doc2'), ('doc3'), ('doc4'), ('doc5'), ('doc9'),
+               (''), (null);
+             create table in_subjects (sub text, team text);
+             insert into in_subjects values ('alice', 'a'), ('alice', 'a'), ('bob', 'b'),
+               ('carol', 'b'), ('nobody', 'a'), ('', 'a'), (null, 'b');",
+        )
+        .unwrap();
+        let tests = |model: &str| {
+            let call = |user: &str, act: &str| {
+                format!("pgcasbin.enforce(array[{user}, d.key, {act}], {model})")
+            };
+            let read = call("s.sub", "'read'");
+            [
+                format!("exists (select from in_subjects s where {read})"),
+                format!("not exists (select from in_subjects s where s.team = 'b' and {read})"),
+                format!("d.key in (select d.key from in_subjects s where {read})"),
+                format!("'a' not in (select s.team from in_subjects s where {read})"),
+                format!(
+                    "exists (select from in_subjects s, (values ('read'), ('write'), (null)) a(act) \
+                     where {any_act} and s.team = 'b')",
+                    any_act = call("s.sub", "a.act")
+                ),
+                format!(
+                    "exists (select from (values ('read'), ('write')) a(act) where exists \
+                     (select from in_subjects s where {any_act}))",
+                    any_act = call("s.sub", "a.act")
+                ),
+                format!(
+                    "exists (select from in_subjects s where {read} and {of_user})",
+                    of_user = call("(select 'bob')", "'read'")
+                ),
+                format!("exists (select from in_subjects s where {read} or s.team = 'c')"),
+                format!("exists (select from in_subjects s where {read} limit 1)"),
+                format!("exists (select from in_subjects s where {read} offset 1)"),
+                format!("exists (select from in_subjects s where {read} having count(*) = 2)"),
+                format!("2 in (select count(*) from in_subjects s where {read})"),
+                format!("2 in (select row_number() over () from in_subjects s where {read})"),
+                format!("(select count(*) from in_subjects s where {read}) = 2"),
+            ]
+        };
+        let decisions = |test: &str| {
+            texts(&format!(
+                "select concat_ws(':', coalesce(d.key, 'NULL'), coalesce(({test})::text, 'NULL')) \
+                 from in_docs d order by 1"
+            ))
+        };
+        for (model, effect) in models {
+            setup(model, &CONF.replace("{effect}", effect), "");
+            for loaded in [false, true] {
+                if loaded {
+                    load(model, policy);
+                }
+                for (inlined, forced) in tests(&format!("'{model}'"))
+                    .iter()
+                    .zip(tests(&format!("'{model}' || ''")))
+                {
+                    assert_eq!(decisions(inlined), decisions(&forced), "{inlined}");
+                }
+            }
+        }
+        assert_eq!(
+            decisions(&tests("'in_deny'")[0]),
+            [
+                ":true",
+                "NULL:false",
+                "doc1:true",
+                "doc2:true",
+                "doc3:true",
+                "doc4:false",
+                "doc5:true",
+                "doc9:false"
+            ]
+        );
+        let plan = |test: &str| {
+            texts(&format!(
+                "explain (costs off) select d.key from in_docs d where {test}"
+            ))
+            .join("\n")
+        };
+        let joined = plan(&tests("'in_allow'")[0]);
+        assert!(!joined.contains("SubPlan"), "{joined}");
+        let counted = plan(&tests("'in_allow'")[10]);
+        assert!(counted.contains("SubPlan"), "{counted}");
+    }
+
     /// A domain no rule names matches none, also when a role call reads it: domains are decided
     /// as the function call decides them.
     #[pg_test]

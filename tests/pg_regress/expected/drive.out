@@ -116,36 +116,39 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM inode i
   WHERE parent = 'homes'::text AND (EXISTS ( SELECT 1
-           FROM unnest(ARRAY['u1'::text, 'tenant'::text]) s(s)
-          WHERE ((s.s COLLATE "default", i.id COLLATE "default") IN ( SELECT p.sub AS k0,
+           FROM unnest(ARRAY['u1'::text, 'tenant'::text]) s(s),
+            ( SELECT p.sub AS k0,
                     c1.member AS k2
                    FROM pgcasbin.rule_drive__p p
                      JOIN pgcasbin._role_closure_drive__g c2 ON c2.member = p.act AND c2.role = 'read'::text
                      JOIN pgcasbin._role_closure_drive__g2 c1 ON c1.role = p.obj
-                  WHERE 'd'::text = p.dom AND (p.exp = ''::text OR ('2026-06-01T00:00:00Z'::text COLLATE "C") < p.exp)))))
+                  WHERE 'd'::text = p.dom AND (p.exp = ''::text OR ('2026-06-01T00:00:00Z'::text COLLATE "C") < p.exp)) allowed
+          WHERE (s.s COLLATE "default") = allowed.k0 AND (i.id COLLATE "default") = allowed.k2))
   ORDER BY id
  LIMIT 100
-                                                                QUERY PLAN                                                                
-------------------------------------------------------------------------------------------------------------------------------------------
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
  Limit
-   ->  Nested Loop Semi Join
-         Join Filter: (ANY ((s.s = (hashed SubPlan 1).col1) AND (i.id = (hashed SubPlan 1).col2)))
-         ->  Index Scan using inode_pkey on inode i
-               Filter: (parent = 'homes'::text)
-         ->  Function Scan on unnest s
-         SubPlan 1
-           ->  Hash Join
-                 Hash Cond: (p.act = c2.member)
-                 ->  Hash Join
-                       Hash Cond: (c1.role = p.obj)
-                       ->  Seq Scan on _role_closure_drive__g2 c1
-                       ->  Hash
-                             ->  Seq Scan on rule_drive__p p
-                                   Filter: (('d'::text = dom) AND ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp)))
-                 ->  Hash
-                       ->  Seq Scan on _role_closure_drive__g c2
-                             Filter: (role = 'read'::text)
-(18 rows)
+   ->  Sort
+         Sort Key: i.id
+         ->  Nested Loop
+               ->  HashAggregate
+                     Group Key: c1.member
+                     ->  Nested Loop
+                           ->  Nested Loop
+                                 ->  Nested Loop
+                                       ->  Function Scan on unnest s
+                                       ->  Index Scan using rule_drive__p_casbin1 on rule_drive__p p
+                                             Index Cond: ((dom = 'd'::text) AND (sub = s.s))
+                                             Filter: ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp))
+                                 ->  Index Only Scan using _role_closure_drive__g2_casbin1 on _role_closure_drive__g2 c1
+                                       Index Cond: (role = p.obj)
+                           ->  Index Only Scan using _role_closure_drive__g_casbin1 on _role_closure_drive__g c2
+                                 Index Cond: ((role = 'read'::text) AND (member = p.act))
+               ->  Index Scan using inode_pkey on inode i
+                     Index Cond: (id = c1.member)
+                     Filter: (parent = 'homes'::text)
+(20 rows)
 
 reset client_min_messages;
 select i.id from inode i

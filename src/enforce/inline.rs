@@ -222,12 +222,22 @@ pub(super) enum Site {
 /// An allowed query that takes the keys from the rules reads no key domain: the join with the
 /// rows binds them. Its key then includes the fields that read columns of the
 /// `enclosing_reads` nearest enclosing queries, which all only read.
+///
+/// With `allowed_from_items`, the query's rows may repeat and the call is a qual of its WHERE.
+/// A key read from the rules that an enclosing query takes part in then joins the rows as a
+/// FROM item, pushed to `allowed_from_items`, as IN cannot become a join once the planner pulls
+/// the query up:
+///
+/// ```sql
+/// FROM .., (<allowed query>) allowed WHERE key = allowed.key
+/// ```
 pub(super) unsafe fn check(
     call: *mut pg_sys::FuncExpr,
     query: *mut pg_sys::Query,
     site: Site,
     filters_rows: bool,
     enclosing_reads: usize,
+    allowed_from_items: Option<&mut Vec<*mut pg_sys::RangeTblEntry>>,
 ) -> Option<*mut pg_sys::Node> {
     // A call reading no column decides once per statement, which the function does with the plan
     // it keeps.
@@ -290,7 +300,10 @@ pub(super) unsafe fn check(
     let key_fields = keys.iter().map(|i| fields[i]).collect_vec();
     let types = vec![pg_sys::TEXTOID; fields.len()];
     let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
-    let allowed = if allowed_query.reads_keys {
+    let reads_enclosing = |&field: &*mut pg_sys::Node| {
+        (1..=enclosing_reads).any(|level| pg_sys::contain_vars_of_level(field, level as c_int))
+    };
+    let allowed: *mut pg_sys::Node = if allowed_query.reads_keys {
         allowed_among_key_domain(
             &allowed_query.sql,
             key_domain(query, &key_fields, site, enclosing_reads)?,
@@ -298,6 +311,7 @@ pub(super) unsafe fn check(
             &fields,
             filters_rows,
         )
+        .cast()
     } else {
         if key_fields
             .iter()
@@ -306,12 +320,35 @@ pub(super) unsafe fn check(
             return None;
         }
         // The rule columns are of the default collation, as the indexes on them are.
-        let allowed_sublink_query = format!(
-            "select ({key_params}) in ({allowed_query})",
-            key_params = key_list(&|i| format!("${param} collate \"default\"", param = i + 1)),
-            allowed_query = allowed_query.sql,
-        );
-        inline_expr(&allowed_sublink_query, &types, &fields).cast::<pg_sys::SubLink>()
+        if let Some(from_items) =
+            allowed_from_items.filter(|_| key_fields.iter().any(reads_enclosing))
+        {
+            let varno = pg_sys::list_length((*query).rtable) + from_items.len() as c_int + 1;
+            let allowed_join_query = format!(
+                "select from ({allowed_query}) allowed where {key_quals}",
+                allowed_query = allowed_query.sql,
+                key_quals = keys
+                    .iter()
+                    .map(|i| format!("${param} collate \"default\" = allowed.k{i}", param = i + 1))
+                    .join(" and "),
+            );
+            let allowed_join = parse_query(&allowed_join_query, &types);
+            let from_item = PgList::<pg_sys::RangeTblEntry>::from_pg((*allowed_join).rtable)
+                .get_ptr(0)
+                .expect("the allowed keys");
+            (*from_item).subquery = inline_node((*from_item).subquery.cast(), &fields).cast();
+            from_items.push(from_item);
+            let key_quals = (*(*allowed_join).jointree).quals;
+            pg_sys::ChangeVarNodes(key_quals, 1, varno, 0);
+            inline_node(key_quals, &fields)
+        } else {
+            let allowed_sublink_query = format!(
+                "select ({key_params}) in ({allowed_query})",
+                key_params = key_list(&|i| format!("${param} collate \"default\"", param = i + 1)),
+                allowed_query = allowed_query.sql,
+            );
+            inline_expr(&allowed_sublink_query, &types, &fields)
+        }
     };
 
     // enforce() is false when a request field is NULL, where IN is NULL for a key field.
@@ -328,7 +365,7 @@ pub(super) unsafe fn check(
             test.location = -1;
             test.into_pg().cast()
         });
-    Some(make_and(not_null.chain([allowed.cast()])))
+    Some(make_and(not_null.chain([allowed])))
 }
 
 /// `key IN (WITH keys AS (SELECT DISTINCT key FROM <key_domain>), <allowed_query>)` for the
@@ -483,6 +520,22 @@ pub(super) unsafe fn reads_only(query: *mut pg_sys::Query) -> bool {
         && !(*query).hasModifyingCTE
 }
 
+/// Whether `query` returns the same rows, each any number of times, when a row of its FROM and
+/// WHERE repeats.
+pub(super) unsafe fn rows_may_repeat(query: *mut pg_sys::Query) -> bool {
+    reads_only(query)
+        && !(*query).hasAggs
+        && !(*query).hasWindowFuncs
+        && !(*query).hasTargetSRFs
+        && (*query).groupClause.is_null()
+        && (*query).groupingSets.is_null()
+        && (*query).havingQual.is_null()
+        && (*query).distinctClause.is_null()
+        && (*query).limitOffset.is_null()
+        && (*query).limitCount.is_null()
+        && !pg_sys::contain_volatile_functions(query.cast())
+}
+
 /// `SELECT key_fields FROM ..`: a query returning the key of every row of `query` that a call
 /// at `site` with `key_fields` is decided for, and maybe of others. None if no query can tell
 /// them from what `query` reads.
@@ -602,7 +655,7 @@ unsafe fn key_domain(
         return None;
     }
     // Its own calls are rewritten, not those of the key fields, which are this call's.
-    super::rewrite_query(domain, enclosing_reads);
+    super::rewrite_query(domain, enclosing_reads, false);
     (*domain).targetList =
         key_fields
             .into_iter()
