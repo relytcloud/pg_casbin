@@ -142,7 +142,7 @@ limit 50;
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
          ->  Nested Loop Semi Join
-               Join Filter: (vec.datasource_id = p.obj)
+               Join Filter: (p.obj = vec.datasource_id)
                ->  Seq Scan on vec
                      Filter: (dataset_id = ANY ('{ds1,ds2}'::text[]))
                ->  Materialize
@@ -165,16 +165,6 @@ DEBUG:  pgcasbin rewrote the query as:
    FROM vec
   WHERE (datasource_id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_rbac__p p
-             JOIN pgcasbin._role_closure_rbac__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-          WHERE 'write'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_rbac__p))) p
              JOIN pgcasbin._role_closure_rbac__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
           WHERE 'write'::text = p.act)) AND (dataset_id = ANY (ARRAY['ds1'::text, 'ds2'::text]))
   ORDER BY (abs(v - 0.15::double precision))

@@ -1,6 +1,6 @@
--- Plans for inlined enforce(): the rows join the documents allowed among theirs. The user's roles
--- come from the role closure (index on member), once per query as an array, and their rules from
--- one index scan over that array (one index led by each rule column bound to a request field).
+-- Plans for inlined enforce(): the rows join the documents the rules allow. The user's roles come
+-- from the role closure, and their rules from the rule table joined with it (one index led by
+-- each rule column bound to a request field).
 set max_parallel_workers_per_gather = 0;
 select pgcasbin.create_model($$
 [request_definition]
@@ -43,29 +43,20 @@ DEBUG:  pgcasbin rewrote the query as:
   WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-          WHERE 'read'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
- Hash Semi Join
-   Hash Cond: (d.id = p.obj)
-   ->  Seq Scan on docs d
-   ->  Hash
+ Nested Loop
+   ->  HashAggregate
+         Group Key: p.obj
          ->  Nested Loop
                ->  Seq Scan on _role_closure_card__g c1
                      Filter: (member = 'alice'::text)
                ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
                      Index Cond: ((act = 'read'::text) AND (sub = c1.role))
-(9 rows)
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = p.obj)
+(10 rows)
 
 reset client_min_messages;
 set client_min_messages = debug1;
@@ -76,29 +67,20 @@ DEBUG:  pgcasbin rewrote the query as:
   WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
-          WHERE 'read'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
- Hash Semi Join
-   Hash Cond: (d.id = p.obj)
-   ->  Seq Scan on docs d
-   ->  Hash
+ Nested Loop
+   ->  HashAggregate
+         Group Key: p.obj
          ->  Nested Loop
                ->  Seq Scan on _role_closure_card__g c1
                      Filter: (member = 'bob'::text)
                ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
                      Index Cond: ((act = 'read'::text) AND (sub = c1.role))
-(9 rows)
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = p.obj)
+(10 rows)
 
 reset client_min_messages;
 -- So do carol's one role (50 documents) and dave's 200 (10000).
@@ -109,16 +91,6 @@ DEBUG:  pgcasbin rewrote the query as:
    FROM docs d
   WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'carol'::text AND c1.role = p.sub
-          WHERE 'write'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'carol'::text AND c1.role = p.sub
           WHERE 'write'::text = p.act))
                                    QUERY PLAN                                   
@@ -144,33 +116,21 @@ DEBUG:  pgcasbin rewrote the query as:
   WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'dave'::text AND c1.role = p.sub
-          WHERE 'write'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'dave'::text AND c1.role = p.sub
           WHERE 'write'::text = p.act))
-                             QUERY PLAN                             
---------------------------------------------------------------------
- Hash Join
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Hash Semi Join
    Hash Cond: (d.id = p.obj)
    ->  Seq Scan on docs d
    ->  Hash
-         ->  HashAggregate
-               Group Key: p.obj
-               ->  Hash Join
-                     Hash Cond: (p.sub = c1.role)
-                     ->  Seq Scan on rule_card__p p
-                           Filter: ('write'::text = act)
-                     ->  Hash
-                           ->  Seq Scan on _role_closure_card__g c1
-                                 Filter: (member = 'dave'::text)
-(13 rows)
+         ->  Hash Join
+               Hash Cond: (p.sub = c1.role)
+               ->  Seq Scan on rule_card__p p
+                     Filter: ('write'::text = act)
+               ->  Hash
+                     ->  Seq Scan on _role_closure_card__g c1
+                           Filter: (member = 'dave'::text)
+(11 rows)
 
 reset client_min_messages;
 -- A named model argument is inlined like a positional one.
@@ -182,29 +142,20 @@ DEBUG:  pgcasbin rewrote the query as:
   WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-          WHERE 'read'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
- Hash Semi Join
-   Hash Cond: (d.id = p.obj)
-   ->  Seq Scan on docs d
-   ->  Hash
+ Nested Loop
+   ->  HashAggregate
+         Group Key: p.obj
          ->  Nested Loop
                ->  Seq Scan on _role_closure_card__g c1
                      Filter: (member = 'alice'::text)
                ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
                      Index Cond: ((act = 'read'::text) AND (sub = c1.role))
-(9 rows)
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = p.obj)
+(10 rows)
 
 reset client_min_messages;
 -- A prepared statement plans per user the same way.
@@ -217,29 +168,20 @@ DEBUG:  pgcasbin rewrote the query as:
   WHERE $1 IS NOT NULL AND (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = $1 AND c1.role = p.sub
-          WHERE 'read'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = $1 AND c1.role = p.sub
           WHERE 'read'::text = p.act))
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
- Hash Semi Join
-   Hash Cond: (d.id = p.obj)
-   ->  Seq Scan on docs d
-   ->  Hash
+ Nested Loop
+   ->  HashAggregate
+         Group Key: p.obj
          ->  Nested Loop
                ->  Seq Scan on _role_closure_card__g c1
                      Filter: (member = 'alice'::text)
                ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
                      Index Cond: ((act = 'read'::text) AND (sub = c1.role))
-(9 rows)
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = p.obj)
+(10 rows)
 
 reset client_min_messages;
 set client_min_messages = debug1;
@@ -250,29 +192,20 @@ DEBUG:  pgcasbin rewrote the query as:
   WHERE $1 IS NOT NULL AND (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = $1 AND c1.role = p.sub
-          WHERE 'read'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = $1 AND c1.role = p.sub
           WHERE 'read'::text = p.act))
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
- Hash Semi Join
-   Hash Cond: (d.id = p.obj)
-   ->  Seq Scan on docs d
-   ->  Hash
+ Nested Loop
+   ->  HashAggregate
+         Group Key: p.obj
          ->  Nested Loop
                ->  Seq Scan on _role_closure_card__g c1
                      Filter: (member = 'bob'::text)
                ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
                      Index Cond: ((act = 'read'::text) AND (sub = c1.role))
-(9 rows)
+   ->  Index Only Scan using docs_pkey on docs d
+         Index Cond: (id = p.obj)
+(10 rows)
 
 reset client_min_messages;
 deallocate readable;
@@ -301,16 +234,6 @@ DEBUG:  pgcasbin rewrote the query as:
    FROM numbered n
   WHERE (id::text COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
-          WHERE 'read'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
                                    QUERY PLAN                                   
@@ -376,7 +299,7 @@ select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::te
 (2 rows)
 
 drop table numbered;
--- A top-k decides the documents of its rows, then sorts the allowed ones.
+-- A top-k joins its rows with the documents allowed, then sorts them.
 set client_min_messages = debug1;
 explain (costs off)
 select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card')
@@ -387,16 +310,6 @@ DEBUG:  pgcasbin rewrote the query as:
   WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
-          WHERE 'read'::text = p.act
-        UNION ALL
-         SELECT p.obj AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_card__p))) p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
   ORDER BY (md5(id))
  LIMIT 10
@@ -405,16 +318,17 @@ DEBUG:  pgcasbin rewrote the query as:
  Limit
    ->  Sort
          Sort Key: (md5(d.id))
-         ->  Hash Semi Join
-               Hash Cond: (d.id = p.obj)
-               ->  Seq Scan on docs d
-               ->  Hash
+         ->  Nested Loop
+               ->  HashAggregate
+                     Group Key: p.obj
                      ->  Nested Loop
                            ->  Seq Scan on _role_closure_card__g c1
                                  Filter: (member = 'bob'::text)
                            ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
                                  Index Cond: ((act = 'read'::text) AND (sub = c1.role))
-(12 rows)
+               ->  Index Only Scan using docs_pkey on docs d
+                     Index Cond: (id = p.obj)
+(13 rows)
 
 reset client_min_messages;
 -- Decided by priority, a document takes the first matching rule's effect. frank may read every

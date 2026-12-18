@@ -566,6 +566,142 @@ m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
         }
     }
 
+    /// Without rules the empty rule decides, matching '' fields and what the closures link with
+    /// '': as a literal, a parameter or a key, a field is decided as the function call decides.
+    #[pg_test]
+    fn enforce_reads_the_empty_rule_where_it_may_match() {
+        const MATCHERS: [(&str, &str); 2] = [
+            (
+                "linked",
+                "g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act",
+            ),
+            (
+                "pattern",
+                "g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && (r.act == p.act || p.act == \"*\")",
+            ),
+        ];
+        const EFFECTS: [(&str, &str); 4] = [
+            ("allow", "some(where (p.eft == allow))"),
+            (
+                "deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+            ("priority", "priority(p.eft) || deny"),
+            ("override", "!some(where (p.eft == deny))"),
+        ];
+        const FIELDS: [&str; 4] = ["''", "'alice'", "'read'", "null"];
+        Spi::run(
+            "create table er_docs (key text);
+             insert into er_docs values ('doc'), ('folder'), (''), ('other'), (null);
+             create table er_requests (sub text, act text);
+             insert into er_requests select s, a
+               from unnest(array['', 'alice', 'bob', null]) s, unnest(array['', 'read', null]) a;",
+        )
+        .unwrap();
+        let models = MATCHERS
+            .iter()
+            .cartesian_product(EFFECTS)
+            .map(|((matcher_name, matcher), (effect_name, effect))| {
+                let model = format!("er_{matcher_name}_{effect_name}");
+                setup(
+                    &model,
+                    &format!(
+                        "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = {matcher}
+"
+                    ),
+                    "",
+                );
+                Spi::run(&format!(
+                    "insert into pgcasbin.rule_{model}__g (member, role) values ('alice', '');
+                     insert into pgcasbin.rule_{model}__g2 (member, role) values ('doc', '');"
+                ))
+                .unwrap();
+                model
+            })
+            .collect_vec();
+        let queries = |model: &str, sub: &str, act: &str| {
+            let check = format!("pgcasbin.enforce(array[{sub}, d.key, {act}], {model})");
+            let key = "coalesce(d.key, 'NULL')";
+            [
+                format!("select {key} from er_docs d where {check} order by 1"),
+                format!("select {key} from er_docs d where not {check} order by 1"),
+                format!("select {key} || ':' || {check} from er_docs d order by 1"),
+            ]
+        };
+        let agree = |model: &str| {
+            let (inlined, called) = (format!("'{model}'"), format!("'{model}' || ''"));
+            for (sub, act) in FIELDS.iter().cartesian_product(FIELDS) {
+                for (query, called) in queries(&inlined, sub, act)
+                    .iter()
+                    .zip(queries(&called, sub, act))
+                {
+                    assert_eq!(texts(query), texts(&called), "{query}");
+                }
+            }
+            let of_requests = |model: &str| {
+                format!(
+                    "select r.sub || '/' || r.act || '/' || d.key from er_requests r, er_docs d \
+                     where pgcasbin.enforce(array[r.sub, d.key, r.act], {model}) order by 1"
+                )
+            };
+            assert_eq!(texts(&of_requests(&inlined)), texts(&of_requests(&called)));
+            Spi::run(&format!(
+                "prepare er_keys(text, text) as select d.key from er_docs d \
+                   where pgcasbin.enforce(array[$1, d.key, $2], {inlined}) order by 1;
+                 set local plan_cache_mode = force_generic_plan;"
+            ))
+            .unwrap();
+            for (sub, act) in FIELDS.iter().cartesian_product(FIELDS) {
+                assert_eq!(
+                    texts(&format!("execute er_keys({sub}, {act})")),
+                    texts(&queries(&called, sub, act)[0]),
+                    "{model}: {sub}, {act}"
+                );
+            }
+            Spi::run("deallocate er_keys; reset plan_cache_mode;").unwrap();
+        };
+        for model in &models {
+            agree(model);
+        }
+        // alice is linked with the empty rule's subject, and doc with its object.
+        assert_eq!(
+            texts(&queries("'er_linked_allow'", "'alice'", "''")[0]),
+            ["", "doc"]
+        );
+        assert_eq!(
+            texts(&queries("'er_pattern_priority'", "''", "''")[0]),
+            [""]
+        );
+        // A literal that is not '' leaves the rule table's arm alone.
+        let plan = texts(&format!(
+            "explain (costs off) {query}",
+            query = queries("'er_linked_allow'", "'alice'", "'read'")[0]
+        ))
+        .join("\n");
+        assert!(
+            !plan.contains("Append") && !plan.contains("InitPlan"),
+            "{plan}"
+        );
+        for model in &models {
+            load(
+                model,
+                "p, , folder, , allow, 2\np, alice, folder, read, deny, 1\np, , , read, allow, 3",
+            );
+            agree(model);
+        }
+    }
+
     /// A domain no rule names matches none, also when a role call reads it: domains are decided
     /// as the function call decides them.
     #[pg_test]

@@ -122,20 +122,6 @@ DEBUG:  pgcasbin rewrote the query as:
                    FROM pgcasbin.rule_drive__p p
                      JOIN pgcasbin._role_closure_drive__g c2 ON c2.member = p.act AND c2.role = 'read'::text
                      JOIN pgcasbin._role_closure_drive__g2 c1 ON c1.role = p.obj
-                  WHERE 'd'::text = p.dom AND (p.exp = ''::text OR ('2026-06-01T00:00:00Z'::text COLLATE "C") < p.exp)
-                UNION ALL
-                 SELECT p.sub AS k0,
-                    c1.member AS k2
-                   FROM ( SELECT NULL::bigint AS id,
-                            ''::text AS sub,
-                            ''::text AS dom,
-                            ''::text AS obj,
-                            ''::text AS act,
-                            ''::text AS exp
-                          WHERE NOT (EXISTS ( SELECT 1
-                                   FROM pgcasbin.rule_drive__p))) p
-                     JOIN pgcasbin._role_closure_drive__g c2 ON c2.member = p.act AND c2.role = 'read'::text
-                     JOIN pgcasbin._role_closure_drive__g2 c1 ON c1.role = p.obj
                   WHERE 'd'::text = p.dom AND (p.exp = ''::text OR ('2026-06-01T00:00:00Z'::text COLLATE "C") < p.exp)))))
   ORDER BY id
  LIMIT 100
@@ -143,11 +129,11 @@ DEBUG:  pgcasbin rewrote the query as:
 ------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Nested Loop Semi Join
-         Join Filter: (ANY ((s.s = (hashed SubPlan 2).col1) AND (i.id = (hashed SubPlan 2).col2)))
+         Join Filter: (ANY ((s.s = (hashed SubPlan 1).col1) AND (i.id = (hashed SubPlan 1).col2)))
          ->  Index Scan using inode_pkey on inode i
                Filter: (parent = 'homes'::text)
          ->  Function Scan on unnest s
-         SubPlan 2
+         SubPlan 1
            ->  Hash Join
                  Hash Cond: (p.act = c2.member)
                  ->  Hash Join

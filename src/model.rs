@@ -402,8 +402,8 @@ pub struct Matcher {
     /// (see [`Matcher::rules`]), compiled on first use; enforce() runs them.
     decision_queries: Memo<(Effect, Option<Key<'p'>>), Rc<str>>,
     /// [`Model::compile_allowed_query`] by effect, the policy definition whose rules it reads and
-    /// the key fields, compiled on first use; the planner hook inlines them.
-    allowed_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet), AllowedQuery>,
+    /// the key and nonempty fields, compiled on first use; the planner hook inlines them.
+    allowed_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet, FieldSet), AllowedQuery>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -602,7 +602,13 @@ impl Model {
         // role calls join closures.
         for matcher in &model.matchers {
             model.compiled_decision_query(matcher, model.effects[0], matcher.p)?;
-            model.compiled_allowed_query(matcher, model.effects[0], matcher.p, FieldSet::ALL)?;
+            model.compiled_allowed_query(
+                matcher,
+                model.effects[0],
+                matcher.p,
+                FieldSet::ALL,
+                FieldSet::default(),
+            )?;
         }
         Ok(model)
     }
@@ -623,18 +629,19 @@ impl Model {
     }
 
     /// The allowed query of `matcher` with `effect` over the rules of policy definition `rules`
-    /// for key fields `keys`, compiled on first use.
+    /// for key fields `keys` and `nonempty` fields, compiled on first use.
     fn compiled_allowed_query(
         &self,
         matcher: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
         keys: FieldSet,
+        nonempty: FieldSet,
     ) -> Result<AllowedQuery, Error> {
         matcher.allowed_queries.get_or_try_insert_with(
-            (effect, rules, keys),
+            (effect, rules, keys, nonempty),
             |_| false,
-            || Ok(self.compile_allowed_query(matcher, effect, rules, keys)?),
+            || Ok(self.compile_allowed_query(matcher, effect, rules, keys, nonempty)?),
         )
     }
 
@@ -733,14 +740,21 @@ impl Model {
         .expect("a matcher compiles with every effect and rules")
     }
 
-    /// The allowed query of `enforce_context` for key fields `keys`.
-    pub fn allowed_query(&self, enforce_context: Context, keys: FieldSet) -> AllowedQuery {
+    /// The allowed query of `enforce_context` for key fields `keys`, the request fields
+    /// `nonempty` being literals other than ''.
+    pub fn allowed_query(
+        &self,
+        enforce_context: Context,
+        keys: FieldSet,
+        nonempty: FieldSet,
+    ) -> AllowedQuery {
         let m = &self.matchers[enforce_context.m];
         self.compiled_allowed_query(
             m,
             self.effects[enforce_context.e],
             m.rules(enforce_context.p),
             keys,
+            nonempty,
         )
         .expect("a matcher compiles with every effect, rules and keys")
     }

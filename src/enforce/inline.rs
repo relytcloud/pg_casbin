@@ -275,10 +275,14 @@ pub(super) unsafe fn check(
     // Keys read from the rules need not be the query's own: those of the enclosing queries
     // join them too, where a key domain holds the query's rows only.
     let row_keys = fields_of_levels(0);
+    let nonempty = fields
+        .iter()
+        .positions(|&field| text_const(field).is_some_and(|text| !text.is_empty()))
+        .collect();
     let (keys, allowed_query) = [fields_of_levels(enclosing_reads), row_keys]
         .into_iter()
         .filter(|keys| !keys.is_empty())
-        .map(|keys| (keys, model.allowed_query(enforce_context, keys)))
+        .map(|keys| (keys, model.allowed_query(enforce_context, keys, nonempty)))
         .find_or_last(|(_, allowed_query)| !allowed_query.reads_keys)?;
     if allowed_query.reads_keys && keys != row_keys {
         return None;

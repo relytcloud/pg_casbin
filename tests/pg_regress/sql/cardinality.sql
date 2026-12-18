@@ -1,6 +1,6 @@
--- Plans for inlined enforce(): the rows join the documents allowed among theirs. The user's roles
--- come from the role closure (index on member), once per query as an array, and their rules from
--- one index scan over that array (one index led by each rule column bound to a request field).
+-- Plans for inlined enforce(): the rows join the documents the rules allow. The user's roles come
+-- from the role closure, and their rules from the rule table joined with it (one index led by
+-- each rule column bound to a request field).
 set max_parallel_workers_per_gather = 0;
 
 select pgcasbin.create_model($$
@@ -98,7 +98,7 @@ deallocate prefixed;
 select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
 drop table numbered;
 
--- A top-k decides the documents of its rows, then sorts the allowed ones.
+-- A top-k joins its rows with the documents allowed, then sorts them.
 set client_min_messages = debug1;
 explain (costs off)
 select id from docs d where pgcasbin.enforce(array['bob', d.id, 'read'], 'card')

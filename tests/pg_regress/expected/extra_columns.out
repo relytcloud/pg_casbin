@@ -109,17 +109,6 @@ DEBUG:  pgcasbin rewrote the query as:
            FROM pgcasbin.rule_meta__p p
              JOIN pgcasbin._role_closure_meta__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
              JOIN pgcasbin._role_closure_meta__g2 c2 ON c2.role = p.obj
-          WHERE 'write'::text = p.act
-        UNION ALL
-         SELECT c2.member AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_meta__p))) p
-             JOIN pgcasbin._role_closure_meta__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_meta__g2 c2 ON c2.role = p.obj
           WHERE 'write'::text = p.act))
                                       QUERY PLAN                                      
 --------------------------------------------------------------------------------------
@@ -145,17 +134,6 @@ DEBUG:  pgcasbin rewrote the query as:
    FROM doc d
   WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
            FROM pgcasbin.rule_plain2__p p
-             JOIN pgcasbin._role_closure_plain2__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_plain2__g2 c2 ON c2.role = p.obj
-          WHERE 'write'::text = p.act
-        UNION ALL
-         SELECT c2.member AS k1
-           FROM ( SELECT NULL::bigint AS id,
-                    ''::text AS sub,
-                    ''::text AS obj,
-                    ''::text AS act
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_plain2__p))) p
              JOIN pgcasbin._role_closure_plain2__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
              JOIN pgcasbin._role_closure_plain2__g2 c2 ON c2.role = p.obj
           WHERE 'write'::text = p.act))
