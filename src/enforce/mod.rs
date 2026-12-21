@@ -351,7 +351,7 @@ unsafe extern "C-unwind" fn mutate(
             let checks = &(*context.cast::<Rewrite>()).checks;
             let quals = PgList::<pg_sys::Node>::from_pg((*bool_expr).args);
             let quals = if is_and {
-                inline::intersect_allowed(quals.iter_ptr(), checks)
+                inline::chain_allowed(quals.iter_ptr(), checks)
             } else {
                 inline::union_allowed(quals.iter_ptr(), checks)
             };

@@ -1016,7 +1016,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     /// Calls on one key that an AND joins decide as the function does, wherever the AND is, with
-    /// NULL and '' fields, and those that read a key domain are one semi-join reading it once.
+    /// NULL and '' fields, and those that read a key domain are one semi-join reading it once,
+    /// each deciding the keys that the one before it allows.
     #[pg_test]
     fn enforce_of_one_key_under_and_is_one_semi_join() {
         const CONF: &str = "
@@ -1170,7 +1171,9 @@ m = g(r.sub, p.sub) && {object} && r.act == p.act
         for plan in &plans[..4] {
             let plan = plan.join("\n");
             assert!(
-                plan.matches("CTE keys").count() == 1 && !plan.contains("Materialize"),
+                plan.matches("CTE keys").count() == 1
+                    && plan.contains("CTE Scan on enforce_1_allowed keys")
+                    && !plan.contains("Materialize"),
                 "{plan}"
             );
         }
@@ -1178,6 +1181,7 @@ m = g(r.sub, p.sub) && {object} && r.act == p.act
 
     /// The arms of a check read its rules from one CTE, which decides as the function does and
     /// stays part of each arm: a lookup of one key reads the rules of that key by an index.
+    /// Checks of one key share the CTEs that are the same.
     #[pg_test]
     fn enforce_arms_share_the_rules_of_a_check() {
         const CONF: &str = "
@@ -1244,6 +1248,23 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
             !plan.contains("Scan on enforce_1_rules")
                 && plan.matches("CTE enforce_1_act_names").count() == 1
                 && plan.contains("Index Cond: ((sub = c1.role) AND (obj = (keys.k1)::text)"),
+            "{plan}"
+        );
+        // Two checks of one key read the names that both ask for once.
+        let both = |forced: &str| {
+            format!(
+                "select d.key from shared_docs d \
+                 where pgcasbin.enforce(array['alice', d.key, 'read'], 'shared_deny'{forced}) \
+                   and pgcasbin.enforce(array['bob', d.key, 'read'], 'shared_deny'{forced}) \
+                 order by 1"
+            )
+        };
+        assert_eq!(texts(&both("")), texts(&both(" || ''")));
+        let plan = texts(&format!("explain (costs off) {both}", both = both(""))).join("\n");
+        assert!(
+            plan.matches("CTE enforce_1_act_names").count() == 1
+                && plan.contains("CTE Scan on enforce_1_allowed keys")
+                && !plan.contains("enforce_2_act_names"),
             "{plan}"
         );
     }

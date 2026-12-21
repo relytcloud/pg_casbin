@@ -286,14 +286,17 @@ DEBUG:  pgcasbin rewrote the query as:
                    FROM pgcasbin.rule_paths__p p
                      JOIN pgcasbin._role_closure_paths__g c1 ON c1.member = 'u11'::text AND c1.role = p.sub
                   WHERE 'read'::text = p.act
+                ), enforce_1_allowed AS (
+                 SELECT keys.k1
+                   FROM keys
+                     JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj
+                UNION ALL
+                 SELECT keys.k1
+                   FROM keys
+                     JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
                 )
-         SELECT keys.k1
-           FROM keys
-             JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj
-        UNION ALL
-         SELECT keys.k1
-           FROM keys
-             JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)))), false)
+         SELECT enforce_1_allowed.k1
+           FROM enforce_1_allowed)), false)
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
                                                             QUERY PLAN                                                             

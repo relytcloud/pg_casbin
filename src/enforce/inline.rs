@@ -316,6 +316,7 @@ pub(super) unsafe fn check(
     let allowed: *mut pg_sys::Node = if allowed_query.reads_keys {
         allowed_among_key_domain(
             &allowed_query,
+            ordinal,
             key_domain(query, &key_fields, site, enclosing_reads)?,
             keys,
             &fields,
@@ -515,10 +516,18 @@ unsafe fn equality_collation(operand: *mut pg_sys::Node) -> String {
     }
 }
 
-/// `key IN (WITH keys AS (SELECT DISTINCT key FROM <key_domain>), <CTEs of allowed_query>
-/// <allowed_query>)` for the `keys` among request `fields`.
+/// For the `keys` among request `fields` of the check at place `ordinal`,
+///
+/// ```sql
+/// key IN (
+///   WITH keys AS (SELECT DISTINCT key FROM <key_domain>),
+///        <CTEs of allowed_query>,
+///        enforce_<ordinal>_allowed AS (<allowed_query>)
+///   SELECT key FROM enforce_<ordinal>_allowed)
+/// ```
 unsafe fn allowed_among_key_domain(
     allowed_query: &AllowedQuery,
+    ordinal: usize,
     key_domain: *mut pg_sys::Query,
     keys: FieldSet,
     fields: &[*mut pg_sys::Node],
@@ -532,7 +541,8 @@ unsafe fn allowed_among_key_domain(
         "select ({key_params}) in (\
            with keys({key_columns}) as (\
              select distinct {key_columns} from (select {placeholders}) key_domain{not_null})\
-           {ctes} {allowed_query})",
+           {ctes}, enforce_{ordinal}_allowed as ({allowed_query}) \
+           select {key_columns} from enforce_{ordinal}_allowed)",
         ctes = allowed_query.ctes,
         allowed_query = allowed_query.sql,
         key_params = key_list(&|i| format!("${param} collate \"C\"", param = i + 1)),
@@ -649,13 +659,17 @@ pub(super) unsafe fn union_allowed(
 }
 
 /// The `conjuncts` of an AND, with those of `checks` that decide one key among one key domain
-/// as one semi-join: a key is in two sets where it is in both, so
-/// `key IN (WITH keys AS (..) <allowed query>) AND key IN (WITH keys AS (..) <allowed query>)` is
+/// as one semi-join. A check decides each key by itself, so the keys that all allow are those
+/// the last allows among those the one before it allows, and so on from the key domain:
 ///
 /// ```sql
-/// key IN (WITH keys AS (..) (<allowed query>) INTERSECT (<allowed query>))
+/// key IN (
+///   WITH keys AS (..),
+///        enforce_1_allowed AS (<allowed query among keys>),
+///        enforce_2_allowed AS (<allowed query among enforce_1_allowed>)
+///   SELECT key FROM enforce_2_allowed)
 /// ```
-pub(super) unsafe fn intersect_allowed(
+pub(super) unsafe fn chain_allowed(
     conjuncts: impl IntoIterator<Item = *mut pg_sys::Node>,
     checks: &[*mut pg_sys::Node],
 ) -> Vec<*mut pg_sys::Node> {
@@ -665,11 +679,25 @@ pub(super) unsafe fn intersect_allowed(
         else {
             return false;
         };
+        let (a_query, b_query) = ((*a_allowed).subselect.cast(), (*b_allowed).subselect.cast());
+        let (keys, a_allowed_cte, b_allowed_cte) = (
+            keys_cte(a_query),
+            allowed_cte(a_query),
+            allowed_cte(b_query),
+        );
         pg_sys::equal((*a_allowed).testexpr.cast(), (*b_allowed).testexpr.cast())
             && pg_sys::equal(
-                (*keys_cte((*a_allowed).subselect.cast())).ctequery.cast(),
-                (*keys_cte((*b_allowed).subselect.cast())).ctequery.cast(),
+                (*keys).ctequery.cast(),
+                (*keys_cte(b_query)).ctequery.cast(),
             )
+            // The keys a check allows are read as the key domain is.
+            && [a_allowed_cte, b_allowed_cte].iter().all(|&allowed| {
+                pg_sys::equal((*keys).ctecoltypes.cast(), (*allowed).ctecoltypes.cast())
+                    && pg_sys::equal(
+                        (*keys).ctecolcollations.cast(),
+                        (*allowed).ctecolcollations.cast(),
+                    )
+            })
     };
     group_checks_by_key(conjuncts, checks, of_one_key)
         .into_iter()
@@ -686,7 +714,7 @@ pub(super) unsafe fn intersect_allowed(
                 .iter()
                 .map(|&allowed| (*allowed).subselect.cast::<pg_sys::Query>())
                 .collect_vec();
-            (*first_allowed).subselect = intersect_among_keys(&subselects).cast();
+            (*first_allowed).subselect = chain_among_keys(&subselects).cast();
             let not_null = not_null
                 .into_iter()
                 .flatten()
@@ -858,93 +886,94 @@ unsafe fn union_all(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query {
     union
 }
 
-/// `WITH keys AS (..) (queries[0]) INTERSECT (queries[1]) ..`, of queries that each are
-/// `WITH keys AS (..) <allowed query>` with the same keys CTE. The set operations of an allowed
-/// query become operands of the INTERSECT, as its SELECTs stay subqueries of the result.
-unsafe fn intersect_among_keys(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query {
-    let columns = null_columns(queries[0]);
-    let intersect_query = format!("select {columns} intersect select {columns}");
-    let intersect = parse_query(&intersect_query, &[]);
-    let select = PgList::<pg_sys::RangeTblEntry>::from_pg((*intersect).rtable)
-        .get_ptr(0)
-        .expect("a SELECT");
-    let keys = keys_cte(queries[0]);
-    (*keys).cterefcount = queries
-        .iter()
-        .map(|&query| (*keys_cte(query)).cterefcount)
-        .sum();
-    // The CTEs of each query after `keys` are named after its check.
-    let cte_list = queries[1..]
-        .iter()
-        .fold((*queries[0]).cteList, |ctes, &query| {
-            pg_sys::list_concat(ctes, pg_sys::list_copy_tail((*query).cteList, 1))
-        });
-    let (mut rtable, mut operations) = (null_mut(), null_mut::<pg_sys::Node>());
-    for &query in queries {
-        let offset = pg_sys::list_length(rtable);
-        (*query).cteList = null_mut();
-        let operand = if (*query).setOperations.is_null() {
-            pg_sys::IncrementVarSublevelsUp(query.cast(), 1, 1);
-            let mut depth = 0u32;
-            raise_own_cte_references(query.cast(), (&raw mut depth).cast());
-            let subquery = pg_sys::copyObjectImpl(select.cast()).cast::<pg_sys::RangeTblEntry>();
-            (*subquery).subquery = query;
-            rtable = pg_sys::lappend(rtable, subquery.cast());
-            let mut select = PgBox::<pg_sys::RangeTblRef>::alloc_node(NodeTag::T_RangeTblRef);
-            select.rtindex = offset + 1;
-            select.into_pg().cast()
-        } else {
-            offset_selects((*query).setOperations, offset);
-            rtable = pg_sys::list_concat(rtable, (*query).rtable);
-            (*query).setOperations
-        };
-        operations = if operations.is_null() {
-            operand
-        } else {
-            let operation = pg_sys::copyObjectImpl((*intersect).setOperations.cast())
-                .cast::<pg_sys::SetOperationStmt>();
-            (*operation).larg = operations;
-            (*operation).rarg = operand;
-            operation.cast()
-        };
-    }
-    (*intersect).cteList = cte_list;
-    (*intersect).rtable = rtable;
-    (*intersect).setOperations = operations;
-    intersect
+/// The CTE of `allowed_among_keys` that selects the keys its check allows: the last.
+unsafe fn allowed_cte(allowed_among_keys: *mut pg_sys::Query) -> *mut pg_sys::CommonTableExpr {
+    PgList::<pg_sys::CommonTableExpr>::from_pg((*allowed_among_keys).cteList)
+        .iter_ptr()
+        .last()
+        .expect("the CTE of the keys allowed")
 }
 
-/// Adds `offset` to the range table index of every SELECT of the set operations `operations`.
-unsafe fn offset_selects(operations: *mut pg_sys::Node, offset: c_int) {
-    if is_node(operations, NodeTag::T_RangeTblRef) {
-        (*operations.cast::<pg_sys::RangeTblRef>()).rtindex += offset;
-    } else {
-        let operation = operations.cast::<pg_sys::SetOperationStmt>();
-        offset_selects((*operation).larg, offset);
-        offset_selects((*operation).rarg, offset);
+/// The last of `queries`, which each are `WITH keys AS (..), <CTEs>, <allowed> AS (..) SELECT ..
+/// FROM <allowed>` with the same keys CTE, with the CTEs of all: those of each query read the
+/// keys that the query before it allows instead of `keys`. A CTE that an earlier one equals is
+/// that one.
+unsafe fn chain_among_keys(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query {
+    let cte_list = |query: *mut pg_sys::Query| {
+        PgList::<pg_sys::CommonTableExpr>::from_pg((*query).cteList)
+            .iter_ptr()
+            .collect_vec()
+    };
+    let mut ctes = cte_list(queries[0]);
+    for (&decided_before, &query) in queries.iter().tuple_windows() {
+        let candidates = allowed_cte(decided_before);
+        (*candidates).cterefcount = 0;
+        let mut renamed = vec![((*keys_cte(query)).ctename, candidates)];
+        for cte in cte_list(query).into_iter().skip(1) {
+            let mut references = CteReferences {
+                levels_up: 1,
+                visit: &mut |reference: *mut pg_sys::RangeTblEntry| {
+                    let name = CStr::from_ptr((*reference).ctename);
+                    if let Some(&(_, renamed_to)) = renamed
+                        .iter()
+                        .find(|&&(from, _)| CStr::from_ptr(from) == name)
+                    {
+                        (*reference).ctename = pg_sys::pstrdup((*renamed_to).ctename);
+                        if renamed_to == candidates {
+                            (*candidates).cterefcount += 1;
+                        }
+                    }
+                },
+            };
+            visit_cte_references((*cte).ctequery, (&raw mut references).cast());
+            let equal_cte = ctes.iter().copied().find(|&listed| {
+                (*listed).ctematerialized == (*cte).ctematerialized
+                    && pg_sys::equal((*listed).ctequery.cast(), (*cte).ctequery.cast())
+            });
+            match equal_cte {
+                Some(listed) => {
+                    (*listed).cterefcount += (*cte).cterefcount;
+                    renamed.push(((*cte).ctename, listed));
+                }
+                None => ctes.push(cte),
+            }
+        }
     }
+    let chained = *queries.last().expect("a query");
+    (*chained).cteList = ctes
+        .into_iter()
+        .fold(null_mut(), |list, cte| pg_sys::lappend(list, cte.cast()));
+    chained
 }
 
-/// Makes the references of the query `node` to its own CTEs references to those of the query
-/// enclosing it. `context` is how many queries enclose the node within that query, a `u32`.
+/// The references to the CTEs of one query from the queries below it.
+struct CteReferences<'a> {
+    /// How many queries above the query being walked that query is.
+    levels_up: u32,
+    visit: &'a mut dyn FnMut(*mut pg_sys::RangeTblEntry),
+}
+
+/// Visits the references of `node` that `context`, a `CteReferences`, is of.
 #[pg_guard]
-unsafe extern "C-unwind" fn raise_own_cte_references(
+unsafe extern "C-unwind" fn visit_cte_references(
     node: *mut pg_sys::Node,
     context: *mut c_void,
 ) -> bool {
     if !is_node(node, NodeTag::T_Query) {
-        return pg_sys::expression_tree_walker_impl(node, Some(raise_own_cte_references), context);
+        return pg_sys::expression_tree_walker_impl(node, Some(visit_cte_references), context);
     }
     let query = node.cast::<pg_sys::Query>();
-    let depth = context.cast::<u32>();
+    let references = context.cast::<CteReferences>();
     for rte in PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable).iter_ptr() {
-        if (*rte).rtekind == pg_sys::RTEKind::RTE_CTE && (*rte).ctelevelsup == *depth {
-            (*rte).ctelevelsup += 1;
+        if (*rte).rtekind == pg_sys::RTEKind::RTE_CTE
+            && (*rte).ctelevelsup == (*references).levels_up
+        {
+            ((*references).visit)(rte);
         }
     }
-    *depth += 1;
-    let found = pg_sys::query_tree_walker_impl(query, Some(raise_own_cte_references), context, 0);
-    *depth -= 1;
+    (*references).levels_up += 1;
+    let found = pg_sys::query_tree_walker_impl(query, Some(visit_cte_references), context, 0);
+    (*references).levels_up -= 1;
     found
 }
 
