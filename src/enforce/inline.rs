@@ -638,6 +638,12 @@ unsafe fn key_domain(
     }
     for rte in rtable.iter_ptr() {
         (*rte).tablesample = null_mut();
+        // No grouping is left to read through it, and a pulled up subquery must have none.
+        #[cfg(feature = "pg18")]
+        if (*rte).rtekind == pg_sys::RTEKind::RTE_GROUP {
+            (*rte).rtekind = pg_sys::RTEKind::RTE_RESULT;
+            (*rte).groupexprs = null_mut();
+        }
     }
     // What it reads returns the same rows each time it is read.
     let repeatable = !pg_sys::contain_volatile_functions(domain.cast())
