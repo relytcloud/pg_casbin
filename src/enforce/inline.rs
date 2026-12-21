@@ -11,7 +11,7 @@ use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{PgBox, PgList};
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
@@ -223,6 +223,13 @@ pub(super) enum Site {
 /// rows binds them. Its key then includes the fields that read columns of the
 /// `enclosing_reads` nearest enclosing queries, which all only read.
 ///
+/// A key field read from the rules that is a one-to-one function of an operand, as `id::text`
+/// is of `id`, joins the allowed keys by the operand, which an index may give (see `inverse`):
+///
+/// ```sql
+/// id IN (SELECT <id written as allowed.key> FROM (<allowed query>) allowed)
+/// ```
+///
 /// With `allowed_from_items`, the query's rows may repeat and the call is a qual of its WHERE.
 /// A key read from the rules that an enclosing query takes part in then joins the rows as a
 /// FROM item, pushed to `allowed_from_items`, as IN cannot become a join once the planner pulls
@@ -298,7 +305,6 @@ pub(super) unsafe fn check(
         return None;
     }
     let key_fields = keys.iter().map(|i| fields[i]).collect_vec();
-    let types = vec![pg_sys::TEXTOID; fields.len()];
     let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
     let reads_enclosing = |&field: &*mut pg_sys::Node| {
         (1..=enclosing_reads).any(|level| pg_sys::contain_vars_of_level(field, level as c_int))
@@ -319,35 +325,88 @@ pub(super) unsafe fn check(
         {
             return None;
         }
-        // The rule columns are of the default collation, as the indexes on them are.
+        // The rule columns are of the default collation, as the indexes on them are. Equal by
+        // bytes under it, a key is equal where its operand is.
+        let equal_by_bytes = pg_sys::get_collation_isdeterministic(pg_sys::DEFAULT_COLLATION_OID);
+        let inverses = fields
+            .iter()
+            .enumerate()
+            .map(|(i, &field)| {
+                (equal_by_bytes && keys.contains(i))
+                    .then(|| inverse(field, i))
+                    .flatten()
+            })
+            .collect_vec();
+        let join_fields = fields
+            .iter()
+            .zip(&inverses)
+            .map(|(&field, inverse)| inverse.as_ref().map_or(field, |inverse| inverse.operand))
+            .collect_vec();
+        let types = join_fields
+            .iter()
+            .map(|&field| pg_sys::exprType(field))
+            .collect_vec();
+        let key_param = |i: usize| {
+            format!(
+                "${param}{collation}",
+                param = i + 1,
+                collation = match &inverses[i] {
+                    Some(inverse) => equality_collation(inverse.operand),
+                    None => " collate \"default\"".to_owned(),
+                }
+            )
+        };
+        let steps = |i: usize| inverses[i].iter().flat_map(|inverse| &inverse.steps);
+        let depth = keys.iter().map(|i| steps(i).count()).max().unwrap_or(0);
+        let allowed_query = (0..depth).fold(allowed_query.sql.to_string(), |allowed_query, n| {
+            format!(
+                "select {columns} from ({allowed_query}) allowed",
+                columns = key_list(&|i| match steps(i).nth(n) {
+                    Some(step) => step.clone(),
+                    None => format!("allowed.k{i}"),
+                }),
+            )
+        });
+        // A NULL among the allowed keys would make IN NULL for the keys that are not.
+        let allowed_query = if depth == 0 || filters_rows {
+            allowed_query
+        } else {
+            format!(
+                "select {columns} from ({allowed_query}) allowed where {not_null}",
+                columns = key_list(&|i| format!("allowed.k{i}")),
+                not_null = keys
+                    .iter()
+                    .filter(|&i| inverses[i].is_some())
+                    .map(|i| format!("allowed.k{i} is not null"))
+                    .join(" and "),
+            )
+        };
         if let Some(from_items) =
             allowed_from_items.filter(|_| key_fields.iter().any(reads_enclosing))
         {
             let varno = pg_sys::list_length((*query).rtable) + from_items.len() as c_int + 1;
             let allowed_join_query = format!(
                 "select from ({allowed_query}) allowed where {key_quals}",
-                allowed_query = allowed_query.sql,
                 key_quals = keys
                     .iter()
-                    .map(|i| format!("${param} collate \"default\" = allowed.k{i}", param = i + 1))
+                    .map(|i| format!("{key_param} = allowed.k{i}", key_param = key_param(i)))
                     .join(" and "),
             );
             let allowed_join = parse_query(&allowed_join_query, &types);
             let from_item = PgList::<pg_sys::RangeTblEntry>::from_pg((*allowed_join).rtable)
                 .get_ptr(0)
                 .expect("the allowed keys");
-            (*from_item).subquery = inline_node((*from_item).subquery.cast(), &fields).cast();
+            (*from_item).subquery = inline_node((*from_item).subquery.cast(), &join_fields).cast();
             from_items.push(from_item);
             let key_quals = (*(*allowed_join).jointree).quals;
             pg_sys::ChangeVarNodes(key_quals, 1, varno, 0);
-            inline_node(key_quals, &fields)
+            inline_node(key_quals, &join_fields)
         } else {
             let allowed_sublink_query = format!(
                 "select ({key_params}) in ({allowed_query})",
-                key_params = key_list(&|i| format!("${param} collate \"default\"", param = i + 1)),
-                allowed_query = allowed_query.sql,
+                key_params = key_list(&key_param),
             );
-            inline_expr(&allowed_sublink_query, &types, &fields)
+            inline_expr(&allowed_sublink_query, &types, &join_fields)
         }
     };
 
@@ -366,6 +425,90 @@ pub(super) unsafe fn check(
             test.into_pg().cast()
         });
     Some(make_and(not_null.chain([allowed])))
+}
+
+/// The inverse of a text expression that is a one-to-one function of `operand`.
+struct Inverse {
+    operand: *mut pg_sys::Node,
+    /// Select list items over `allowed`, each step reading the one before and the first a text
+    /// `k<i>`: as `k<i>` they give the operand's value that the expression is the text for, or
+    /// NULL if it is that for none. They raise for no text.
+    steps: Vec<String>,
+}
+
+/// The inverse of request field `i`, `field`, where it is an integer, bigint or uuid cast to
+/// text, or an operand under a constant prefix or suffix, itself maybe such an expression. A
+/// text gives the value it is written as and no other: '01' reads as 1, which is written '1'.
+unsafe fn inverse(field: *mut pg_sys::Node, i: usize) -> Option<Inverse> {
+    match (*field).type_ {
+        NodeTag::T_CoerceViaIO => {
+            let cast = field.cast::<pg_sys::CoerceViaIO>();
+            let operand = (*cast).arg.cast::<pg_sys::Node>();
+            let type_name = match pg_sys::exprType(operand) {
+                pg_sys::INT4OID => "integer",
+                pg_sys::INT8OID => "bigint",
+                pg_sys::UUIDOID => "uuid",
+                _ => return None,
+            };
+            ((*cast).resulttype == pg_sys::TEXTOID).then(|| Inverse {
+                operand,
+                steps: vec![
+                    // Cast outside of CASE, the planner casts no constant text that is not valid.
+                    format!(
+                        "(case when pg_catalog.pg_input_is_valid(allowed.k{i}, '{type_name}') \
+                         then allowed.k{i} end)::{type_name} as k{i}, allowed.k{i} as text{i}"
+                    ),
+                    format!(
+                        "case when allowed.k{i}::text = allowed.text{i} then allowed.k{i} end as k{i}"
+                    ),
+                ],
+            })
+        }
+        NodeTag::T_OpExpr
+            if (*field.cast::<pg_sys::OpExpr>()).opfuncid.to_u32() == pg_sys::F_TEXTCAT =>
+        {
+            let args = PgList::<pg_sys::Node>::from_pg((*field.cast::<pg_sys::OpExpr>()).args);
+            let (left, right) = args.iter_ptr().collect_tuple()?;
+            let (constant, operand, taken, rest) = match (text_const(left), text_const(right)) {
+                (Some(prefix), None) => (prefix, right, "left", "right"),
+                (None, Some(suffix)) => (suffix, left, "right", "left"),
+                _ => return None,
+            };
+            let length = constant.chars().count();
+            let operand_text = format!(
+                "case when pg_catalog.{taken}(allowed.k{i}, {length}) = {constant} \
+                 then pg_catalog.{rest}(allowed.k{i}, -{length}) end as k{i}",
+                constant = constant.quote_literal()
+            );
+            // right(text, -0) is ''.
+            (length > 0).then(|| {
+                let Inverse { operand, steps } = inverse(operand, i).unwrap_or(Inverse {
+                    operand,
+                    steps: vec![],
+                });
+                Inverse {
+                    operand,
+                    steps: [vec![operand_text], steps].concat(),
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// ` collate ..` under which `operand` is equal by bytes, if it has a collation: its own, as the
+/// indexes on it have, where that is deterministic.
+unsafe fn equality_collation(operand: *mut pg_sys::Node) -> String {
+    if !pg_sys::type_is_collatable(pg_sys::exprType(operand)) {
+        return String::new();
+    }
+    let collation = pg_sys::exprCollation(operand);
+    if collation != pg_sys::InvalidOid && pg_sys::get_collation_isdeterministic(collation) {
+        let name = CStr::from_ptr(pg_sys::generate_collation_name(collation));
+        format!(" collate {name}", name = name.to_string_lossy())
+    } else {
+        " collate \"default\"".to_owned()
+    }
 }
 
 /// `key IN (WITH keys AS (SELECT DISTINCT key FROM <key_domain>), <allowed_query>)` for the
@@ -491,10 +634,19 @@ pub(super) unsafe fn union_allowed(
         .collect()
 }
 
-/// `queries[0] UNION ALL queries[1] ..`, of queries that return text columns.
+/// `queries[0] UNION ALL queries[1] ..`, of queries that return columns of the same types.
 unsafe fn union_all(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query {
-    let columns = (1..=pg_sys::list_length((*queries[0]).targetList))
-        .map(|i| format!("null::text as k{i}"))
+    let columns = PgList::<pg_sys::TargetEntry>::from_pg((*queries[0]).targetList)
+        .iter_ptr()
+        .enumerate()
+        .map(|(i, entry)| {
+            let column_type = pg_sys::format_type_be(pg_sys::exprType((*entry).expr.cast()));
+            format!(
+                "null::{column_type} as k{n}",
+                column_type = CStr::from_ptr(column_type).to_string_lossy(),
+                n = i + 1
+            )
+        })
         .join(", ");
     let union_query = queries
         .iter()

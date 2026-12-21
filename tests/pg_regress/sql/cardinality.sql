@@ -77,7 +77,8 @@ select u, (select count(*) from docs d where pgcasbin.enforce(array[u, d.id, a],
        (select count(*) from docs d where pgcasbin.enforce(array[u, d.id, a], 'card' || '')) as called
 from (values ('alice', 'read'), ('bob', 'read'), ('carol', 'write'), ('dave', 'write')) v(u, a);
 
--- A key cast to text is compared as text: with rule object '7', but not '007' or 'x'.
+-- A key cast to text joins by its column the rule objects written as its values are: '7', but
+-- not '007' or 'x'.
 create table numbered (id int primary key);
 insert into numbered select generate_series(1, 100);
 insert into pgcasbin.rule_card__p (sub, obj, act)
@@ -92,6 +93,10 @@ select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'rea
 insert into pgcasbin.rule_card__p (sub, obj, act)
   values ('grace', 'n:7', 'read'), ('grace', 'n:9', 'read'), ('grace', 'n:x', 'read'),
          ('grace', '7', 'read'), ('grace', 'm:8', 'read');
+set client_min_messages = debug1;
+explain (costs off)
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+reset client_min_messages;
 select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
 prepare prefixed(text) as
   select id from numbered n where pgcasbin.enforce(array['grace', $1 || ':' || n.id::text, 'read'], 'card');

@@ -1015,6 +1015,148 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         );
     }
 
+    /// A key that is a cast or a constant prefix or suffix of an operand decides as the function
+    /// does, by rules written as the key is and by others, and joins the allowed keys by the
+    /// operand.
+    #[pg_test]
+    fn enforce_joins_allowed_keys_by_the_operand_of_a_key() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+";
+        let models = [
+            ("inv_allow", "some(where (p.eft == allow))"),
+            (
+                "inv_deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+            ("inv_priority", "priority(p.eft) || deny"),
+        ];
+        Spi::run(
+            "create table inv_items (id int primary key, ref int, big bigint, uid uuid, name text);
+             insert into inv_items select g, g, g * 10000000000, md5(g::text)::uuid, 'n' || g
+               from generate_series(0, 119) g;
+             update inv_items set ref = null, big = null, uid = null, name = null where id % 10 = 9;
+             create table inv_many (id int primary key, name text unique);
+             insert into inv_many select g, 'n' || g from generate_series(0, 19999) g;
+             analyze inv_items, inv_many;",
+        )
+        .unwrap();
+        for (model, effect) in models {
+            setup(model, &CONF.replace("{effect}", effect), "");
+            Spi::run(&format!(
+                "insert into pgcasbin.rule_{model}__p (sub, obj, act, eft, priority)
+                   select 'few', obj, 'read', 'allow', '5' from unnest(array[
+                     '0', '1', '-0', '01', ' 2', '+3', '4 ', '5', 'abc', '', '99999999999',
+                     '50000000000', md5('6')::uuid::text, upper(md5('7')::uuid::text), md5('8'),
+                     '{{' || md5('16')::uuid || '}}', 'doc:10', 'doc:011', 'doc:', 'doc:x', 'oc:17',
+                     '12:doc', '012:doc', ':doc', '18:do', 'xn14', 'n13', 'x', 'folder']) obj
+                   union all
+                   values ('few', '1', 'write', 'allow', '5'), ('few', '2', 'write', 'allow', '5'),
+                     ('few', '5', 'read', 'deny', '1'), ('all', 'everything', 'read', 'allow', '5'),
+                     ('all', 'folder', 'read', 'deny', '1');
+                 insert into pgcasbin.rule_{model}__g2 (member, role)
+                   values ('3', 'folder'), ('03', 'folder'), ('doc:3', 'folder'), ('xn3', 'folder')
+                   union all
+                   select distinct key, 'everything' from inv_items, lateral (values (id::text),
+                     (big::text), (uid::text), ('doc:' || id), (id || ':doc'), ('x' || name)) k(key)
+                   where key is not null;
+                 analyze pgcasbin.rule_{model}__p, pgcasbin.rule_{model}__g2;"
+            ))
+            .unwrap();
+        }
+        let keys = [
+            "i.id::text",
+            "i.ref::text",
+            "i.big::text",
+            "i.uid::text",
+            "'doc:' || i.ref::text",
+            "i.ref::text || ':doc'",
+            "'x' || i.name",
+        ];
+        let call = |model: &str, forced: bool, user: &str, key: &str, act: &str| {
+            format!(
+                "pgcasbin.enforce(array[{user}, {key}, '{act}'], '{model}'{forced})",
+                forced = if forced { " || ''" } else { "" }
+            )
+        };
+        let decisions = |check: &str| {
+            texts(&format!(
+                "select concat_ws(':', s.sub, i.id, coalesce(({check})::text, 'NULL'), \
+                   exists (select from inv_items f where f.id = i.id and ({check}))) \
+                 from inv_items i, (values ('few'), ('all'), ('none'), (null)) s(sub) order by 1"
+            ))
+        };
+        for (model, _) in models {
+            for user in ["'few'", "s.sub"] {
+                for key in keys {
+                    let checks = |forced: bool| {
+                        let call = |act| call(model, forced, user, key, act);
+                        [
+                            call("read"),
+                            format!("not {read}", read = call("read")),
+                            format!(
+                                "{read} or {write}",
+                                read = call("read"),
+                                write = call("write")
+                            ),
+                        ]
+                    };
+                    for (inlined, forced) in checks(false).iter().zip(checks(true)) {
+                        assert_eq!(decisions(inlined), decisions(&forced), "{inlined}");
+                    }
+                }
+            }
+        }
+        let allowed = |model: &str, user: &str, key: &str| {
+            texts(&format!(
+                "select i.id::text from inv_items i where {check} order by i.id",
+                check = call(model, false, user, key, "read")
+            ))
+        };
+        assert_eq!(
+            keys.map(|key| allowed("inv_allow", "'few'", key)),
+            [
+                &["0", "1", "3", "5"][..],
+                &["0", "1", "3", "5"],
+                &["0", "5"],
+                &["6"],
+                &["3", "10"],
+                &["12"],
+                &["3", "14"]
+            ]
+        );
+        assert_eq!(allowed("inv_deny", "'few'", keys[0]), ["0", "1", "3"]);
+        assert_eq!(allowed("inv_priority", "'all'", keys[0]).len(), 119);
+        assert_eq!(allowed("inv_allow", "'none'", keys[0]).len(), 0);
+        let plan = |key: &str| {
+            texts(&format!(
+                "explain (costs off) select i.id from inv_many i where {check}",
+                check = call("inv_allow", false, "'few'", key, "read")
+            ))
+            .join("\n")
+        };
+        for (key, index_condition) in [
+            ("i.id::text", "Index Cond: (id = "),
+            ("'doc:' || i.id::text", "Index Cond: (id = "),
+            ("'x' || i.name", "Index Cond: (name = "),
+        ] {
+            let plan = plan(key);
+            assert!(plan.contains(index_condition), "{plan}");
+        }
+        let plan = plan("i.id::varchar");
+        assert!(!plan.contains("Index Cond: (id = "), "{plan}");
+    }
+
     /// A call in the subquery of EXISTS or IN, with a key the enclosing query takes part in,
     /// decides as the function does: joined with the allowed keys where the subquery's rows may
     /// repeat, and not where it counts or limits them.

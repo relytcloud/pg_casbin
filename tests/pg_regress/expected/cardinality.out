@@ -258,7 +258,8 @@ NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the model argume
  dave  |   10000 |  10000
 (4 rows)
 
--- A key cast to text is compared as text: with rule object '7', but not '007' or 'x'.
+-- A key cast to text joins by its column the rule objects written as its values are: '7', but
+-- not '007' or 'x'.
 create table numbered (id int primary key);
 insert into numbered select generate_series(1, 100);
 insert into pgcasbin.rule_card__p (sub, obj, act)
@@ -268,22 +269,34 @@ explain (costs off) select id from numbered n where pgcasbin.enforce(array['fran
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM numbered n
-  WHERE ((id::text COLLATE "default") IN ( SELECT p.obj AS k1
-           FROM pgcasbin.rule_card__p p
-             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
-          WHERE 'read'::text = p.act))
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Hash Semi Join
-   Hash Cond: ((n.id)::text = p.obj)
-   ->  Seq Scan on numbered n
-   ->  Hash
+  WHERE (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT p.obj AS k1
+                           FROM pgcasbin.rule_card__p p
+                             JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+                                                                                                                                   QUERY PLAN                                                                                                                                   
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop
+   ->  HashAggregate
+         Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(p.obj, 'integer'::text) THEN p.obj ELSE NULL::text END)::integer)::text = p.obj) THEN (CASE WHEN pg_input_is_valid(p.obj, 'integer'::text) THEN p.obj ELSE NULL::text END)::integer ELSE NULL::integer END
          ->  Nested Loop
                ->  Seq Scan on _role_closure_card__g c1
                      Filter: (member = 'frank'::text)
                ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
                      Index Cond: ((act = 'read'::text) AND (sub = c1.role))
-(9 rows)
+   ->  Index Only Scan using numbered_pkey on numbered n
+         Index Cond: (id = CASE WHEN (((CASE WHEN pg_input_is_valid(p.obj, 'integer'::text) THEN p.obj ELSE NULL::text END)::integer)::text = p.obj) THEN (CASE WHEN pg_input_is_valid(p.obj, 'integer'::text) THEN p.obj ELSE NULL::text END)::integer ELSE NULL::integer END)
+(10 rows)
 
 reset client_min_messages;
 select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'read'], 'card');
@@ -297,11 +310,52 @@ select id from numbered n where pgcasbin.enforce(array['frank', n.id::text, 'rea
 insert into pgcasbin.rule_card__p (sub, obj, act)
   values ('grace', 'n:7', 'read'), ('grace', 'n:9', 'read'), ('grace', 'n:x', 'read'),
          ('grace', '7', 'read'), ('grace', 'm:8', 'read');
+set client_min_messages = debug1;
+explain (costs off)
+select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM numbered n
+  WHERE (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT
+                                CASE
+                                    WHEN "left"(allowed_2.k1, 2) = 'n:'::text THEN "right"(allowed_2.k1, '-2'::integer)
+                                    ELSE NULL::text
+                                END AS k1
+                           FROM ( SELECT p.obj AS k1
+                                   FROM pgcasbin.rule_card__p p
+                                     JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'grace'::text AND c1.role = p.sub
+                                  WHERE 'read'::text = p.act) allowed_2) allowed_1) allowed))
+                                                                                                                                                                                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop
+   ->  HashAggregate
+         Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END, 'integer'::text) THEN CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END ELSE NULL::text END)::integer)::text = CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END) THEN (CASE WHEN pg_input_is_valid(CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END, 'integer'::text) THEN CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END ELSE NULL::text END)::integer ELSE NULL::integer END
+         ->  Nested Loop
+               ->  Seq Scan on _role_closure_card__g c1
+                     Filter: (member = 'grace'::text)
+               ->  Index Only Scan using rule_card__p_casbin2 on rule_card__p p
+                     Index Cond: ((act = 'read'::text) AND (sub = c1.role))
+   ->  Index Only Scan using numbered_pkey on numbered n
+         Index Cond: (id = CASE WHEN (((CASE WHEN pg_input_is_valid(CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END, 'integer'::text) THEN CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END ELSE NULL::text END)::integer)::text = CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END) THEN (CASE WHEN pg_input_is_valid(CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END, 'integer'::text) THEN CASE WHEN ("left"(p.obj, 2) = 'n:'::text) THEN "right"(p.obj, '-2'::integer) ELSE NULL::text END ELSE NULL::text END)::integer ELSE NULL::integer END)
+(10 rows)
+
+reset client_min_messages;
 select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
  id 
 ----
-  7
   9
+  7
 (2 rows)
 
 prepare prefixed(text) as
@@ -330,8 +384,8 @@ deallocate prefixed;
 select id from numbered n where pgcasbin.enforce(array['grace', 'n:' || n.id::text, 'read'], 'card');
  id 
 ----
-  7
   9
+  7
 (2 rows)
 
 drop table numbered;
