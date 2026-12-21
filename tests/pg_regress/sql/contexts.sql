@@ -46,7 +46,7 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
 reset client_min_messages;
 select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
 
--- Two checks of one key: each decides the paths of its own copy of the query's rows.
+-- Two checks of one key: one join with the paths that both allow among those of the query's rows.
 set client_min_messages = debug1;
 explain (costs off)
 select path from ctx_docs d

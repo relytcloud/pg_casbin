@@ -334,20 +334,31 @@ unsafe extern "C-unwind" fn mutate(
             })
         }
         NodeTag::T_BoolExpr
-            if (*node.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::OR_EXPR =>
+            if (*node.cast::<pg_sys::BoolExpr>()).boolop != pg_sys::BoolExprType::NOT_EXPR =>
         {
-            let or = pg_sys::expression_tree_mutator_impl(node, Some(mutate), context)
+            let is_and =
+                (*node.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR;
+            let node = if is_and {
+                inline::make_and(inline::conjuncts(node, &[]))
+            } else {
+                node
+            };
+            let bool_expr = pg_sys::expression_tree_mutator_impl(node, Some(mutate), context)
                 .cast::<pg_sys::BoolExpr>();
             let checks = &(*context.cast::<Rewrite>()).checks;
-            let disjuncts = PgList::<pg_sys::Node>::from_pg((*or).args);
-            let disjuncts = inline::union_allowed(disjuncts.iter_ptr(), checks);
-            Some(if let [check] = disjuncts[..] {
-                check
+            let quals = PgList::<pg_sys::Node>::from_pg((*bool_expr).args);
+            let quals = if is_and {
+                inline::intersect_allowed(quals.iter_ptr(), checks)
             } else {
-                (*or).args = disjuncts
+                inline::union_allowed(quals.iter_ptr(), checks)
+            };
+            Some(if let [qual] = quals[..] {
+                qual
+            } else {
+                (*bool_expr).args = quals
                     .into_iter()
                     .fold(null_mut(), |list, qual| pg_sys::lappend(list, qual.cast()));
-                or.cast()
+                bool_expr.cast()
             })
         }
         _ => None,

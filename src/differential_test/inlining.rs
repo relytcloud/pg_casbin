@@ -1015,6 +1015,167 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
         );
     }
 
+    /// Calls on one key that an AND joins decide as the function does, wherever the AND is, with
+    /// NULL and '' fields, and those that read a key domain are one semi-join reading it once.
+    #[pg_test]
+    fn enforce_of_one_key_under_and_is_one_semi_join() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && {object} && r.act == p.act
+";
+        let policy = "p, alice, doc*, read, allow, 5\np, alice, doc3, read, deny, 1\n\
+             p, editor, doc2, write, allow, 5\np, bob, doc1*, read, allow, 5\n\
+             p, bob, *, write, deny, 1\np, alice, , read, allow, 5\n\
+             p, all, *, read, allow, 5\np, all, *, write, allow, 5\n\
+             g, alice, editor";
+        for (model, effect, object) in [
+            (
+                "and_allow",
+                "some(where (p.eft == allow))",
+                "keyMatch(r.obj, p.obj)",
+            ),
+            (
+                "and_deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+                "keyMatch(r.obj, p.obj)",
+            ),
+            (
+                "and_override",
+                "!some(where (p.eft == deny))",
+                "keyMatch(r.obj, p.obj)",
+            ),
+            (
+                "and_priority",
+                "priority(p.eft) || deny",
+                "keyMatch(r.obj, p.obj)",
+            ),
+            (
+                "and_exact",
+                "some(where (p.eft == allow))",
+                "r.obj == p.obj",
+            ),
+        ] {
+            let conf = CONF.replace("{effect}", effect).replace("{object}", object);
+            setup(model, &conf, policy);
+        }
+        Spi::run(
+            "create table and_docs (key text, other text);
+             insert into and_docs values ('doc1', 'doc2'), ('doc2', 'doc9'), ('doc3', 'doc3'),
+               ('doc10', null), ('other', 'doc1'), ('', 'doc9'), (null, 'doc1'), (null, null);
+             create table and_many as
+               select 'doc' || g as key, 'doc' || g % 7 as other from generate_series(1, 3000) g;
+             analyze and_docs, and_many;",
+        )
+        .unwrap();
+        let call = |model: &str, forced: bool, user: &str, key: &str, act: &str| {
+            format!(
+                "pgcasbin.enforce(array[{user}, {key}, {act}], '{model}'{forced})",
+                forced = if forced { " || ''" } else { "" }
+            )
+        };
+        let users = [
+            "'alice'",
+            "'bob'",
+            "'all'",
+            "'nobody'",
+            "''",
+            "(select 'alice')",
+            "(select null::text)",
+        ];
+        let conjunctions = |forced: bool, user: &str| {
+            let call = |model, key, act| call(model, forced, user, key, act);
+            [
+                format!(
+                    "{allow} and {deny}",
+                    allow = call("and_allow", "d.key", "'read'"),
+                    deny = call("and_deny", "d.key", "'read'")
+                ),
+                format!(
+                    "{deny_override} and d.other is distinct from 'doc9' and ({priority} and {allow})",
+                    deny_override = call("and_override", "d.key", "'write'"),
+                    priority = call("and_priority", "d.key", "'read'"),
+                    allow = call("and_allow", "d.key", "'read'")
+                ),
+                format!(
+                    "{priority} and {other_priority}",
+                    priority = call("and_priority", "d.key", "'read'"),
+                    other_priority = call("and_priority", "d.key", "'write'")
+                ),
+                format!(
+                    "not ({deny} and {deny_override})",
+                    deny = call("and_deny", "d.key", "'read'"),
+                    deny_override = call("and_override", "d.key", "'write'")
+                ),
+                format!(
+                    "{of_key} and {of_other}",
+                    of_key = call("and_allow", "d.key", "'read'"),
+                    of_other = call("and_allow", "d.other", "'read'")
+                ),
+                format!(
+                    "{among_rows} and {from_rules}",
+                    among_rows = call("and_deny", "d.key", "'read'"),
+                    from_rules = call("and_exact", "d.key", "'read'")
+                ),
+                format!(
+                    "{priority} and {of_null}",
+                    priority = call("and_priority", "d.key", "'read'"),
+                    of_null = call("and_override", "d.key", "null")
+                ),
+            ]
+        };
+        let decisions = |conjunction: &str| {
+            texts(&format!(
+                "select concat_ws(':', coalesce(d.key, 'NULL'), coalesce(d.other, 'NULL'), \
+                   coalesce(({conjunction})::text, 'NULL'), \
+                   exists (select from and_docs f where f.ctid = d.ctid and ({conjunction}))) \
+                 from and_docs d order by 1"
+            ))
+        };
+        for user in users {
+            for (inlined, forced) in conjunctions(false, user)
+                .iter()
+                .zip(conjunctions(true, user))
+            {
+                assert_eq!(decisions(inlined), decisions(&forced), "{inlined}");
+            }
+        }
+        let alice = conjunctions(false, "'alice'");
+        assert_eq!(
+            texts(&format!(
+                "select d.key from and_docs d where {conjunction} order by 1",
+                conjunction = alice[0]
+            )),
+            ["", "doc1", "doc10", "doc2"]
+        );
+        let plans = alice.each_ref().map(|conjunction| {
+            texts(&format!(
+                "explain (costs off) select d.key from and_many d where {conjunction}"
+            ))
+        });
+        // The query, and each key domain.
+        let scans = plans.each_ref().map(|plan| {
+            plan.iter()
+                .filter(|line| line.contains("Scan on and_many"))
+                .count()
+        });
+        assert_eq!(scans[..6], [2, 2, 2, 2, 3, 2], "{plans:#?}");
+        for plan in &plans[..4] {
+            let plan = plan.join("\n");
+            assert!(
+                plan.matches("CTE keys").count() == 1 && !plan.contains("Materialize"),
+                "{plan}"
+            );
+        }
+    }
+
     /// A key that is a cast or a constant prefix or suffix of an operand decides as the function
     /// does, by rules written as the key is and by others, and joins the allowed keys by the
     /// operand.

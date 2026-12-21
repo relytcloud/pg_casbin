@@ -242,7 +242,7 @@ from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 
      order by s desc, id limit 20', c.request) as search) q
 order by q.shape;
 
--- Each check decides the folders of its own copy of the search, which so runs three times.
+-- Both checks decide the folders of one copy of the search, which so runs twice.
 set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
