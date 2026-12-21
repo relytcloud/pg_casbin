@@ -1502,17 +1502,88 @@ m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
                 "explain (costs off) select d.id from top_docs d where {condition} {tail}"
             ))
         };
-        for condition in [&alice[0], &alice[2]] {
+        // The scan in the order of the index, under a test that some key is allowed, filters
+        // by the allowed keys, which both read from one CTE.
+        for (condition, allowed) in [
+            (&alice[0], "enforce_1_allowed"),
+            (&alice[2], "enforce_2_allowed"),
+        ] {
             let plan = plan(condition, tails[0]);
+            let scan = plan
+                .iter()
+                .position(|line| line.contains("->  Index Scan using top_docs_pkey"))
+                .unwrap_or_else(|| panic!("{plan:#?}"));
             assert!(
                 plan[0] == "Limit"
-                    && plan[1].contains("Index Scan using top_docs_pkey")
-                    && plan[2].contains("Filter: COALESCE(")
-                    && plan[2].contains("hashed SubPlan")
+                    && plan[scan - 2].trim() == "->  Result"
+                    && plan[scan - 1].contains("One-Time Filter: (InitPlan")
+                    && plan[scan + 1].contains("Filter: COALESCE(")
+                    && plan[scan + 1].contains("hashed SubPlan")
+                    && plan
+                        .iter()
+                        .filter(|line| line.trim() == format!("CTE {allowed}"))
+                        .count()
+                        == 1
+                    && plan
+                        .iter()
+                        .filter(|line| line.contains(&format!("CTE Scan on {allowed} ")))
+                        .count()
+                        == 1
                     && !plan.iter().any(|line| line.contains("Materialize")),
                 "{plan:#?}"
             );
         }
+        // A CTE of the query with the name of one of the check's, and a key domain that reads an
+        // enclosing query: the check keeps its CTEs.
+        let named_alike = |forced: &str| {
+            format!(
+                "with keys as (select 4 as most) select d.id::text from top_docs d, keys \
+                 where pgcasbin.enforce(array['bob', d.key, 'read'], 'top_allow'{forced}) \
+                 order by d.id limit (select most from keys)"
+            )
+        };
+        let of_enclosing = |forced: &str| {
+            format!(
+                "select concat_ws(':', o.id, (select string_agg(t.id::text, ',') from ( \
+                   select d.id from top_docs d where d.id % 100 = o.id \
+                     and pgcasbin.enforce(array['bob', d.key, 'read'], 'top_allow'{forced}) \
+                   order by d.id limit 3) t)) \
+                 from top_docs o where o.id in (70, 71, 72) order by o.id"
+            )
+        };
+        for query in [named_alike, of_enclosing] {
+            assert_eq!(texts(&query("")), texts(&query(" || ''")));
+            let plan = texts(&format!("explain (costs off) {query}", query = query(""))).join("\n");
+            assert!(
+                plan.contains("hashed SubPlan") && !plan.contains("One-Time Filter"),
+                "{plan}"
+            );
+        }
+        // A top-k in a subquery, reading a CTE of the query around it, has the test.
+        let in_subquery = |forced: &str| {
+            format!(
+                "with docs as (select * from top_docs where id > 100) \
+                 select t.id::text from (select d.id from docs d \
+                   where pgcasbin.enforce(array['bob', d.key, 'read'], 'top_allow'{forced}) \
+                   order by d.id limit 3) t order by t.id"
+            )
+        };
+        assert_eq!(texts(&in_subquery("")), texts(&in_subquery(" || ''")));
+        assert_eq!(texts(&in_subquery("")), ["170", "171", "172"]);
+        let in_subquery_plan = texts(&format!(
+            "explain (costs off) {query}",
+            query = in_subquery("")
+        ))
+        .join("\n");
+        assert!(
+            in_subquery_plan.contains("One-Time Filter: (InitPlan"),
+            "{in_subquery_plan}"
+        );
+        assert_eq!(texts(&named_alike("")), ["17", "170", "171", "172"]);
+        assert_eq!(
+            texts(&of_enclosing("")),
+            ["70:170,1770", "71:171,1771", "72:172,1772"]
+        );
         // Not a top-k: all the rows, or the first of the groups.
         for tail in ["", "group by d.id order by d.id limit 7"] {
             let plan = plan(&alice[0], tail).join("\n");

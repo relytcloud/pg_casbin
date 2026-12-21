@@ -811,16 +811,26 @@ unsafe fn orders_an_index(operator: Oid) -> bool {
     orders
 }
 
-/// Turns each `key IN (WITH keys AS (..) <allowed query>)` of `checks` among the conjuncts of
+/// Turns each `key IN (WITH .. SELECT key FROM <allowed>)` of `checks` among the conjuncts of
 /// the WHERE of `query`, if a top-k, into
 ///
 /// ```sql
-/// COALESCE(key IN (WITH keys AS (..) <allowed query>), false)
+/// COALESCE(key IN (WITH .. SELECT key FROM <allowed>), false)
 /// ```
 ///
 /// which the planner keeps a filter that probes the hashed keys, so that the rows may come in
 /// the order of an index and stop at the LIMIT. As a join, they come in that order only where
 /// each is compared with every allowed key.
+///
+/// With no key allowed, such a scan would read every row to return none. The CTEs become those
+/// of `query` where they can (see `raise_ctes`), for the keys to be read once by the filter
+/// and by a test that the planner evaluates before the scan:
+///
+/// ```sql
+/// WITH .., <allowed> AS MATERIALIZED (..)
+/// SELECT .. WHERE EXISTS (SELECT FROM <allowed>)
+///   AND COALESCE(key IN (SELECT key FROM <allowed>), false)
+/// ```
 pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
     query: *mut pg_sys::Query,
     checks: &[*mut pg_sys::Node],
@@ -840,10 +850,20 @@ pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
     {
         return;
     }
-    jointree.quals = make_and(quals.into_iter().map(|qual| {
+    jointree.quals = make_and(quals.into_iter().flat_map(|qual| {
         if !allowed_among_keys.contains(&qual) {
-            return qual;
+            return vec![qual];
         }
+        let allowed_query = (*qual.cast::<pg_sys::SubLink>()).subselect.cast();
+        let any_allowed = raise_ctes(allowed_query, query).then(|| {
+            let mut any_allowed = PgBox::<pg_sys::SubLink>::alloc_node(NodeTag::T_SubLink);
+            any_allowed.subLinkType = pg_sys::SubLinkType::EXISTS_SUBLINK;
+            let selects_allowed = pg_sys::copyObjectImpl(allowed_query.cast());
+            (*selects_allowed.cast::<pg_sys::Query>()).targetList = null_mut();
+            any_allowed.subselect = selects_allowed.cast();
+            any_allowed.location = -1;
+            any_allowed.into_pg().cast()
+        });
         let mut allowed = PgBox::<pg_sys::CoalesceExpr>::alloc_node(NodeTag::T_CoalesceExpr);
         allowed.coalescetype = pg_sys::BOOLOID;
         allowed.args = pg_sys::lappend(
@@ -851,8 +871,82 @@ pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
             pg_sys::makeBoolConst(false, false).cast(),
         );
         allowed.location = -1;
-        allowed.into_pg().cast()
+        any_allowed
+            .into_iter()
+            .chain([allowed.into_pg().cast()])
+            .collect()
     }));
+}
+
+/// Makes the CTEs of `allowed_among_keys`, a `WITH .. SELECT key FROM <allowed>` that is a
+/// subquery of `query`, CTEs of `query`, the last of them materialized, and returns whether it
+/// did. It does not where a CTE of `query` has the name of one of them, or where one reads a
+/// column of an enclosing query, as it would be read again for each row of that.
+unsafe fn raise_ctes(allowed_among_keys: *mut pg_sys::Query, query: *mut pg_sys::Query) -> bool {
+    let cte_list = |query: *mut pg_sys::Query| {
+        PgList::<pg_sys::CommonTableExpr>::from_pg((*query).cteList)
+            .iter_ptr()
+            .collect_vec()
+    };
+    let ctes = cte_list(allowed_among_keys);
+    let name = |cte: &*mut pg_sys::CommonTableExpr| CStr::from_ptr((**cte).ctename);
+    let named_alike = cte_list(query)
+        .iter()
+        .any(|cte| ctes.iter().any(|raised| name(raised) == name(cte)));
+    let mut depth = 0u32;
+    if named_alike
+        || ctes
+            .iter()
+            .any(|&cte| reads_enclosing_query((*cte).ctequery, (&raw mut depth).cast()))
+    {
+        return false;
+    }
+    for &cte in &ctes {
+        // The references among the CTEs stay one query up, the others come one nearer.
+        let mut references = CteReferences {
+            levels_up: 1,
+            visit: &mut |reference: *mut pg_sys::RangeTblEntry| (*reference).ctelevelsup += 1,
+        };
+        visit_cte_references((*cte).ctequery, (&raw mut references).cast());
+        pg_sys::IncrementVarSublevelsUp((*cte).ctequery, -1, 1);
+        (*query).cteList = pg_sys::lappend((*query).cteList, cte.cast());
+    }
+    let allowed = *ctes.last().expect("the CTE of the keys allowed");
+    (*allowed).ctematerialized = pg_sys::CTEMaterialize::CTEMaterializeAlways;
+    // The filter and the test that there is a key.
+    (*allowed).cterefcount = 2;
+    (*allowed_among_keys).cteList = null_mut();
+    for reference in
+        PgList::<pg_sys::RangeTblEntry>::from_pg((*allowed_among_keys).rtable).iter_ptr()
+    {
+        (*reference).ctelevelsup = 1;
+    }
+    true
+}
+
+/// Whether `node` reads a column of a query above the one it is of. `context` is how many
+/// queries of `node` enclose it, a `u32`.
+#[pg_guard]
+unsafe extern "C-unwind" fn reads_enclosing_query(
+    node: *mut pg_sys::Node,
+    context: *mut c_void,
+) -> bool {
+    let depth = context.cast::<u32>();
+    match node.as_ref().map(|node| node.type_) {
+        Some(NodeTag::T_Var) => (*node.cast::<pg_sys::Var>()).varlevelsup >= *depth,
+        Some(NodeTag::T_Query) => {
+            *depth += 1;
+            let reads = pg_sys::query_tree_walker_impl(
+                node.cast(),
+                Some(reads_enclosing_query),
+                context,
+                0,
+            );
+            *depth -= 1;
+            reads
+        }
+        _ => pg_sys::expression_tree_walker_impl(node, Some(reads_enclosing_query), context),
+    }
 }
 
 /// The keys CTE of `allowed_among_keys`, a `WITH keys AS (..) <allowed query>`.
