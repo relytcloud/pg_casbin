@@ -1,7 +1,6 @@
 -- Top-k full-text search over the items a user may read, with a ParadeDB (pg_search) BM25 index.
--- pg_search ranks inside the index only when LIMIT sits right above its scan. With enforce
--- inlined as a semi-join it would return every match, unordered, for a top-N sort; the query
--- checks its best matches first instead (see pgcasbin.overfetch).
+-- enforce is inlined as a semi-join with the items allowed among the matches: the scan returns
+-- every match, and the allowed ones are sorted for the top k.
 create extension pg_search cascade;
 NOTICE:  installing required extension "vector"
 set max_parallel_workers_per_gather = 0;
@@ -55,597 +54,379 @@ select 'u10', id from item where folder < 10 union all
 select 'u1', id from item where folder = 7 union all
 select 'u01', i from generate_series(1001, 1010) i union all
 select 'u5', id from u5;
--- For u50 and u10 the scan ranks inside the index, and its best 100 matches are checked until 10
--- are allowed. The items of u1 and u01 are few enough for enforce to list them, and the list
--- is all the check would allow, so pg_search filters by their keys and ranks inside the index,
--- reading k rows.
+-- Users who may read many items and few.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-                                                                                                         QUERY PLAN                                                                                                         
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Merge Append (actual rows=10 loops=1)
-   Sort Key: best100.c2 DESC, best100.c1
-   CTE best100
-     ->  Limit (actual rows=10 loops=1)
-           InitPlan 1
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                         Filter: (member = 'u50'::text)
-                         Rows Removed by Filter: 5
-           ->  Nested Loop Semi Join (actual rows=10 loops=1)
-                 ->  Subquery Scan on a (actual rows=22 loops=1)
-                       Filter: (a.x0 IS NOT NULL)
-                       ->  Limit (actual rows=22 loops=1)
-                             ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=22 loops=1)
-                                   Table: item
-                                   Index: item_bm25_idx
-                                   Segments:
-                                     Included: 1
-                                     Pruned: 0
-                                   Heap Fetches: 22
-                                   Exec Method: TopKScanExecState
-                                   Scores: true
-                                      TopK Order By: pdb.score() desc, id asc
-                                      TopK Limit: 100
-                                      Queries: 1
-                                   Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                 ->  Nested Loop (actual rows=0 loops=22)
-                       ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_1 (actual rows=1 loops=22)
-                             Index Cond: (member = (a.x0)::text)
-                             Heap Fetches: 22
-                       ->  Append (actual rows=0 loops=22)
-                             ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_1 (actual rows=0 loops=22)
-                                   Index Cond: ((obj = c1_1.role) AND (sub = ANY ((InitPlan 1).col1)) AND (act = 'read'::text))
-                                   Heap Fetches: 10
-                             ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=12)
-                                   Filter: (c1_1.role = "*SELECT* 2_1"."?column?_2")
-                                   ->  Result (actual rows=0 loops=12)
-                                         One-Time Filter: false
-   CTE best1000
-     ->  Limit (never executed)
-           InitPlan 3
-             ->  Append (never executed)
-                   ->  Result (never executed)
-                   ->  Seq Scan on _role_closure_docs__g c_1 (never executed)
-                         Filter: (member = 'u50'::text)
-           ->  Nested Loop Semi Join (never executed)
-                 ->  Subquery Scan on a_1 (never executed)
-                       Filter: (a_1.x0 IS NOT NULL)
-                       ->  Limit (never executed)
-                             ->  Custom Scan (ParadeDB Base Scan) on item item_1 (never executed)
-                                   Table: item
-                                   Index: item_bm25_idx
-                                   Segments:
-                                     Included: 0
-                                     Pruned: 0
-                                   Heap Fetches: 0
-                                   Exec Method: TopKScanExecState
-                                   Scores: true
-                                      TopK Order By: pdb.score() desc, id asc
-                                      TopK Limit: 1000
-                                      Queries: 0
-                                   Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                 ->  Nested Loop (never executed)
-                       ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_2 (never executed)
-                             Index Cond: (member = (a_1.x0)::text)
-                             Heap Fetches: 0
-                       ->  Append (never executed)
-                             ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_2 (never executed)
-                                   Index Cond: ((obj = c1_2.role) AND (sub = ANY ((InitPlan 3).col1)) AND (act = 'read'::text))
-                                   Heap Fetches: 0
-                             ->  Subquery Scan on "*SELECT* 2_2" (never executed)
-                                   Filter: (c1_2.role = "*SELECT* 2_2"."?column?_2")
-                                   ->  Result (never executed)
-                                         One-Time Filter: false
-   ->  Limit (actual rows=10 loops=1)
-         InitPlan 5
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_1 (actual rows=10 loops=1)
-         ->  Result (actual rows=10 loops=1)
-               One-Time Filter: ((InitPlan 5).col1 >= 10)
-               ->  CTE Scan on best100 (actual rows=10 loops=1)
-   ->  Limit (actual rows=0 loops=1)
-         InitPlan 6
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_2 (actual rows=10 loops=1)
-         InitPlan 7
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_1 (never executed)
-         ->  Result (actual rows=0 loops=1)
-               One-Time Filter: (((InitPlan 6).col1 < 10) AND ((InitPlan 7).col1 >= 10))
-               ->  CTE Scan on best1000 (never executed)
-   ->  Limit (actual rows=0 loops=1)
-         CTE rows
-           ->  Custom Scan (ParadeDB Base Scan) on item item_2 (never executed)
-                 Table: item
-                 Index: item_bm25_idx
-                 Segments:
-                   Included: 0
-                   Pruned: 0
-                 Heap Fetches: 0
-                 Exec Method: ColumnarExecState
-                 Columnar: id
-                 Scores: true
-                 Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-         InitPlan 9
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_3 (actual rows=10 loops=1)
-         InitPlan 10
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_2 (never executed)
-         InitPlan 11
-           ->  Append (never executed)
-                 ->  Result (never executed)
-                 ->  Seq Scan on _role_closure_docs__g c_2 (never executed)
-                       Filter: (member = 'u50'::text)
-         ->  Sort (actual rows=0 loops=1)
-               Sort Key: rows.c2 DESC, rows.c1
-               Sort Method: quicksort  Memory: 25kB
-               ->  Result (actual rows=0 loops=1)
-                     One-Time Filter: (((InitPlan 9).col1 < 10) AND ((InitPlan 10).col1 < 10))
-                     ->  Hash Semi Join (never executed)
-                           Hash Cond: ((rows.x0)::text = c1.member)
-                           ->  CTE Scan on rows (never executed)
-                                 Filter: (x0 IS NOT NULL)
-                           ->  Hash (never executed)
-                                 ->  Hash Join (never executed)
-                                       Hash Cond: (rule_docs__p.obj = c1.role)
-                                       ->  Append (never executed)
-                                             ->  Seq Scan on rule_docs__p (never executed)
-                                                   Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 11).col1)))
-                                             ->  Subquery Scan on "*SELECT* 2" (never executed)
-                                                   ->  Result (never executed)
-                                                         One-Time Filter: false
-                                       ->  Hash (never executed)
-                                             ->  Seq Scan on _role_closure_docs__g2 c1 (never executed)
-(136 rows)
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u50'::text AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
+                                                                                                                                                  QUERY PLAN                                                                                                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=2117 loops=1)
+               Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                     Table: item
+                     Index: item_bm25_idx
+                     Segments:
+                       Included: 1
+                       Pruned: 0
+                     Heap Fetches: 4364
+                     Exec Method: NormalScanExecState
+                     Scores: true
+                     Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+               ->  Hash (actual rows=5000 loops=1)
+                     Buckets: 8192 (originally 2048)  Batches: 1 (originally 1)  Memory Usage: 245kB
+                     ->  HashAggregate (actual rows=5001 loops=1)
+                           Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                           Batches: 1  Memory Usage: 465kB
+                           ->  Nested Loop (actual rows=5050 loops=1)
+                                 ->  Hash Join (actual rows=50 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=1171 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u50'::text)
+                                                   Rows Removed by Filter: 5
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=50)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 5050
+(34 rows)
 
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-                                                                                                         QUERY PLAN                                                                                                         
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Merge Append (actual rows=10 loops=1)
-   Sort Key: best100.c2 DESC, best100.c1
-   CTE best100
-     ->  Limit (actual rows=10 loops=1)
-           InitPlan 1
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                         Filter: (member = 'u10'::text)
-                         Rows Removed by Filter: 5
-           ->  Nested Loop Semi Join (actual rows=10 loops=1)
-                 ->  Subquery Scan on a (actual rows=65 loops=1)
-                       Filter: (a.x0 IS NOT NULL)
-                       ->  Limit (actual rows=65 loops=1)
-                             ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=65 loops=1)
-                                   Table: item
-                                   Index: item_bm25_idx
-                                   Segments:
-                                     Included: 1
-                                     Pruned: 0
-                                   Heap Fetches: 65
-                                   Exec Method: TopKScanExecState
-                                   Scores: true
-                                      TopK Order By: pdb.score() desc, id asc
-                                      TopK Limit: 100
-                                      Queries: 1
-                                   Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                 ->  Nested Loop (actual rows=0 loops=65)
-                       ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_1 (actual rows=1 loops=65)
-                             Index Cond: (member = (a.x0)::text)
-                             Heap Fetches: 65
-                       ->  Append (actual rows=0 loops=65)
-                             ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_1 (actual rows=0 loops=65)
-                                   Index Cond: ((obj = c1_1.role) AND (sub = ANY ((InitPlan 1).col1)) AND (act = 'read'::text))
-                                   Heap Fetches: 10
-                             ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=55)
-                                   Filter: (c1_1.role = "*SELECT* 2_1"."?column?_2")
-                                   ->  Result (actual rows=0 loops=55)
-                                         One-Time Filter: false
-   CTE best1000
-     ->  Limit (never executed)
-           InitPlan 3
-             ->  Append (never executed)
-                   ->  Result (never executed)
-                   ->  Seq Scan on _role_closure_docs__g c_1 (never executed)
-                         Filter: (member = 'u10'::text)
-           ->  Nested Loop Semi Join (never executed)
-                 ->  Subquery Scan on a_1 (never executed)
-                       Filter: (a_1.x0 IS NOT NULL)
-                       ->  Limit (never executed)
-                             ->  Custom Scan (ParadeDB Base Scan) on item item_1 (never executed)
-                                   Table: item
-                                   Index: item_bm25_idx
-                                   Segments:
-                                     Included: 0
-                                     Pruned: 0
-                                   Heap Fetches: 0
-                                   Exec Method: TopKScanExecState
-                                   Scores: true
-                                      TopK Order By: pdb.score() desc, id asc
-                                      TopK Limit: 1000
-                                      Queries: 0
-                                   Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                 ->  Nested Loop (never executed)
-                       ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_2 (never executed)
-                             Index Cond: (member = (a_1.x0)::text)
-                             Heap Fetches: 0
-                       ->  Append (never executed)
-                             ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_2 (never executed)
-                                   Index Cond: ((obj = c1_2.role) AND (sub = ANY ((InitPlan 3).col1)) AND (act = 'read'::text))
-                                   Heap Fetches: 0
-                             ->  Subquery Scan on "*SELECT* 2_2" (never executed)
-                                   Filter: (c1_2.role = "*SELECT* 2_2"."?column?_2")
-                                   ->  Result (never executed)
-                                         One-Time Filter: false
-   ->  Limit (actual rows=10 loops=1)
-         InitPlan 5
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_1 (actual rows=10 loops=1)
-         ->  Result (actual rows=10 loops=1)
-               One-Time Filter: ((InitPlan 5).col1 >= 10)
-               ->  CTE Scan on best100 (actual rows=10 loops=1)
-   ->  Limit (actual rows=0 loops=1)
-         InitPlan 6
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_2 (actual rows=10 loops=1)
-         InitPlan 7
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_1 (never executed)
-         ->  Result (actual rows=0 loops=1)
-               One-Time Filter: (((InitPlan 6).col1 < 10) AND ((InitPlan 7).col1 >= 10))
-               ->  CTE Scan on best1000 (never executed)
-   ->  Limit (actual rows=0 loops=1)
-         CTE rows
-           ->  Custom Scan (ParadeDB Base Scan) on item item_2 (never executed)
-                 Table: item
-                 Index: item_bm25_idx
-                 Segments:
-                   Included: 0
-                   Pruned: 0
-                 Heap Fetches: 0
-                 Exec Method: ColumnarExecState
-                 Columnar: id
-                 Scores: true
-                 Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-         InitPlan 9
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_3 (actual rows=10 loops=1)
-         InitPlan 10
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_2 (never executed)
-         InitPlan 11
-           ->  Append (never executed)
-                 ->  Result (never executed)
-                 ->  Seq Scan on _role_closure_docs__g c_2 (never executed)
-                       Filter: (member = 'u10'::text)
-         ->  Sort (actual rows=0 loops=1)
-               Sort Key: rows.c2 DESC, rows.c1
-               Sort Method: quicksort  Memory: 25kB
-               ->  Result (actual rows=0 loops=1)
-                     One-Time Filter: (((InitPlan 9).col1 < 10) AND ((InitPlan 10).col1 < 10))
-                     ->  Hash Semi Join (never executed)
-                           Hash Cond: ((rows.x0)::text = c1.member)
-                           ->  CTE Scan on rows (never executed)
-                                 Filter: (x0 IS NOT NULL)
-                           ->  Hash (never executed)
-                                 ->  Hash Join (never executed)
-                                       Hash Cond: (rule_docs__p.obj = c1.role)
-                                       ->  Append (never executed)
-                                             ->  Seq Scan on rule_docs__p (never executed)
-                                                   Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 11).col1)))
-                                             ->  Subquery Scan on "*SELECT* 2" (never executed)
-                                                   ->  Result (never executed)
-                                                         One-Time Filter: false
-                                       ->  Hash (never executed)
-                                             ->  Seq Scan on _role_closure_docs__g2 c1 (never executed)
-(136 rows)
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u10'::text AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
+                                                                                                                                                  QUERY PLAN                                                                                                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=313 loops=1)
+               Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                     Table: item
+                     Index: item_bm25_idx
+                     Segments:
+                       Included: 1
+                       Pruned: 0
+                     Heap Fetches: 4364
+                     Exec Method: NormalScanExecState
+                     Scores: true
+                     Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+               ->  Hash (actual rows=1000 loops=1)
+                     Buckets: 2048  Batches: 1  Memory Usage: 53kB
+                     ->  HashAggregate (actual rows=1001 loops=1)
+                           Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                           Batches: 1  Memory Usage: 177kB
+                           ->  Nested Loop (actual rows=1010 loops=1)
+                                 ->  Hash Join (actual rows=10 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=1171 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u10'::text)
+                                                   Rows Removed by Filter: 5
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=10)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 1010
+(34 rows)
 
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u1', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-                                                                                                                                                                      QUERY PLAN                                                                                                                                                                       
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u1'::text AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
+                                                                                                                                                  QUERY PLAN                                                                                                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
-   InitPlan 2
-     ->  Subquery Scan on valid (actual rows=100 loops=1)
-           Filter: ((valid.key)::text = valid.v)
-           ->  Nested Loop (actual rows=100 loops=1)
-                 InitPlan 1
-                   ->  Append (actual rows=2 loops=1)
-                         ->  Result (actual rows=1 loops=1)
-                         ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                               Filter: (member = 'u1'::text)
-                               Rows Removed by Filter: 5
-                 ->  Append (actual rows=1 loops=1)
-                       ->  Seq Scan on rule_docs__p (actual rows=1 loops=1)
-                             Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                             Rows Removed by Filter: 1170
-                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                             ->  Result (actual rows=0 loops=1)
-                                   One-Time Filter: false
-                 ->  Subquery Scan on listed (actual rows=100 loops=1)
-                       Filter: pg_input_is_valid(listed.v, 'integer'::text)
-                       Rows Removed by Filter: 1
-                       ->  Bitmap Heap Scan on _role_closure_docs__g2 c_1 (actual rows=101 loops=1)
-                             Recheck Cond: (role = rule_docs__p.obj)
-                             Heap Blocks: exact=55
-                             ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=101 loops=1)
-                                   Index Cond: (role = rule_docs__p.obj)
-   ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=10 loops=1)
-         Table: item
-         Index: item_bm25_idx
-         Segments:
-           Included: 1
-           Pruned: 0
-         Heap Fetches: 10
-         Exec Method: TopKScanExecState
-         Scores: true
-            TopK Order By: pdb.score() desc, id asc
-            TopK Limit: 10
-            Queries: 1
-         Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $3, false)"}}}]}}
-(39 rows)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=38 loops=1)
+               Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                     Table: item
+                     Index: item_bm25_idx
+                     Segments:
+                       Included: 1
+                       Pruned: 0
+                     Heap Fetches: 4364
+                     Exec Method: NormalScanExecState
+                     Scores: true
+                     Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+               ->  Hash (actual rows=100 loops=1)
+                     Buckets: 2048  Batches: 1  Memory Usage: 20kB
+                     ->  HashAggregate (actual rows=101 loops=1)
+                           Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                           Batches: 1  Memory Usage: 121kB
+                           ->  Nested Loop (actual rows=101 loops=1)
+                                 ->  Hash Join (actual rows=1 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=1171 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u1'::text)
+                                                   Rows Removed by Filter: 5
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=1)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 101
+(34 rows)
 
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u01', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-                                                                                                                                                                      QUERY PLAN                                                                                                                                                                       
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u01'::text AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
+                                                                                                                                                  QUERY PLAN                                                                                                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=4 loops=1)
-   InitPlan 2
-     ->  Subquery Scan on valid (actual rows=10 loops=1)
-           Filter: ((valid.key)::text = valid.v)
-           ->  Nested Loop (actual rows=10 loops=1)
-                 InitPlan 1
-                   ->  Append (actual rows=2 loops=1)
-                         ->  Result (actual rows=1 loops=1)
-                         ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                               Filter: (member = 'u01'::text)
-                               Rows Removed by Filter: 5
-                 ->  Append (actual rows=10 loops=1)
-                       ->  Seq Scan on rule_docs__p (actual rows=10 loops=1)
-                             Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                             Rows Removed by Filter: 1161
-                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                             ->  Result (actual rows=0 loops=1)
-                                   One-Time Filter: false
-                 ->  Subquery Scan on listed (actual rows=1 loops=10)
-                       Filter: pg_input_is_valid(listed.v, 'integer'::text)
-                       ->  Bitmap Heap Scan on _role_closure_docs__g2 c_1 (actual rows=1 loops=10)
-                             Recheck Cond: (role = rule_docs__p.obj)
-                             Heap Blocks: exact=10
-                             ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=1 loops=10)
-                                   Index Cond: (role = rule_docs__p.obj)
-   ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4 loops=1)
-         Table: item
-         Index: item_bm25_idx
-         Segments:
-           Included: 1
-           Pruned: 0
-         Heap Fetches: 4
-         Exec Method: TopKScanExecState
-         Scores: true
-            TopK Order By: pdb.score() desc, id asc
-            TopK Limit: 10
-            Queries: 1
-         Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $3, false)"}}}]}}
-(38 rows)
+   ->  Sort (actual rows=4 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: quicksort  Memory: 25kB
+         ->  Hash Join (actual rows=4 loops=1)
+               Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                     Table: item
+                     Index: item_bm25_idx
+                     Segments:
+                       Included: 1
+                       Pruned: 0
+                     Heap Fetches: 4364
+                     Exec Method: NormalScanExecState
+                     Scores: true
+                     Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+               ->  Hash (actual rows=10 loops=1)
+                     Buckets: 2048  Batches: 1  Memory Usage: 17kB
+                     ->  HashAggregate (actual rows=10 loops=1)
+                           Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                           Batches: 1  Memory Usage: 121kB
+                           ->  Nested Loop (actual rows=10 loops=1)
+                                 ->  Hash Join (actual rows=10 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=1171 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u01'::text)
+                                                   Rows Removed by Filter: 5
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=1 loops=10)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 10
+(34 rows)
 
--- Two checks are post-filtered as one: the best matches that both allow.
+reset client_min_messages;
+-- Two checks: the best matches that both allow.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
   and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-                                                                                                            QUERY PLAN                                                                                                            
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Merge Append (actual rows=10 loops=1)
-   Sort Key: best100.c2 DESC, best100.c1
-   CTE best100
-     ->  Limit (actual rows=10 loops=1)
-           InitPlan 1
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                         Filter: (member = 'u50'::text)
-                         Rows Removed by Filter: 5
-           InitPlan 2
-             ->  Append (actual rows=2 loops=1)
-                   ->  Result (actual rows=1 loops=1)
-                   ->  Seq Scan on _role_closure_docs__g c_1 (actual rows=1 loops=1)
-                         Filter: (member = 'u10'::text)
-                         Rows Removed by Filter: 5
-           ->  Nested Loop Semi Join (actual rows=10 loops=1)
-                 ->  Nested Loop Semi Join (actual rows=35 loops=1)
-                       ->  Subquery Scan on a (actual rows=65 loops=1)
-                             Filter: ((a.x0 IS NOT NULL) AND (a.x0 IS NOT NULL))
-                             ->  Limit (actual rows=65 loops=1)
-                                   ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=65 loops=1)
-                                         Table: item
-                                         Index: item_bm25_idx
-                                         Segments:
-                                           Included: 1
-                                           Pruned: 0
-                                         Heap Fetches: 65
-                                         Exec Method: TopKScanExecState
-                                         Scores: true
-                                            TopK Order By: pdb.score() desc, id asc
-                                            TopK Limit: 100
-                                            Queries: 1
-                                         Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                       ->  Nested Loop (actual rows=1 loops=65)
-                             ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_2 (actual rows=1 loops=65)
-                                   Index Cond: (member = (a.x0)::text)
-                                   Heap Fetches: 65
-                             ->  Append (actual rows=1 loops=65)
-                                   ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_2 (actual rows=1 loops=65)
-                                         Index Cond: ((obj = c1_2.role) AND (sub = ANY ((InitPlan 1).col1)) AND (act = 'read'::text))
-                                         Heap Fetches: 35
-                                   ->  Subquery Scan on "*SELECT* 2_2" (actual rows=0 loops=30)
-                                         Filter: (c1_2.role = "*SELECT* 2_2"."?column?_2")
-                                         ->  Result (actual rows=0 loops=30)
-                                               One-Time Filter: false
-                 ->  Nested Loop (actual rows=0 loops=35)
-                       ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_3 (actual rows=1 loops=35)
-                             Index Cond: (member = c1_2.member)
-                             Heap Fetches: 35
-                       ->  Append (actual rows=0 loops=35)
-                             ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_3 (actual rows=0 loops=35)
-                                   Index Cond: ((obj = c1_3.role) AND (sub = ANY ((InitPlan 2).col1)) AND (act = 'read'::text))
-                                   Heap Fetches: 10
-                             ->  Subquery Scan on "*SELECT* 2_3" (actual rows=0 loops=25)
-                                   Filter: (c1_3.role = "*SELECT* 2_3"."?column?_2")
-                                   ->  Result (actual rows=0 loops=25)
-                                         One-Time Filter: false
-   CTE best1000
-     ->  Limit (never executed)
-           InitPlan 4
-             ->  Append (never executed)
-                   ->  Result (never executed)
-                   ->  Seq Scan on _role_closure_docs__g c_2 (never executed)
-                         Filter: (member = 'u50'::text)
-           InitPlan 5
-             ->  Append (never executed)
-                   ->  Result (never executed)
-                   ->  Seq Scan on _role_closure_docs__g c_3 (never executed)
-                         Filter: (member = 'u10'::text)
-           ->  Nested Loop Semi Join (never executed)
-                 ->  Nested Loop Semi Join (never executed)
-                       ->  Subquery Scan on a_1 (never executed)
-                             Filter: ((a_1.x0 IS NOT NULL) AND (a_1.x0 IS NOT NULL))
-                             ->  Limit (never executed)
-                                   ->  Custom Scan (ParadeDB Base Scan) on item item_1 (never executed)
-                                         Table: item
-                                         Index: item_bm25_idx
-                                         Segments:
-                                           Included: 0
-                                           Pruned: 0
-                                         Heap Fetches: 0
-                                         Exec Method: TopKScanExecState
-                                         Scores: true
-                                            TopK Order By: pdb.score() desc, id asc
-                                            TopK Limit: 1000
-                                            Queries: 0
-                                         Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                       ->  Nested Loop (never executed)
-                             ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_4 (never executed)
-                                   Index Cond: (member = (a_1.x0)::text)
-                                   Heap Fetches: 0
-                             ->  Append (never executed)
-                                   ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_4 (never executed)
-                                         Index Cond: ((obj = c1_4.role) AND (sub = ANY ((InitPlan 4).col1)) AND (act = 'read'::text))
-                                         Heap Fetches: 0
-                                   ->  Subquery Scan on "*SELECT* 2_4" (never executed)
-                                         Filter: (c1_4.role = "*SELECT* 2_4"."?column?_2")
-                                         ->  Result (never executed)
-                                               One-Time Filter: false
-                 ->  Nested Loop (never executed)
-                       ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_5 (never executed)
-                             Index Cond: (member = c1_4.member)
-                             Heap Fetches: 0
-                       ->  Append (never executed)
-                             ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_5 (never executed)
-                                   Index Cond: ((obj = c1_5.role) AND (sub = ANY ((InitPlan 5).col1)) AND (act = 'read'::text))
-                                   Heap Fetches: 0
-                             ->  Subquery Scan on "*SELECT* 2_5" (never executed)
-                                   Filter: (c1_5.role = "*SELECT* 2_5"."?column?_2")
-                                   ->  Result (never executed)
-                                         One-Time Filter: false
-   ->  Limit (actual rows=10 loops=1)
-         InitPlan 7
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_1 (actual rows=10 loops=1)
-         ->  Result (actual rows=10 loops=1)
-               One-Time Filter: ((InitPlan 7).col1 >= 10)
-               ->  CTE Scan on best100 (actual rows=10 loops=1)
-   ->  Limit (actual rows=0 loops=1)
-         InitPlan 8
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_2 (actual rows=10 loops=1)
-         InitPlan 9
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_1 (never executed)
-         ->  Result (actual rows=0 loops=1)
-               One-Time Filter: (((InitPlan 8).col1 < 10) AND ((InitPlan 9).col1 >= 10))
-               ->  CTE Scan on best1000 (never executed)
-   ->  Limit (actual rows=0 loops=1)
-         CTE rows
-           ->  Custom Scan (ParadeDB Base Scan) on item item_2 (never executed)
-                 Table: item
-                 Index: item_bm25_idx
-                 Segments:
-                   Included: 0
-                   Pruned: 0
-                 Heap Fetches: 0
-                 Exec Method: ColumnarExecState
-                 Columnar: id
-                 Scores: true
-                 Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-         InitPlan 11
-           ->  Aggregate (actual rows=1 loops=1)
-                 ->  CTE Scan on best100 best100_3 (actual rows=10 loops=1)
-         InitPlan 12
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_2 (never executed)
-         InitPlan 13
-           ->  Append (never executed)
-                 ->  Result (never executed)
-                 ->  Seq Scan on _role_closure_docs__g c_4 (never executed)
-                       Filter: (member = 'u50'::text)
-         InitPlan 14
-           ->  Append (never executed)
-                 ->  Result (never executed)
-                 ->  Seq Scan on _role_closure_docs__g c_5 (never executed)
-                       Filter: (member = 'u10'::text)
-         ->  Sort (actual rows=0 loops=1)
-               Sort Key: rows.c2 DESC, rows.c1
-               Sort Method: quicksort  Memory: 25kB
-               ->  Result (actual rows=0 loops=1)
-                     One-Time Filter: (((InitPlan 11).col1 < 10) AND ((InitPlan 12).col1 < 10))
-                     ->  Hash Semi Join (never executed)
-                           Hash Cond: (c1_1.member = c1.member)
-                           ->  Hash Semi Join (never executed)
-                                 Hash Cond: ((rows.x0)::text = c1_1.member)
-                                 ->  CTE Scan on rows (never executed)
-                                       Filter: ((x0 IS NOT NULL) AND (x0 IS NOT NULL))
-                                 ->  Hash (never executed)
-                                       ->  Hash Join (never executed)
-                                             Hash Cond: (rule_docs__p_1.obj = c1_1.role)
-                                             ->  Append (never executed)
-                                                   ->  Seq Scan on rule_docs__p rule_docs__p_1 (never executed)
-                                                         Filter: ((act = 'read'::text) AND (sub = ANY ((InitPlan 14).col1)))
-                                                   ->  Subquery Scan on "*SELECT* 2_1" (never executed)
-                                                         ->  Result (never executed)
-                                                               One-Time Filter: false
-                                             ->  Hash (never executed)
-                                                   ->  Seq Scan on _role_closure_docs__g2 c1_1 (never executed)
-                           ->  Hash (never executed)
-                                 ->  Hash Join (never executed)
-                                       Hash Cond: (rule_docs__p.obj = c1.role)
-                                       ->  Append (never executed)
-                                             ->  Seq Scan on rule_docs__p (never executed)
-                                                   Filter: ((act = 'read'::text) AND (sub = ANY ((InitPlan 13).col1)))
-                                             ->  Subquery Scan on "*SELECT* 2" (never executed)
-                                                   ->  Result (never executed)
-                                                         One-Time Filter: false
-                                       ->  Hash (never executed)
-                                             ->  Seq Scan on _role_closure_docs__g2 c1 (never executed)
-(191 rows)
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u50'::text AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed)) AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u10'::text AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
+                                                                                                                                                          QUERY PLAN                                                                                                                                                          
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=313 loops=1)
+               Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+               ->  Hash Join (actual rows=313 loops=1)
+                     Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2_1.member, 'integer'::text) THEN c2_1.member ELSE NULL::text END)::integer)::text = c2_1.member) THEN (CASE WHEN pg_input_is_valid(c2_1.member, 'integer'::text) THEN c2_1.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+                     ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                           Table: item
+                           Index: item_bm25_idx
+                           Segments:
+                             Included: 1
+                             Pruned: 0
+                           Heap Fetches: 4364
+                           Exec Method: NormalScanExecState
+                           Scores: true
+                           Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+                     ->  Hash (actual rows=1000 loops=1)
+                           Buckets: 2048  Batches: 1  Memory Usage: 53kB
+                           ->  HashAggregate (actual rows=1001 loops=1)
+                                 Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2_1.member, 'integer'::text) THEN c2_1.member ELSE NULL::text END)::integer)::text = c2_1.member) THEN (CASE WHEN pg_input_is_valid(c2_1.member, 'integer'::text) THEN c2_1.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                                 Batches: 1  Memory Usage: 177kB
+                                 ->  Nested Loop (actual rows=1010 loops=1)
+                                       ->  Hash Join (actual rows=10 loops=1)
+                                             Hash Cond: (p_1.sub = c1_1.role)
+                                             ->  Seq Scan on rule_docs__p p_1 (actual rows=1171 loops=1)
+                                                   Filter: (act = 'read'::text)
+                                             ->  Hash (actual rows=1 loops=1)
+                                                   Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                   ->  Seq Scan on _role_closure_docs__g c1_1 (actual rows=1 loops=1)
+                                                         Filter: (member = 'u10'::text)
+                                                         Rows Removed by Filter: 5
+                                       ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2_1 (actual rows=101 loops=10)
+                                             Index Cond: (role = p_1.obj)
+                                             Heap Fetches: 1010
+               ->  Hash (actual rows=5000 loops=1)
+                     Buckets: 8192 (originally 2048)  Batches: 1 (originally 1)  Memory Usage: 245kB
+                     ->  HashAggregate (actual rows=5001 loops=1)
+                           Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                           Batches: 1  Memory Usage: 465kB
+                           ->  Nested Loop (actual rows=5050 loops=1)
+                                 ->  Hash Join (actual rows=50 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=1171 loops=1)
+                                             Filter: (act = 'read'::text)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u50'::text)
+                                                   Rows Removed by Filter: 5
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=50)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 5050
+(54 rows)
 
+reset client_min_messages;
 select array(select id from item
     where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
       and pgcasbin.enforce(array['u10', item.id::text, 'read'], 'docs')
@@ -653,241 +434,84 @@ select array(select id from item
   = array(select id from item
     where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u10'))
     order by pdb.score(id) desc, id limit 10) as same;
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, item)
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
  same 
 ------
  t
 (1 row)
 
--- A generic plan, taking the user as a parameter, holds a copy for few items and one for many,
--- and runs one: for u01 the first, ranking inside the index among the items listed.
+-- A generic plan, taking the user as a parameter.
 set plan_cache_mode = force_generic_plan;
 prepare search(text) as
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off) execute search('u01');
-                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                 
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Merge Append (actual rows=4 loops=1)
-   Sort Key: rows.c2 DESC, rows.c1
-   CTE g
-     ->  Result (actual rows=1 loops=1)
-           InitPlan 2
-             ->  Aggregate (actual rows=1 loops=1)
-                   ->  Limit (actual rows=10 loops=1)
-                         InitPlan 1
-                           ->  Append (actual rows=2 loops=1)
-                                 ->  Result (actual rows=1 loops=1)
-                                 ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                                       Filter: (member = $1)
-                                       Rows Removed by Filter: 5
-                         ->  Nested Loop (actual rows=10 loops=1)
-                               ->  Append (actual rows=10 loops=1)
-                                     ->  Seq Scan on rule_docs__p rule_docs__p_1 (actual rows=10 loops=1)
-                                           Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 1).col1)))
-                                           Rows Removed by Filter: 1161
-                                     ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=1)
-                                           ->  Result (actual rows=0 loops=1)
-                                                 One-Time Filter: false
-                               ->  Bitmap Heap Scan on _role_closure_docs__g2 c_1 (actual rows=1 loops=10)
-                                     Recheck Cond: (role = rule_docs__p_1.obj)
-                                     Heap Blocks: exact=10
-                                     ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=1 loops=10)
-                                           Index Cond: (role = rule_docs__p_1.obj)
-   CTE best100
-     ->  Limit (never executed)
-           InitPlan 4
-             ->  Append (never executed)
-                   ->  Result (never executed)
-                   ->  Seq Scan on _role_closure_docs__g c_2 (never executed)
-                         Filter: (member = $1)
-           ->  Result (never executed)
-                 One-Time Filter: ($1 IS NOT NULL)
-                 ->  Nested Loop Semi Join (never executed)
-                       ->  Subquery Scan on a (never executed)
-                             Filter: (a.x0 IS NOT NULL)
-                             ->  Limit (never executed)
-                                   ->  Custom Scan (ParadeDB Base Scan) on item (never executed)
-                                         Table: item
-                                         Index: item_bm25_idx
-                                         Segments:
-                                           Included: 0
-                                           Pruned: 0
-                                         Heap Fetches: 0
-                                         Exec Method: TopKScanExecState
-                                         Scores: true
-                                            TopK Order By: pdb.score() desc, id asc
-                                            TopK Limit: 100
-                                            Queries: 0
-                                         Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                       ->  Nested Loop (never executed)
-                             ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_1 (never executed)
-                                   Index Cond: (member = (a.x0)::text)
-                                   Heap Fetches: 0
-                             ->  Append (never executed)
-                                   ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_2 (never executed)
-                                         Index Cond: ((obj = c1_1.role) AND (sub = ANY ((InitPlan 4).col1)) AND (act = 'read'::text))
-                                         Heap Fetches: 0
-                                   ->  Subquery Scan on "*SELECT* 2_2" (never executed)
-                                         Filter: (c1_1.role = "*SELECT* 2_2"."?column?_2")
-                                         ->  Result (never executed)
-                                               One-Time Filter: false
-   CTE best1000
-     ->  Limit (never executed)
-           InitPlan 6
-             ->  Append (never executed)
-                   ->  Result (never executed)
-                   ->  Seq Scan on _role_closure_docs__g c_3 (never executed)
-                         Filter: (member = $1)
-           ->  Result (never executed)
-                 One-Time Filter: ($1 IS NOT NULL)
-                 ->  Nested Loop Semi Join (never executed)
-                       ->  Subquery Scan on a_1 (never executed)
-                             Filter: (a_1.x0 IS NOT NULL)
-                             ->  Limit (never executed)
-                                   ->  Custom Scan (ParadeDB Base Scan) on item item_1 (never executed)
-                                         Table: item
-                                         Index: item_bm25_idx
-                                         Segments:
-                                           Included: 0
-                                           Pruned: 0
-                                         Heap Fetches: 0
-                                         Exec Method: TopKScanExecState
-                                         Scores: true
-                                            TopK Order By: pdb.score() desc, id asc
-                                            TopK Limit: 1000
-                                            Queries: 0
-                                         Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                       ->  Nested Loop (never executed)
-                             ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c1_2 (never executed)
-                                   Index Cond: (member = (a_1.x0)::text)
-                                   Heap Fetches: 0
-                             ->  Append (never executed)
-                                   ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p rule_docs__p_3 (never executed)
-                                         Index Cond: ((obj = c1_2.role) AND (sub = ANY ((InitPlan 6).col1)) AND (act = 'read'::text))
-                                         Heap Fetches: 0
-                                   ->  Subquery Scan on "*SELECT* 2_3" (never executed)
-                                         Filter: (c1_2.role = "*SELECT* 2_3"."?column?_2")
-                                         ->  Result (never executed)
-                                               One-Time Filter: false
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND $1 IS NOT NULL AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = $1 AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
+                                                                                                                                                     QUERY PLAN                                                                                                                                                     
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=4 loops=1)
    ->  Sort (actual rows=4 loops=1)
-         Sort Key: rows.c2 DESC, rows.c1
+         Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: quicksort  Memory: 25kB
          ->  Result (actual rows=4 loops=1)
-               One-Time Filter: (InitPlan 11).col1
-               CTE rows
-                 ->  Limit (actual rows=4 loops=1)
-                       InitPlan 9
-                         ->  Subquery Scan on valid (actual rows=10 loops=1)
-                               Filter: ((valid.key)::text = valid.v)
-                               ->  Nested Loop (actual rows=10 loops=1)
-                                     InitPlan 8
-                                       ->  Append (actual rows=2 loops=1)
-                                             ->  Result (actual rows=1 loops=1)
-                                             ->  Seq Scan on _role_closure_docs__g c_4 (actual rows=1 loops=1)
-                                                   Filter: (member = $1)
-                                                   Rows Removed by Filter: 5
-                                     ->  Append (actual rows=10 loops=1)
-                                           ->  Seq Scan on rule_docs__p rule_docs__p_4 (actual rows=10 loops=1)
-                                                 Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 8).col1)))
-                                                 Rows Removed by Filter: 1161
-                                           ->  Subquery Scan on "*SELECT* 2_4" (actual rows=0 loops=1)
-                                                 ->  Result (actual rows=0 loops=1)
-                                                       One-Time Filter: false
-                                     ->  Subquery Scan on listed (actual rows=1 loops=10)
-                                           Filter: pg_input_is_valid(listed.v, 'integer'::text)
-                                           ->  Bitmap Heap Scan on _role_closure_docs__g2 c_5 (actual rows=1 loops=10)
-                                                 Recheck Cond: (role = rule_docs__p_4.obj)
-                                                 Heap Blocks: exact=10
-                                                 ->  Bitmap Index Scan on _role_closure_docs__g2_casbin1 (actual rows=1 loops=10)
-                                                       Index Cond: (role = rule_docs__p_4.obj)
-                       ->  Custom Scan (ParadeDB Base Scan) on item item_2 (actual rows=4 loops=1)
-                             Table: item
-                             Index: item_bm25_idx
-                             Segments:
-                               Included: 1
-                               Pruned: 0
-                             Heap Fetches: 4
-                             Exec Method: TopKScanExecState
-                             Scores: true
-                                TopK Order By: pdb.score() desc, id asc
-                                TopK Limit: 10
-                                Queries: 1
-                             Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $15, false)"}}}]}}
-               InitPlan 11
-                 ->  CTE Scan on g (actual rows=1 loops=1)
-               ->  CTE Scan on rows (actual rows=4 loops=1)
-   ->  Limit (actual rows=0 loops=1)
-         InitPlan 12
-           ->  CTE Scan on g g_1 (actual rows=1 loops=1)
-         InitPlan 13
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best100 best100_1 (never executed)
-         ->  Result (actual rows=0 loops=1)
-               One-Time Filter: ((NOT (InitPlan 12).col1) AND ((InitPlan 13).col1 >= 10))
-               ->  CTE Scan on best100 (never executed)
-   ->  Limit (actual rows=0 loops=1)
-         InitPlan 14
-           ->  CTE Scan on g g_2 (actual rows=1 loops=1)
-         InitPlan 15
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best100 best100_2 (never executed)
-         InitPlan 16
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_1 (never executed)
-         ->  Result (actual rows=0 loops=1)
-               One-Time Filter: ((NOT (InitPlan 14).col1) AND ((InitPlan 15).col1 < 10) AND ((InitPlan 16).col1 >= 10))
-               ->  CTE Scan on best1000 (never executed)
-   ->  Limit (actual rows=0 loops=1)
-         CTE rows
-           ->  Custom Scan (ParadeDB Base Scan) on item item_3 (never executed)
-                 Table: item
-                 Index: item_bm25_idx
-                 Segments:
-                   Included: 0
-                   Pruned: 0
-                 Heap Fetches: 0
-                 Exec Method: ColumnarExecState
-                 Columnar: id
-                 Scores: true
-                 Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-         InitPlan 18
-           ->  CTE Scan on g g_3 (actual rows=1 loops=1)
-         InitPlan 19
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best100 best100_3 (never executed)
-         InitPlan 20
-           ->  Aggregate (never executed)
-                 ->  CTE Scan on best1000 best1000_2 (never executed)
-         InitPlan 21
-           ->  Append (never executed)
-                 ->  Result (never executed)
-                 ->  Seq Scan on _role_closure_docs__g c_6 (never executed)
-                       Filter: (member = $1)
-         ->  Sort (actual rows=0 loops=1)
-               Sort Key: rows_1.c2 DESC, rows_1.c1
-               Sort Method: quicksort  Memory: 25kB
-               ->  Result (actual rows=0 loops=1)
-                     One-Time Filter: ((NOT (InitPlan 18).col1) AND ((InitPlan 19).col1 < 10) AND ((InitPlan 20).col1 < 10) AND ($1 IS NOT NULL))
-                     ->  Hash Semi Join (never executed)
-                           Hash Cond: ((rows_1.x0)::text = c1.member)
-                           ->  CTE Scan on rows rows_1 (never executed)
-                                 Filter: (x0 IS NOT NULL)
-                           ->  Hash (never executed)
-                                 ->  Hash Join (never executed)
-                                       Hash Cond: (rule_docs__p.obj = c1.role)
-                                       ->  Append (never executed)
-                                             ->  Seq Scan on rule_docs__p (never executed)
-                                                   Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 21).col1)))
-                                             ->  Subquery Scan on "*SELECT* 2" (never executed)
-                                                   ->  Result (never executed)
-                                                         One-Time Filter: false
-                                       ->  Hash (never executed)
-                                             ->  Seq Scan on _role_closure_docs__g2 c1 (never executed)
-(216 rows)
+               One-Time Filter: ($1 IS NOT NULL)
+               ->  Hash Join (actual rows=4 loops=1)
+                     Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+                     ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                           Table: item
+                           Index: item_bm25_idx
+                           Segments:
+                             Included: 1
+                             Pruned: 0
+                           Heap Fetches: 4364
+                           Exec Method: NormalScanExecState
+                           Scores: true
+                           Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+                     ->  Hash (actual rows=10 loops=1)
+                           Buckets: 2048  Batches: 1  Memory Usage: 17kB
+                           ->  HashAggregate (actual rows=10 loops=1)
+                                 Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                                 Batches: 1  Memory Usage: 121kB
+                                 ->  Nested Loop (actual rows=10 loops=1)
+                                       ->  Hash Join (actual rows=10 loops=1)
+                                             Hash Cond: (p.sub = c1.role)
+                                             ->  Seq Scan on rule_docs__p p (actual rows=1171 loops=1)
+                                                   Filter: ('read'::text = act)
+                                             ->  Hash (actual rows=1 loops=1)
+                                                   Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                   ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                         Filter: (member = $1)
+                                                         Rows Removed by Filter: 5
+                                       ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=1 loops=10)
+                                             Index Cond: (role = p.obj)
+                                             Heap Fetches: 10
+(36 rows)
 
+reset client_min_messages;
 execute search('u50');
   id  
 ------
@@ -924,60 +548,76 @@ from (values ('u50'), ('u01')) u(sub);
 (2 rows)
 
 reset plan_cache_mode;
--- As written, the scan returns all 4364 matches, and a hash join keeps those the user may read.
-set pgcasbin.overfetch = 0;
+-- The scan returns all 4364 matches, and a join keeps those the user may read.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u50', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
-                                                                                                QUERY PLAN                                                                                                
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Subquery Scan on b (actual rows=10 loops=1)
-   ->  Limit (actual rows=10 loops=1)
-         CTE rows
-           ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
-                 Table: item
-                 Index: item_bm25_idx
-                 Segments:
-                   Included: 1
-                   Pruned: 0
-                 Heap Fetches: 0
-                 Exec Method: ColumnarExecState
-                 Columnar: id
-                 Scores: true
-                 Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-         InitPlan 2
-           ->  Append (actual rows=2 loops=1)
-                 ->  Result (actual rows=1 loops=1)
-                 ->  Seq Scan on _role_closure_docs__g c (actual rows=1 loops=1)
-                       Filter: (member = 'u50'::text)
-                       Rows Removed by Filter: 5
-         ->  Sort (actual rows=10 loops=1)
-               Sort Key: rows.c2 DESC, rows.c1
-               Sort Method: top-N heapsort  Memory: 25kB
-               ->  Hash Semi Join (actual rows=2117 loops=1)
-                     Hash Cond: ((rows.x0)::text = c1.member)
-                     ->  CTE Scan on rows (actual rows=4364 loops=1)
-                           Filter: (x0 IS NOT NULL)
-                     ->  Hash (actual rows=5050 loops=1)
-                           Buckets: 16384  Batches: 1  Memory Usage: 310kB
-                           ->  Hash Join (actual rows=5050 loops=1)
-                                 Hash Cond: (rule_docs__p.obj = c1.role)
-                                 ->  Append (actual rows=50 loops=1)
-                                       ->  Seq Scan on rule_docs__p (actual rows=50 loops=1)
-                                             Filter: (('read'::text = act) AND (sub = ANY ((InitPlan 2).col1)))
-                                             Rows Removed by Filter: 1121
-                                       ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
-                                             ->  Result (actual rows=0 loops=1)
-                                                   One-Time Filter: false
-                                 ->  Hash (actual rows=11155 loops=1)
-                                       Buckets: 16384  Batches: 1  Memory Usage: 573kB
-                                       ->  Seq Scan on _role_closure_docs__g2 c1 (actual rows=11155 loops=1)
-(41 rows)
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (id IN ( SELECT
+                CASE
+                    WHEN allowed.k1::text = allowed.text1 THEN allowed.k1
+                    ELSE NULL::integer
+                END AS k1
+           FROM ( SELECT
+                        CASE
+                            WHEN pg_input_is_valid(allowed_1.k1, 'integer'::text) THEN allowed_1.k1
+                            ELSE NULL::text
+                        END::integer AS k1,
+                    allowed_1.k1 AS text1
+                   FROM ( SELECT c2.member AS k1
+                           FROM pgcasbin.rule_docs__p p
+                             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u50'::text AND c1.role = p.sub
+                             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+                          WHERE 'read'::text = p.act) allowed_1) allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
+                                                                                                                                                  QUERY PLAN                                                                                                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=2117 loops=1)
+               Hash Cond: (item.id = CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END)
+               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                     Table: item
+                     Index: item_bm25_idx
+                     Segments:
+                       Included: 1
+                       Pruned: 0
+                     Heap Fetches: 4364
+                     Exec Method: NormalScanExecState
+                     Scores: true
+                     Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+               ->  Hash (actual rows=5000 loops=1)
+                     Buckets: 8192 (originally 2048)  Batches: 1 (originally 1)  Memory Usage: 245kB
+                     ->  HashAggregate (actual rows=5001 loops=1)
+                           Group Key: CASE WHEN (((CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer)::text = c2.member) THEN (CASE WHEN pg_input_is_valid(c2.member, 'integer'::text) THEN c2.member ELSE NULL::text END)::integer ELSE NULL::integer END
+                           Batches: 1  Memory Usage: 465kB
+                           ->  Nested Loop (actual rows=5050 loops=1)
+                                 ->  Hash Join (actual rows=50 loops=1)
+                                       Hash Cond: (p.sub = c1.role)
+                                       ->  Seq Scan on rule_docs__p p (actual rows=1171 loops=1)
+                                             Filter: ('read'::text = act)
+                                       ->  Hash (actual rows=1 loops=1)
+                                             Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                             ->  Seq Scan on _role_closure_docs__g c1 (actual rows=1 loops=1)
+                                                   Filter: (member = 'u50'::text)
+                                                   Rows Removed by Filter: 5
+                                 ->  Index Only Scan using _role_closure_docs__g2_casbin1 on _role_closure_docs__g2 c2 (actual rows=101 loops=50)
+                                       Index Cond: (role = p.obj)
+                                       Heap Fetches: 5050
+(34 rows)
 
-reset pgcasbin.overfetch;
--- The same plan as with the permitted items given as an array.
+reset client_min_messages;
+-- The search with the permitted items given as an array.
+set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
 where body ||| 'w7 w8' and id = any(array(select id from allowed where sub = 'u01'))
@@ -1005,8 +645,8 @@ limit 10;
          Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}},{"postgres_expression":{"expr":{"expr_desc":"paradedb.terms_with_operator('id'::paradedb.fieldname, '='::text, $1, false)"}}}]}}
 (18 rows)
 
--- The results are the top 10 matches among the permitted items, from whichever round gives
--- them; for u5 none does, so the query runs as written.
+reset client_min_messages;
+-- The results are the top 10 matches among the permitted items.
 select u.sub, count(t.id) as results,
   array_agg(t.id order by t.score desc, t.id)
   = array(select id from item
@@ -1017,6 +657,7 @@ from (values ('u50'), ('u10'), ('u1'), ('u01'), ('u5')) u(sub), lateral (
   where body ||| 'w7 w8' and pgcasbin.enforce(array[u.sub, item.id::text, 'read'], 'docs')
   order by pdb.score(id) desc, id limit 10) t
 group by u.sub order by u.sub;
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
  sub | results | same 
 -----+---------+------
  u01 |       4 | t
@@ -1030,6 +671,7 @@ select id from item
 where body ||| 'w7 w8' and pgcasbin.enforce(array['u5', item.id::text, 'read'], 'docs')
 order by pdb.score(id) desc, id
 limit 10;
+WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: c1, c2, item, p)
  id 
 ----
   2
@@ -1040,10 +682,8 @@ limit 10;
 (5 rows)
 
 -- A scan computes pdb.score only when it is pg_search's own, and pg_search takes a scan only
--- with quals it can evaluate, which leaves out much of an inlined check: a subquery deciding by
--- priority, a NULL test or CASE over an expression, a qual reading no row. The plan as written
--- then has no such scan, and the query is planned post-filtered: every alternative checks rows
--- of the rest of the query, whose scan has the query's quals and those of candidates alone.
+-- with quals it can evaluate. An inlined check is a join with the keys allowed, which leaves the
+-- scan the query's quals alone.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -1097,8 +737,8 @@ begin
     and not exists (select from jsonb_path_query(plan,
       '$.** ? (@."Index Name" == "item_bm25_idx")'));
 end $$;
--- Two checks decided by priority on a prefixed key, ranked by score: the best matches, all
--- matches, and with the rules read per row (pgcasbin.candidate_limit = 0).
+-- Two checks decided by priority on a prefixed key, ranked by score: the best matches and all
+-- matches.
 create view ranked_searches as
 select u.sub, s.shape, format(
   'select id, pdb.score(id) as s from item where body ||| ''w7 w8''
@@ -1109,6 +749,12 @@ from (values ('owner'), ('some'), ('nobody')) u(sub),
   (values ('top 20', ' order by s desc, id limit 20'), ('all', '')) s(shape, tail);
 select sub, shape, (scored(search)).*, scans_are_own(search)
 from ranked_searches order by sub, shape;
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
   sub   | shape  | results | scores_intact | scans_are_own 
 --------+--------+---------+---------------+---------------
  nobody | all    |       0 | t             | t
@@ -1119,23 +765,8 @@ from ranked_searches order by sub, shape;
  some   | top 20 |      20 | t             | t
 (6 rows)
 
-set pgcasbin.candidate_limit = 0;
-select sub, shape, (scored(search)).*, scans_are_own(search)
-from ranked_searches order by sub, shape;
-  sub   | shape  | results | scores_intact | scans_are_own 
---------+--------+---------+---------------+---------------
- nobody | all    |       0 | t             | t
- nobody | top 20 |       0 | t             | t
- owner  | all    |    4330 | t             | t
- owner  | top 20 |      20 | t             | t
- some   | all    |    1210 | t             | t
- some   | top 20 |      20 | t             | t
-(6 rows)
-
-reset pgcasbin.candidate_limit;
--- Other quals of a check that pg_search does not take: the NULL test of a key that is an
--- expression, the CASE guarding a request not written as ARRAY[..], a request reading no row,
--- and, where a rule matches in either of two ways, an OR of subqueries.
+-- Other shapes of a check: a key that is an expression, a request not written as ARRAY[..], a
+-- request reading no row, and a rule matching in either of two ways.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -1167,6 +798,9 @@ from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 
     'select id, pdb.score(id) as s from item where body ||| ''w7 w8'' and pgcasbin.enforce(%s)
      order by s desc, id limit 20', c.request) as search) q
 order by q.shape;
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
        shape        | results | scores_intact | scans_are_own 
 --------------------+---------+---------------+---------------
  constant request   |      20 | t             | t
@@ -1175,6 +809,250 @@ order by q.shape;
  request expression |      20 | t             | t
 (4 rows)
 
+-- Both checks decide the folders of one copy of the search, which so runs twice.
+set client_min_messages = debug1;
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array['some', 'folder:' || item.folder, 'read'], 'ranked')
+  and pgcasbin.enforce(array['some', 'folder:' || item.folder, 'read'], 'ranked', '2')
+order by pdb.score(id) desc, id
+limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE body ||| 'w7 w8'::text AND (('folder:'::text || folder) COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT ('folder:'::text || item_1.folder) COLLATE "C" AS k1
+                           FROM item item_1
+                          WHERE item_1.body ||| 'w7 w8'::text) key_domain
+                )
+         SELECT decided.k1
+           FROM ( SELECT DISTINCT ON (matched.k1) matched.k1,
+                    matched.eft = 'allow'::text AS allowed
+                   FROM ( SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM keys
+                             JOIN pgcasbin.rule_ranked__p p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND (keys.k1 COLLATE "default") = p.obj
+                             JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'some'::text AND c1.role = p.sub
+                        UNION ALL
+                         SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM keys
+                             JOIN pgcasbin.rule_ranked__p p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+                             JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'some'::text AND c1.role = p.sub) matched
+                  ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+          WHERE decided.allowed
+        INTERSECT
+         SELECT decided.k1
+           FROM ( SELECT DISTINCT ON (matched.k1) matched.k1,
+                    matched.eft = 'allow'::text AS allowed
+                   FROM ( SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM keys
+                             JOIN pgcasbin.rule_ranked__p2 p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND (keys.k1 COLLATE "default") = p.obj
+                             JOIN ( SELECT '*'::text AS name
+                                UNION
+                                 SELECT 'some'::text AS name
+                                UNION
+                                 SELECT c.role AS name
+                                   FROM pgcasbin._role_closure_ranked__g c
+                                  WHERE c.member = 'some'::text) c1 ON p.sub = c1.name
+                        UNION ALL
+                         SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM keys
+                             JOIN pgcasbin.rule_ranked__p2 p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+                             JOIN ( SELECT '*'::text AS name
+                                UNION
+                                 SELECT 'some'::text AS name
+                                UNION
+                                 SELECT c.role AS name
+                                   FROM pgcasbin._role_closure_ranked__g c
+                                  WHERE c.member = 'some'::text) c1 ON p.sub = c1.name
+                        UNION ALL
+                         SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM keys
+                             JOIN pgcasbin._role_closure_ranked__g2 c2 ON c2.member = (keys.k1 COLLATE "default")
+                             JOIN pgcasbin.rule_ranked__p2 p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND c2.role = p.obj
+                             JOIN ( SELECT '*'::text AS name
+                                UNION
+                                 SELECT 'some'::text AS name
+                                UNION
+                                 SELECT c.role AS name
+                                   FROM pgcasbin._role_closure_ranked__g c
+                                  WHERE c.member = 'some'::text) c1 ON p.sub = c1.name) matched
+                  ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+          WHERE decided.allowed))
+  ORDER BY (pdb.score(id)) DESC, id
+ LIMIT 10
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
+                                                                                                               QUERY PLAN                                                                                                               
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: (pdb.score(item.id)) DESC, item.id
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Hash Join (actual rows=1210 loops=1)
+               Hash Cond: ((('folder:'::text || (item.folder)::text))::text = "ANY_subquery".k1)
+               ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=4364 loops=1)
+                     Table: item
+                     Index: item_bm25_idx
+                     Segments:
+                       Included: 1
+                       Pruned: 0
+                     Heap Fetches: 4364
+                     Exec Method: NormalScanExecState
+                     Scores: true
+                     Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+               ->  Hash (actual rows=29 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                     ->  Subquery Scan on "ANY_subquery" (actual rows=29 loops=1)
+                           ->  HashSetOp Intersect (actual rows=29 loops=1)
+                                 CTE keys
+                                   ->  HashAggregate (actual rows=100 loops=1)
+                                         Group Key: (('folder:'::text || (item_1.folder)::text))::text
+                                         Batches: 1  Memory Usage: 24kB
+                                         ->  Custom Scan (ParadeDB Base Scan) on item item_1 (actual rows=4364 loops=1)
+                                               Table: item
+                                               Index: item_bm25_idx
+                                               Segments:
+                                                 Included: 1
+                                                 Pruned: 0
+                                               Heap Fetches: 4364
+                                               Exec Method: NormalScanExecState
+                                               Scores: false
+                                               Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+                                 ->  Append (actual rows=129 loops=1)
+                                       ->  Subquery Scan on "*SELECT* 1_1" (actual rows=99 loops=1)
+                                             ->  Subquery Scan on decided (actual rows=99 loops=1)
+                                                   Filter: decided.allowed
+                                                   Rows Removed by Filter: 1
+                                                   ->  Unique (actual rows=100 loops=1)
+                                                         ->  Sort (actual rows=101 loops=1)
+                                                               Sort Key: "*SELECT* 1_2".k1 COLLATE "C", ((NULLIF("*SELECT* 1_2".priority, ''::text))::integer), "*SELECT* 1_2".id
+                                                               Sort Method: quicksort  Memory: 28kB
+                                                               ->  Result (actual rows=101 loops=1)
+                                                                     ->  Append (actual rows=101 loops=1)
+                                                                           ->  Subquery Scan on "*SELECT* 1_2" (actual rows=1 loops=1)
+                                                                                 ->  Nested Loop (actual rows=1 loops=1)
+                                                                                       Join Filter: (('*'::text) = p.sub)
+                                                                                       ->  Hash Join (actual rows=1 loops=1)
+                                                                                             Hash Cond: ((keys.k1)::text = p.obj)
+                                                                                             ->  CTE Scan on keys (actual rows=100 loops=1)
+                                                                                             ->  Hash (actual rows=2 loops=1)
+                                                                                                   Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                                                                   ->  Seq Scan on rule_ranked__p2 p (actual rows=2 loops=1)
+                                                                                                         Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
+                                                                                       ->  Materialize (actual rows=1 loops=1)
+                                                                                             ->  HashAggregate (actual rows=1 loops=1)
+                                                                                                   Group Key: ('*'::text)
+                                                                                                   Batches: 1  Memory Usage: 24kB
+                                                                                                   ->  Append (actual rows=4 loops=1)
+                                                                                                         ->  Result (actual rows=1 loops=1)
+                                                                                                         ->  Result (actual rows=1 loops=1)
+                                                                                                         ->  Seq Scan on _role_closure_ranked__g c (actual rows=2 loops=1)
+                                                                                                               Filter: (member = 'some'::text)
+                                                                                                               Rows Removed by Filter: 4
+                                                                           ->  Subquery Scan on "*SELECT* 2" (actual rows=100 loops=1)
+                                                                                 ->  Nested Loop (actual rows=100 loops=1)
+                                                                                       Join Filter: (('*'::text) = p_1.sub)
+                                                                                       Rows Removed by Join Filter: 100
+                                                                                       ->  Nested Loop (actual rows=100 loops=1)
+                                                                                             Join Filter: starts_with(keys_1.k1, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
+                                                                                             ->  Seq Scan on rule_ranked__p2 p_1 (actual rows=1 loops=1)
+                                                                                                   Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (strpos(obj, '*'::text) > 0))
+                                                                                                   Rows Removed by Filter: 1
+                                                                                             ->  CTE Scan on keys keys_1 (actual rows=100 loops=1)
+                                                                                       ->  HashAggregate (actual rows=2 loops=100)
+                                                                                             Group Key: ('*'::text)
+                                                                                             Batches: 1  Memory Usage: 24kB
+                                                                                             ->  Append (actual rows=4 loops=1)
+                                                                                                   ->  Result (actual rows=1 loops=1)
+                                                                                                   ->  Result (actual rows=1 loops=1)
+                                                                                                   ->  Seq Scan on _role_closure_ranked__g c_1 (actual rows=2 loops=1)
+                                                                                                         Filter: (member = 'some'::text)
+                                                                                                         Rows Removed by Filter: 4
+                                                                           ->  Subquery Scan on "*SELECT* 3" (actual rows=0 loops=1)
+                                                                                 ->  Hash Join (actual rows=0 loops=1)
+                                                                                       Hash Cond: ((keys_2.k1)::text = c2.member)
+                                                                                       ->  CTE Scan on keys keys_2 (actual rows=1 loops=1)
+                                                                                       ->  Hash (actual rows=0 loops=1)
+                                                                                             Buckets: 1024  Batches: 1  Memory Usage: 8kB
+                                                                                             ->  Nested Loop (actual rows=0 loops=1)
+                                                                                                   ->  Merge Join (actual rows=2 loops=1)
+                                                                                                         Merge Cond: (('*'::text) = p_2.sub)
+                                                                                                         ->  Unique (actual rows=3 loops=1)
+                                                                                                               ->  Sort (actual rows=3 loops=1)
+                                                                                                                     Sort Key: ('*'::text)
+                                                                                                                     Sort Method: quicksort  Memory: 25kB
+                                                                                                                     ->  Append (actual rows=4 loops=1)
+                                                                                                                           ->  Result (actual rows=1 loops=1)
+                                                                                                                           ->  Result (actual rows=1 loops=1)
+                                                                                                                           ->  Seq Scan on _role_closure_ranked__g c_2 (actual rows=2 loops=1)
+                                                                                                                                 Filter: (member = 'some'::text)
+                                                                                                                                 Rows Removed by Filter: 4
+                                                                                                         ->  Sort (actual rows=2 loops=1)
+                                                                                                               Sort Key: p_2.sub
+                                                                                                               Sort Method: quicksort  Memory: 25kB
+                                                                                                               ->  Seq Scan on rule_ranked__p2 p_2 (actual rows=2 loops=1)
+                                                                                                                     Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
+                                                                                                   ->  Bitmap Heap Scan on _role_closure_ranked__g2 c2 (actual rows=0 loops=2)
+                                                                                                         Recheck Cond: (role = p_2.obj)
+                                                                                                         ->  Bitmap Index Scan on _role_closure_ranked__g2_casbin1 (actual rows=0 loops=2)
+                                                                                                               Index Cond: (role = p_2.obj)
+                                       ->  Subquery Scan on "*SELECT* 1" (actual rows=30 loops=1)
+                                             ->  Subquery Scan on decided_1 (actual rows=30 loops=1)
+                                                   Filter: decided_1.allowed
+                                                   ->  Unique (actual rows=30 loops=1)
+                                                         ->  Sort (actual rows=30 loops=1)
+                                                               Sort Key: "*SELECT* 1_6".k1 COLLATE "C", ((NULLIF("*SELECT* 1_6".priority, ''::text))::integer), "*SELECT* 1_6".id
+                                                               Sort Method: quicksort  Memory: 26kB
+                                                               ->  Result (actual rows=30 loops=1)
+                                                                     ->  Append (actual rows=30 loops=1)
+                                                                           ->  Subquery Scan on "*SELECT* 1_6" (actual rows=30 loops=1)
+                                                                                 ->  Hash Join (actual rows=30 loops=1)
+                                                                                       Hash Cond: ((keys_3.k1)::text = p_3.obj)
+                                                                                       ->  CTE Scan on keys keys_3 (actual rows=100 loops=1)
+                                                                                       ->  Hash (actual rows=30 loops=1)
+                                                                                             Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                                                                                             ->  Hash Join (actual rows=30 loops=1)
+                                                                                                   Hash Cond: (p_3.sub = c1.role)
+                                                                                                   ->  Seq Scan on rule_ranked__p p_3 (actual rows=31 loops=1)
+                                                                                                         Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
+                                                                                                   ->  Hash (actual rows=2 loops=1)
+                                                                                                         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                                                                         ->  Seq Scan on _role_closure_ranked__g c1 (actual rows=2 loops=1)
+                                                                                                               Filter: (member = 'some'::text)
+                                                                                                               Rows Removed by Filter: 4
+                                                                           ->  Subquery Scan on "*SELECT* 2_4" (actual rows=0 loops=1)
+                                                                                 ->  Nested Loop (actual rows=0 loops=1)
+                                                                                       Join Filter: starts_with(keys_4.k1, "left"(p_4.obj, (strpos(p_4.obj, '*'::text) - 1)))
+                                                                                       ->  CTE Scan on keys keys_4 (actual rows=100 loops=1)
+                                                                                       ->  Materialize (actual rows=0 loops=100)
+                                                                                             ->  Hash Join (actual rows=0 loops=1)
+                                                                                                   Hash Cond: (p_4.sub = c1_1.role)
+                                                                                                   ->  Seq Scan on rule_ranked__p p_4 (actual rows=1 loops=1)
+                                                                                                         Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (strpos(obj, '*'::text) > 0))
+                                                                                                         Rows Removed by Filter: 30
+                                                                                                   ->  Hash (actual rows=2 loops=1)
+                                                                                                         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                                                                         ->  Seq Scan on _role_closure_ranked__g c1_1 (actual rows=2 loops=1)
+                                                                                                               Filter: (member = 'some'::text)
+                                                                                                               Rows Removed by Filter: 4
+(151 rows)
+
+reset client_min_messages;
 -- A generic plan tests that the parameter is not NULL, a qual reading no row.
 set plan_cache_mode = force_generic_plan;
 prepare ranked(text) as
@@ -1183,7 +1061,9 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 
   and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 'read'], 'ranked', '2')
 order by s desc, id limit 20;
 create temp table generic as execute ranked('some');
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
 select (scored('select * from generic')).*, scans_are_own($$execute ranked('some')$$);
+WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)
  results | scores_intact | scans_are_own 
 ---------+---------------+---------------
       20 | t             | t

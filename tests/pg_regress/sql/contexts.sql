@@ -40,9 +40,22 @@ select pgcasbin.enforce(array['alice', '/docs/secret'], 'ctx', r => 'r2', p => '
 -- Inlined like the default context, over the p2 rules.
 create table ctx_docs (path text primary key);
 insert into ctx_docs values ('/docs/a'), ('/docs/secret'), ('/x');
+set client_min_messages = debug1;
 explain (costs off)
 select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
+reset client_min_messages;
 select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
+
+-- Two checks of one key: one join with the paths that both allow among those of the query's rows.
+set client_min_messages = debug1;
+explain (costs off)
+select path from ctx_docs d
+where path <> '/x' and pgcasbin.enforce(array['alice', d.path], 'ctx', '2', e => 'e')
+  and pgcasbin.enforce(array['bob', d.path], 'ctx', '2');
+reset client_min_messages;
+select path from ctx_docs d
+where path <> '/x' and pgcasbin.enforce(array['alice', d.path], 'ctx', '2', e => 'e')
+  and pgcasbin.enforce(array['bob', d.path], 'ctx', '2');
 
 -- A context argument that is not a constant runs per row.
 set client_min_messages = notice;

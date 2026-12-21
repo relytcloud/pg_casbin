@@ -100,50 +100,60 @@ order by 1, 2;
  bob   | write | {}          | {}
 (4 rows)
 
+set client_min_messages = debug1;
 explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice', d.id, 'write'], 'meta');
-                                          QUERY PLAN                                           
------------------------------------------------------------------------------------------------
- Seq Scan on doc d
-   Filter: (id = ANY ((InitPlan 2).col1))
-   InitPlan 2
-     ->  Nested Loop
-           InitPlan 1
-             ->  Append
-                   ->  Result
-                   ->  Seq Scan on _role_closure_meta__g c
-                         Filter: (member = 'alice'::text)
-           ->  Append
-                 ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p
-                       Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Subquery Scan on "*SELECT* 2"
-                       ->  Result
-                             One-Time Filter: false
-           ->  Seq Scan on _role_closure_meta__g2 c_1
-                 Filter: (role = rule_meta__p.obj)
-(17 rows)
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM doc d
+  WHERE ((id COLLATE "default") IN ( SELECT c2.member AS k1
+           FROM pgcasbin.rule_meta__p p
+             JOIN pgcasbin._role_closure_meta__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_meta__g2 c2 ON c2.role = p.obj
+          WHERE 'write'::text = p.act))
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Nested Loop Semi Join
+   Join Filter: (d.id = c2.member)
+   ->  Seq Scan on doc d
+   ->  Materialize
+         ->  Nested Loop
+               Join Filter: (p.obj = c2.role)
+               ->  Nested Loop
+                     ->  Seq Scan on _role_closure_meta__g c1
+                           Filter: (member = 'alice'::text)
+                     ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p p
+                           Index Cond: ((act = 'write'::text) AND (sub = c1.role))
+               ->  Seq Scan on _role_closure_meta__g2 c2
+(12 rows)
 
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice', d.id, 'write'], 'plain2');
-                                          QUERY PLAN                                           
------------------------------------------------------------------------------------------------
- Seq Scan on doc d
-   Filter: (id = ANY ((InitPlan 2).col1))
-   InitPlan 2
-     ->  Nested Loop
-           InitPlan 1
-             ->  Append
-                   ->  Result
-                   ->  Seq Scan on _role_closure_plain2__g c
-                         Filter: (member = 'alice'::text)
-           ->  Append
-                 ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p
-                       Index Cond: ((act = 'write'::text) AND (sub = ANY ((InitPlan 1).col1)))
-                 ->  Subquery Scan on "*SELECT* 2"
-                       ->  Result
-                             One-Time Filter: false
-           ->  Seq Scan on _role_closure_plain2__g2 c_1
-                 Filter: (role = rule_plain2__p.obj)
-(17 rows)
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM doc d
+  WHERE ((id COLLATE "default") IN ( SELECT c2.member AS k1
+           FROM pgcasbin.rule_plain2__p p
+             JOIN pgcasbin._role_closure_plain2__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_plain2__g2 c2 ON c2.role = p.obj
+          WHERE 'write'::text = p.act))
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Nested Loop Semi Join
+   Join Filter: (d.id = c2.member)
+   ->  Seq Scan on doc d
+   ->  Materialize
+         ->  Nested Loop
+               Join Filter: (p.obj = c2.role)
+               ->  Nested Loop
+                     ->  Seq Scan on _role_closure_plain2__g c1
+                           Filter: (member = 'alice'::text)
+                     ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p p
+                           Index Cond: ((act = 'write'::text) AND (sub = c1.role))
+               ->  Seq Scan on _role_closure_plain2__g2 c2
+(12 rows)
 
+reset client_min_messages;
 -- Rules found and removed by their extra columns, across rule types.
 select ptype, v0, v1 from pgcasbin.rule_meta where (ptype, id) in (
   select 'p', id from pgcasbin.rule_meta__p where statement_id = 'st1'

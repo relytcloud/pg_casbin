@@ -75,9 +75,6 @@ $$;
 -- Whether the plan of `query` calls pgcasbin.enforce() or a wrapper of it per row.
 create function calls_per_row(query text) returns bool language sql
   return plan_has(query, '%Filter: %pgcasbin.enforce(%') or plan_has(query, '%Filter: %i_can_%');
--- Whether the plan of `query` can look the documents the role may read up by key.
-create function starts_from_allowed(query text) returns bool language sql
-  return plan_has(query, '%Index Cond: (id = ANY ((InitPlan %');
 
 create role udf_alice;
 create role udf_bob;
@@ -122,9 +119,6 @@ select calls_per_row($$select * from doc where i_can_do(id, 'read')$$) as sql,
        calls_per_row($$select * from doc where i_can_do_strict(id, 'read')$$) as strict,
        calls_per_row($$select * from doc where i_can_do_plpgsql(id, 'read')$$) as plpgsql,
        calls_per_row($$select * from my_docs()$$) as set_returning;
--- Which queries look the few documents the role may read up by key.
-select starts_from_allowed($$select * from doc where i_can_do(id, 'read')$$) as scan,
-       starts_from_allowed($$select id from doc where i_can_read(id) order by title limit 3$$) as top_k;
 
 -- `current_user` is a name, and uncast makes the request an array of names cast to text[].
 select count(*) from doc where pgcasbin.enforce(array[current_user, id, 'read'], 'udf');
@@ -155,14 +149,13 @@ create policy doc_read on doc for select using (i_can_read(id));
 set role udf_bob;
 select count(*) from doc;
 select id from doc order by title limit 3;
-select calls_per_row($$select * from doc$$) as per_row,
-       starts_from_allowed($$select id from doc order by title limit 3$$) as top_k;
+select calls_per_row($$select * from doc$$) as per_row;
 reset role;
 
 drop function my_docs;
 drop table doc;
 drop function i_can_read, i_can_do, i_can_do_string_body, i_can_do_strict, i_can_do_plpgsql,
-  i_can_do_plpgsql_if, calls_per_row, starts_from_allowed, plan_has;
+  i_can_do_plpgsql_if, calls_per_row, plan_has;
 drop role udf_alice;
 drop role udf_bob;
 select pgcasbin.drop_model('udf');

@@ -46,8 +46,12 @@ select u, a, array(select d.id from doc d where pgcasbin.enforce(array[u, d.id, 
        array(select d.id from doc d where pgcasbin.enforce(array[u, d.id, a], 'plain2') order by 1) as plain
 from (values ('alice'), ('bob')) u(u), (values ('read'), ('write')) a(a)
 order by 1, 2;
+set client_min_messages = debug1;
 explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice', d.id, 'write'], 'meta');
+reset client_min_messages;
+set client_min_messages = debug1;
 explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice', d.id, 'write'], 'plain2');
+reset client_min_messages;
 
 -- Rules found and removed by their extra columns, across rule types.
 select ptype, v0, v1 from pgcasbin.rule_meta where (ptype, id) in (

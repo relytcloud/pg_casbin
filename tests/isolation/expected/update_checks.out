@@ -1,0 +1,14 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_move s2_write s1_commit
+step s1_begin: begin;
+step s1_move: update notes set folder = case id when 1 then 'locked' else 'shared' end where id in (1, 2);
+step s2_write: update notes set body = 'by alice' where pgcasbin.enforce(array['alice', folder, 'write'], 'upd') returning id; <waiting ...>
+step s1_commit: commit;
+step s2_write: <... completed>
+id
+--
+ 2
+ 3
+(2 rows)
+

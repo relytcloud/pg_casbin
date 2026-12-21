@@ -61,20 +61,9 @@ select obj from pgcasbin.rule_acl__p where sub = 'alice';
 set client_min_messages = debug1;
 select pgcasbin.enforce(array['alice', obj, 'read'], 'acl') from (values ('data1')) v(obj);
 DEBUG:  pgcasbin rewrote the query as:
- SELECT obj IS NOT NULL AND (obj = ANY ((ARRAY( SELECT p.v1
-           FROM ( SELECT rule_acl__p.id,
-                    rule_acl__p.sub AS v0,
-                    rule_acl__p.obj AS v1,
-                    rule_acl__p.act AS v2
-                   FROM pgcasbin.rule_acl__p
-                UNION ALL
-                 SELECT NULL::bigint,
-                    ''::text,
-                    ''::text,
-                    ''::text
-                  WHERE NOT (EXISTS ( SELECT 1
-                           FROM pgcasbin.rule_acl__p))) p
-          WHERE 'alice'::text = p.v0 AND 'read'::text = p.v2)))) AS enforce
+ SELECT obj IS NOT NULL AND ((obj COLLATE "default") IN ( SELECT p.obj AS k1
+           FROM pgcasbin.rule_acl__p p
+          WHERE 'alice'::text = p.sub AND 'read'::text = p.act)) AS enforce
    FROM ( VALUES ('data1'::text)) v(obj)
  enforce 
 ---------

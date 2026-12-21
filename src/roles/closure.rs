@@ -539,7 +539,6 @@ impl Model {
         let anchor = format!("{alias}_a");
         let max = self.max_hierarchy_level;
         let conditions = [
-            Some(format!("{alias}.member = {anchor}.anchor")),
             Some(format!(
                 "({anchor}.member = {anchor}.anchor or {alias}.depth < {max})"
             )),
@@ -553,7 +552,8 @@ impl Model {
         .join(" and ");
         ClosureRows {
             from_clause: format!(
-                "{anchors} {anchor}, {closure_table} {alias}",
+                "{anchors} {anchor} join {closure_table} {alias} \
+                 on {alias}.member = {anchor}.anchor",
                 anchors = self.anchor_subquery(gtype)
             ),
             where_clause: format!("({conditions})"),
