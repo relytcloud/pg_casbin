@@ -570,6 +570,76 @@ select pgcasbin.drop_model('ranked');
  
 (1 row)
 
+-- Under deny-override the rules give the documents denied. The rows are filtered by them, hashed
+-- once, and a top-k stops at its limit.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+$$, 'barred');
+ create_model 
+--------------
+ 
+(1 row)
+
+insert into pgcasbin.rule_barred__p (sub, obj, act, eft)
+  select 'staff', 'doc' || g, 'read', 'deny' from generate_series(1, 2000) g;
+insert into pgcasbin.rule_barred__g (member, role) values ('frank', 'staff');
+analyze pgcasbin.rule_barred__p;
+set client_min_messages = debug1;
+explain (costs off)
+select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'barred')
+order by id limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM docs d
+  WHERE id IS NOT NULL AND NOT ((id COLLATE "default") IN ( SELECT p.obj AS k1
+           FROM pgcasbin.rule_barred__p p
+             JOIN pgcasbin._role_closure_barred__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
+          WHERE 'read'::text = p.act AND p.eft = 'deny'::text))
+  ORDER BY id
+ LIMIT 10
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Limit
+   ->  Index Only Scan using docs_pkey on docs d
+         Filter: (NOT (ANY (id = (hashed SubPlan 1).col1)))
+         SubPlan 1
+           ->  Nested Loop
+                 Join Filter: (p.sub = c1.role)
+                 ->  Seq Scan on _role_closure_barred__g c1
+                       Filter: (member = 'frank'::text)
+                 ->  Seq Scan on rule_barred__p p
+                       Filter: (('read'::text = act) AND (eft = 'deny'::text))
+(10 rows)
+
+reset client_min_messages;
+select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'barred');
+ count 
+-------
+ 18000
+(1 row)
+
+select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'barred' || '');
+NOTICE:  pgcasbin.enforce() is not inlined, so it runs per row: the model argument is not a text constant
+ count 
+-------
+ 18000
+(1 row)
+
+select pgcasbin.drop_model('barred');
+ drop_model 
+------------
+ 
+(1 row)
+
 drop table docs;
 select pgcasbin.drop_model('card');
  drop_model 

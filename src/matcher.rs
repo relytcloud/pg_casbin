@@ -220,6 +220,19 @@ impl FromIterator<usize> for FieldSet {
     }
 }
 
+/// A check that an allowed query is compiled for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Check {
+    /// The request fields that are its key.
+    pub keys: FieldSet,
+    /// The request fields that are literals other than ''.
+    pub nonempty: FieldSet,
+    /// Its place among the checks of its query, which the CTEs of its query are named after.
+    pub ordinal: usize,
+    /// Whether its query may select the keys denied instead of those allowed.
+    pub may_select_denied: bool,
+}
+
 /// A model with the r and p definitions whose fields a matcher reads.
 pub(crate) struct Bound<'model> {
     pub model: &'model Model,
@@ -423,6 +436,8 @@ pub struct AllowedQuery {
     /// Whether it reads the keys to decide as `keys(k<i>, ..)`, which then precedes it as
     /// `with keys(k<i>, ..) as (..) `. Otherwise it returns the keys allowed among all.
     pub reads_keys: bool,
+    /// Whether the keys it selects are those denied, every other key being allowed.
+    pub selects_denied: bool,
 }
 
 /// A value a rule field is asked to be: an expression, and the ` from ..` it reads, if any.
@@ -1384,23 +1399,26 @@ impl Model {
         (level_join, order)
     }
 
-    /// The values of request fields `keys` that matcher `m` allows with `effect` over the rules
-    /// of policy definition `rules`, the other fields being $1..$n. It is
+    /// The values of the key fields of `check` that matcher `m` allows with `effect` over the
+    /// rules of policy definition `rules`, the other fields being $1..$n. It is
     /// `compile_decision_query` unnested (Neumann, "Unnesting Arbitrary Queries"): the keys join
     /// the rules they match, and the effect is taken per key. Where every match equates the key
     /// with columns of the rules or of a closure joining them, these give the keys and none are
-    /// read. The empty rule has an arm only where it may match, the fields `nonempty` not being
-    /// ''. The CTEs of a query that reads the keys are named after `check`, its place among the
-    /// checks of the statement's query.
+    /// read; under deny-override they give the keys denied instead, if the check allows that.
+    /// The empty rule has an arm only where it may match.
     pub(crate) fn compile_allowed_query(
         &self,
         m: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        keys: FieldSet,
-        nonempty: FieldSet,
-        check: usize,
+        check: Check,
     ) -> Result<AllowedQuery, Error> {
+        let Check {
+            keys,
+            nonempty,
+            ordinal,
+            may_select_denied,
+        } = check;
         let bound = Bound {
             keys,
             rules,
@@ -1428,14 +1446,17 @@ impl Model {
         let key_columns = key_list(&|i| format!("keys.k{i}"));
         let eft = self.rule_column("p", rules, &Field::Eft);
         let by_priority = matches!(effect, Effect::Priority | Effect::SubjectPriority);
-        // Deny-override allows the keys that no rule matches.
-        let reads_keys = effect == Effect::DenyOverride
-            || arms.iter().any(|arm| {
-                arm.needs_keys
-                    || !key_fields
-                        .iter()
-                        .all(|i| arm.key_columns.iter().any(|(field, _)| field == i))
-            });
+        let needs_keys = arms.iter().any(|arm| {
+            arm.needs_keys
+                || !key_fields
+                    .iter()
+                    .all(|i| arm.key_columns.iter().any(|(field, _)| field == i))
+        });
+        // Deny-override allows the keys that no rule denies: read from the rules, the keys are
+        // the denied ones.
+        let selects_denied =
+            may_select_denied && effect == Effect::DenyOverride && eft.is_some() && !needs_keys;
+        let reads_keys = needs_keys || effect == Effect::DenyOverride && !selects_denied;
         let where_clause = |conditions: &str| {
             if conditions.is_empty() {
                 String::new()
@@ -1491,7 +1512,7 @@ impl Model {
                 Effect::AllowAndNotDeny | Effect::Priority | Effect::SubjectPriority => None,
                 _ => Some("allow"),
             };
-            SharedRules::new(&arms, check, eft_value)
+            SharedRules::new(&arms, ordinal, eft_value)
         });
         // `select <keys>[, <rule>] from [keys join] <rules> ..` per rule source and arm: the keys
         // with the rules of effect `eft_value`, if given, matching them, but for the keys that
@@ -1603,6 +1624,7 @@ impl Model {
                 .join(" union all ")
         };
         let allowed = match (effect, &eft) {
+            (Effect::DenyOverride, Some(_)) if selects_denied => matched(false, Some("deny"), None),
             (Effect::DenyOverride, Some(_)) => format!(
                 "select {key_columns} from keys except ({denied})",
                 denied = matched(false, Some("deny"), None)
@@ -1683,13 +1705,23 @@ impl Model {
             sql: allowed.into(),
             ctes: ctes.into(),
             reads_keys,
+            selects_denied,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Unescape;
+    use super::{Check, FieldSet, Unescape};
+
+    fn check(keys: FieldSet, nonempty: FieldSet) -> Check {
+        Check {
+            keys,
+            nonempty,
+            ordinal: 1,
+            may_select_denied: true,
+        }
+    }
 
     #[test]
     fn merges_alternatives_of_one_rule_field() {
@@ -1721,7 +1753,8 @@ mod tests {
 
         let model = compile(RBAC_DOM, 10, None).unwrap();
         let keys: FieldSet = [1, 2].into_iter().collect();
-        let allowed_query = model.allowed_query(Context::default(), keys, FieldSet::default(), 1);
+        let allowed_query =
+            model.allowed_query(Context::default(), check(keys, FieldSet::default()));
         let sql = &allowed_query.sql;
         assert!(
             allowed_query.reads_keys
@@ -1748,7 +1781,8 @@ mod tests {
 
         let model = compile(RBAC_DOM, 10, None).unwrap();
         let object: FieldSet = std::iter::once(2).collect();
-        let allowed_query = model.allowed_query(Context::default(), object, FieldSet::default(), 1);
+        let allowed_query =
+            model.allowed_query(Context::default(), check(object, FieldSet::default()));
         let sql = &allowed_query.sql;
         let matched = "from pgcasbin.rule_test__p p join pgcasbin._role_closure_test__g c1 on (c1.member = $1 and c1.role = p.\"sub\" and (c1.depth = 0 or c1.dom = $2)) join pgcasbin._role_closure_test__g2 c2 on (c2.role = p.\"obj\") where ($2 = p.\"dom\") and ($4 = p.\"act\")";
         assert!(
@@ -1764,7 +1798,7 @@ mod tests {
         // An action that is not '' never matches the empty rule: one select is left.
         let action: FieldSet = std::iter::once(3).collect();
         let sql = model
-            .allowed_query(Context::default(), object, action, 1)
+            .allowed_query(Context::default(), check(object, action))
             .sql;
         assert!(
             !sql.contains("no_rules") && !sql.contains(" union all "),
@@ -1776,20 +1810,29 @@ mod tests {
             model
                 .allowed_query(
                     Context::default(),
-                    subject_and_domain,
-                    FieldSet::default(),
-                    1
+                    check(subject_and_domain, FieldSet::default())
                 )
                 .reads_keys
         );
-        // Deny-override allows the keys no rule matches.
+        // Deny-override allows the keys no rule denies: the rules give those denied.
         let conf = RBAC_DOM.replace("some(where (p.eft == allow)) && ", "");
         let deny_override = compile(&conf, 10, None).unwrap();
+        let denied_query =
+            deny_override.allowed_query(Context::default(), check(object, FieldSet::default()));
         assert!(
-            deny_override
-                .allowed_query(Context::default(), object, FieldSet::default(), 1)
-                .reads_keys
+            denied_query.selects_denied
+                && !denied_query.reads_keys
+                && *denied_query.sql
+                    == format!("select c2.member as k2 {matched} and p.\"eft\" = 'deny'"),
+            "{sql}",
+            sql = denied_query.sql
         );
+        // A key with no column to be read from is decided among the keys.
+        let among_keys = deny_override.allowed_query(
+            Context::default(),
+            check(subject_and_domain, FieldSet::default()),
+        );
+        assert!(among_keys.reads_keys && !among_keys.selects_denied);
     }
 
     #[test]

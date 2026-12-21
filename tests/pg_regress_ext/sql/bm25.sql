@@ -242,6 +242,31 @@ from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 
      order by s desc, id limit 20', c.request) as search) q
 order by q.shape;
 
+-- Under deny-override the rules give the folders denied, which filter the rows of a table. A
+-- search joins the folders allowed among its rows instead: pg_search gives no score to rows
+-- that a subquery filters.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+$$, 'barred');
+insert into pgcasbin.rule_barred__p (sub, obj, act, eft)
+  select 'some', 'folder:' || f, 'read', 'deny' from generate_series(1, 60) f;
+select s.shape, (scored(q.search)).*, scans_are_own(q.search)
+from (values ('top 20', ' order by s desc, id limit 20'), ('all', '')) s(shape, tail),
+  lateral (select format(
+    'select id, pdb.score(id) as s from item where body ||| ''w7 w8''
+       and pgcasbin.enforce(array[''some'', ''folder:'' || item.folder, ''read''], ''barred'')%s',
+    s.tail) as search) q
+order by s.shape;
+
 -- Both checks decide the folders of one copy of the search, which so runs twice. The best matches
 -- join the folders allowed: a filter by a subquery is not for a scan of pg_search.
 set client_min_messages = debug1;
@@ -268,5 +293,5 @@ reset plan_cache_mode;
 drop view ranked_searches;
 drop function scored(text), scans_are_own(text);
 drop table item, allowed, u5, generic;
-select pgcasbin.drop_model(name) from (values ('docs'), ('ranked'), ('either')) m(name);
+select pgcasbin.drop_model(name) from (values ('docs'), ('ranked'), ('either'), ('barred')) m(name);
 drop extension pg_search, vector;

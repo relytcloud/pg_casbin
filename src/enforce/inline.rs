@@ -4,7 +4,7 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::matcher::{AllowedQuery, FieldSet};
+use crate::matcher::{AllowedQuery, Check, FieldSet};
 use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
@@ -230,6 +230,13 @@ pub(super) enum Site {
 /// id IN (SELECT <id written as allowed.key> FROM (<allowed query>) allowed)
 /// ```
 ///
+/// Under deny-override the rules give the keys denied, none of them NULL, and the rows are
+/// filtered by them, hashed once:
+///
+/// ```sql
+/// key IS NOT NULL AND NOT (key IN (<denied query>))
+/// ```
+///
 /// With `allowed_from_items`, the query's rows may repeat and the call is a qual of its WHERE.
 /// A key read from the rules that an enclosing query takes part in then joins the rows as a
 /// FROM item, pushed to `allowed_from_items`, as IN cannot become a join once the planner pulls
@@ -297,12 +304,19 @@ pub(super) unsafe fn check(
         .iter()
         .positions(|&field| text_const(field).is_some_and(|text| !text.is_empty()))
         .collect();
+    // A scan of an extension may not filter by a subquery, where a join would do.
+    let may_select_denied = !extension_may_scan(query);
     let (keys, allowed_query) = [fields_of_levels(enclosing_reads), row_keys]
         .into_iter()
         .filter(|keys| !keys.is_empty())
         .map(|keys| {
-            let allowed_query = model.allowed_query(enforce_context, keys, nonempty, ordinal);
-            (keys, allowed_query)
+            let check = Check {
+                keys,
+                nonempty,
+                ordinal,
+                may_select_denied,
+            };
+            (keys, model.allowed_query(enforce_context, check))
         })
         .find_or_last(|(_, allowed_query)| !allowed_query.reads_keys)?;
     if allowed_query.reads_keys && keys != row_keys {
@@ -313,6 +327,7 @@ pub(super) unsafe fn check(
     let reads_enclosing = |&field: &*mut pg_sys::Node| {
         (1..=enclosing_reads).any(|level| pg_sys::contain_vars_of_level(field, level as c_int))
     };
+    let selects_denied = allowed_query.selects_denied;
     let allowed: *mut pg_sys::Node = if allowed_query.reads_keys {
         allowed_among_key_domain(
             &allowed_query,
@@ -373,7 +388,7 @@ pub(super) unsafe fn check(
             )
         });
         // A NULL among the allowed keys would make IN NULL for the keys that are not.
-        let allowed_query = if depth == 0 || filters_rows {
+        let allowed_query = if depth == 0 || filters_rows && !selects_denied {
             allowed_query
         } else {
             format!(
@@ -387,7 +402,7 @@ pub(super) unsafe fn check(
             )
         };
         if let Some(from_items) =
-            allowed_from_items.filter(|_| key_fields.iter().any(reads_enclosing))
+            allowed_from_items.filter(|_| !selects_denied && key_fields.iter().any(reads_enclosing))
         {
             let varno = pg_sys::list_length((*query).rtable) + from_items.len() as c_int + 1;
             let allowed_join_query = format!(
@@ -408,18 +423,20 @@ pub(super) unsafe fn check(
             inline_node(key_quals, &join_fields)
         } else {
             let allowed_sublink_query = format!(
-                "select ({key_params}) in ({allowed_query})",
+                "select {not}(({key_params}) in ({allowed_query}))",
+                not = if selects_denied { "not " } else { "" },
                 key_params = key_list(&key_param),
             );
             inline_expr(&allowed_sublink_query, &types, &join_fields)
         }
     };
 
-    // enforce() is false when a request field is NULL, where IN is NULL for a key field.
+    // enforce() is false when a request field is NULL, where IN is NULL for a key field, and
+    // NOT IN is true if no key is denied.
     let not_null = fields
         .iter()
         .enumerate()
-        .filter(|&(i, _)| !(filters_rows && keys.contains(i)))
+        .filter(|&(i, _)| selects_denied || !(filters_rows && keys.contains(i)))
         .map(|(_, &e)| e)
         .filter(|&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
         .map(|e| {
@@ -746,12 +763,13 @@ unsafe fn is_top_k(query: *mut pg_sys::Query) -> bool {
 
 /// Whether an extension may scan a table of `query` in its own way, which may not evaluate a
 /// subquery in a filter: some extension proposes scans, and `query` calls a function of an
-/// extension other than an operator that indexes order by.
+/// extension other than pgcasbin.enforce() or an operator that indexes order by.
 unsafe fn extension_may_scan(query: *mut pg_sys::Query) -> bool {
     let proposes_scans = pg_sys::set_rel_pathlist_hook;
     proposes_scans.is_some()
         && any_node(query.cast(), |node| {
             let function = match (*node).type_ {
+                NodeTag::T_FuncExpr if super::is_enforce(node) => return false,
                 NodeTag::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid,
                 NodeTag::T_OpExpr => {
                     let operator = node.cast::<pg_sys::OpExpr>();

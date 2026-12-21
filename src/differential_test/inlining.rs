@@ -1269,6 +1269,150 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
         );
     }
 
+    /// Under deny-override, a key that the rules bind is allowed unless they deny it: the rows
+    /// are filtered by the keys denied, with NULL fields, no rules, and wherever the call is.
+    #[pg_test]
+    fn enforce_filters_rows_by_the_keys_denied() {
+        const CONF: &str = "
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act, eft
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.act
+";
+        let policy = "p, alice, d1, doc1, read, deny\np, staff, d1, group, read, deny\n\
+             p, alice, d2, doc3, read, allow\np, bob, d2, doc1, write, deny\n\
+             p, staff, d1, 7, read, deny\np, staff, d1, 007, read, deny\n\
+             p, staff, d1, x, read, deny\np, alice, , , read, deny\n\
+             g, alice, staff\ng2, doc2, group\ng2, 12, group";
+        setup("denied", CONF, policy);
+        setup("denied_none", CONF, "");
+        Spi::run(
+            "create table denied_docs (id int primary key, dom text, obj text);
+             insert into denied_docs (id, dom, obj) values (1, 'd1', 'doc1'), (2, 'd1', 'doc2'),
+               (3, 'd1', 'doc3'), (4, 'd2', 'doc1'), (5, null, 'doc1'), (6, 'd1', null),
+               (7, null, null), (8, '', ''), (12, 'd1', 'doc9');
+             create table denied_users (name text);
+             insert into denied_users values ('alice'), ('bob'), (null);
+             create table denied_many (id int primary key, obj text);
+             insert into denied_many select g, 'doc' || g % 50 from generate_series(1, 3000) g;
+             analyze denied_docs, denied_many;",
+        )
+        .unwrap();
+        let call = |model: &str, forced: bool, user: &str, obj: &str, act: &str| {
+            format!(
+                "pgcasbin.enforce(array[{user}, d.dom, {obj}, {act}], '{model}'{forced})",
+                forced = if forced { " || ''" } else { "" }
+            )
+        };
+        let queries = |forced: bool, model: &str, user: &str| {
+            let call = |user, obj, act| call(model, forced, user, obj, act);
+            let read = call(user, "d.obj", "'read'");
+            let by_id = call(user, "d.id::text", "'read'");
+            let write = call("'bob'", "d.obj", "'write'");
+            [
+                format!("select d.id::text from denied_docs d where {read} order by d.id"),
+                format!(
+                    "select concat_ws(':', d.id, coalesce(({read})::text, 'NULL'), \
+                       coalesce((not {read})::text, 'NULL'), ({read} or {write})::text) \
+                     from denied_docs d order by d.id"
+                ),
+                format!("select d.id::text from denied_docs d where not {read} order by d.id"),
+                format!(
+                    "select d.id::text from denied_docs d where {read} and {write} order by d.id"
+                ),
+                format!(
+                    "select d.id::text from denied_docs d where {read} or {write} order by d.id"
+                ),
+                format!("select d.id::text from denied_docs d where {by_id} order by d.id"),
+                format!(
+                    "select concat_ws(':', o.id, d.id) from denied_docs o \
+                     left join denied_docs d on d.id = o.id and {read} order by o.id"
+                ),
+                format!(
+                    "select d.id::text from denied_docs d where {read} \
+                     order by d.id desc limit 3"
+                ),
+                format!(
+                    "select concat_ws(':', u.name, (select count(*) from denied_docs d where {by_user})) \
+                     from denied_users u order by 1",
+                    by_user = call("u.name", "d.obj", "'read'")
+                ),
+                format!(
+                    "select d.id::text from denied_docs d where exists \
+                       (select from denied_users u where {by_user}) order by d.id",
+                    by_user = call("u.name", "d.obj", "'read'")
+                ),
+            ]
+        };
+        for model in ["denied", "denied_none"] {
+            for user in [
+                "'alice'",
+                "'bob'",
+                "'nobody'",
+                "''",
+                "null",
+                "(select 'alice')",
+            ] {
+                for (inlined, forced) in queries(false, model, user)
+                    .iter()
+                    .zip(queries(true, model, user))
+                {
+                    assert_eq!(texts(inlined), texts(&forced), "{inlined}");
+                }
+            }
+        }
+        let alice = queries(false, "denied", "'alice'");
+        assert_eq!(texts(&alice[0]), ["3", "4", "12"]);
+        assert_eq!(texts(&alice[5]), ["1", "2", "3", "4", "6", "8"]);
+        assert_eq!(
+            texts(&queries(false, "denied_none", "'alice'")[0]),
+            ["1", "2", "3", "4", "8", "12"]
+        );
+        // A generic plan decides as the function does for each subject.
+        Spi::run(
+            "set local plan_cache_mode = force_generic_plan;
+             prepare denied_to(text) as select d.id from denied_docs d
+               where pgcasbin.enforce(array[$1, d.dom, d.obj, 'read'], 'denied');
+             create temp table denied_generic as execute denied_to('alice');
+             insert into denied_generic select -1;
+             create temp table denied_to_bob as execute denied_to('bob');
+             insert into denied_generic select id from denied_to_bob;",
+        )
+        .unwrap();
+        assert_eq!(
+            texts("select string_agg(id::text, ',' order by ctid) from denied_generic"),
+            ["3,4,12,-1,1,2,3,4,8,12"]
+        );
+        let plan = |tail: &str| {
+            texts(&format!(
+                "explain (costs off) select d.id from denied_many d where \
+                 pgcasbin.enforce(array['alice', 'd1', d.obj, 'read'], 'denied') {tail}"
+            ))
+        };
+        let all = plan("").join("\n");
+        assert!(
+            all.matches("Scan on denied_many").count() == 1
+                && all.contains(
+                    "Filter: ((obj IS NOT NULL) AND (NOT (ANY (obj = (hashed SubPlan 1).col1))))"
+                ),
+            "{all}"
+        );
+        let top_k = plan("order by d.id limit 5");
+        assert!(
+            top_k[0] == "Limit"
+                && top_k[1].contains("Index Scan using denied_many_pkey")
+                && top_k[2].contains("NOT (ANY (obj = (hashed SubPlan 1).col1))"),
+            "{top_k:#?}"
+        );
+    }
+
     /// A top-k returns the rows the function allows, and filters the rows an index orders by
     /// the allowed keys of a key domain instead of joining them.
     #[pg_test]
