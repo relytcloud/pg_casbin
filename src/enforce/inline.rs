@@ -11,7 +11,7 @@ use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{PgBox, PgList};
-use std::ffi::{CStr, CString, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
@@ -694,6 +694,113 @@ pub(super) unsafe fn intersect_allowed(
             )
         })
         .collect()
+}
+
+/// Whether `query` returns the first rows of its FROM and WHERE in an order: a top-k.
+unsafe fn is_top_k(query: *mut pg_sys::Query) -> bool {
+    reads_only(query)
+        && !(*query).sortClause.is_null()
+        && !(*query).limitCount.is_null()
+        && !(*query).hasAggs
+        && !(*query).hasWindowFuncs
+        && !(*query).hasTargetSRFs
+        && (*query).groupClause.is_null()
+        && (*query).groupingSets.is_null()
+        && (*query).havingQual.is_null()
+        && (*query).distinctClause.is_null()
+}
+
+/// Whether an extension may scan a table of `query` in its own way, which may not evaluate a
+/// subquery in a filter: some extension proposes scans, and `query` calls a function of an
+/// extension other than an operator that indexes order by.
+unsafe fn extension_may_scan(query: *mut pg_sys::Query) -> bool {
+    let proposes_scans = pg_sys::set_rel_pathlist_hook;
+    proposes_scans.is_some()
+        && any_node(query.cast(), |node| {
+            let function = match (*node).type_ {
+                NodeTag::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid,
+                NodeTag::T_OpExpr => {
+                    let operator = node.cast::<pg_sys::OpExpr>();
+                    if orders_an_index((*operator).opno) {
+                        return false;
+                    }
+                    (*operator).opfuncid
+                }
+                _ => return false,
+            };
+            function.to_u32() >= pg_sys::FirstNormalObjectId
+                && pg_sys::getExtensionOfObject(pg_sys::ProcedureRelationId, function)
+                    != pg_sys::InvalidOid
+        })
+}
+
+/// Whether some index returns rows in the order of `operator`'s result, e.g. a distance.
+unsafe fn orders_an_index(operator: Oid) -> bool {
+    if operator.to_u32() < pg_sys::FirstNormalObjectId {
+        return false;
+    }
+    let strategies = pg_sys::SearchSysCacheList(
+        pg_sys::SysCacheIdentifier::AMOPOPID as c_int,
+        1,
+        operator.into(),
+        pg_sys::Datum::from(0),
+        pg_sys::Datum::from(0),
+    );
+    let orders = (*strategies)
+        .members
+        .as_slice((*strategies).n_members as usize)
+        .iter()
+        .any(|&member| {
+            let strategy =
+                pg_sys::GETSTRUCT(&raw mut (*member).tuple).cast::<pg_sys::FormData_pg_amop>();
+            (*strategy).amoppurpose == pg_sys::AMOP_ORDER as c_char
+        });
+    pg_sys::ReleaseCatCacheList(strategies);
+    orders
+}
+
+/// Turns each `key IN (WITH keys AS (..) <allowed query>)` of `checks` among the conjuncts of
+/// the WHERE of `query`, if a top-k, into
+///
+/// ```sql
+/// COALESCE(key IN (WITH keys AS (..) <allowed query>), false)
+/// ```
+///
+/// which the planner keeps a filter that probes the hashed keys, so that the rows may come in
+/// the order of an index and stop at the LIMIT. As a join, they come in that order only where
+/// each is compared with every allowed key.
+pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
+    query: *mut pg_sys::Query,
+    checks: &[*mut pg_sys::Node],
+) {
+    let Some(jointree) = (*query).jointree.as_mut() else {
+        return;
+    };
+    let allowed_among_keys = checks
+        .iter()
+        .filter_map(|&check| allowed_sublink(check, true))
+        .map(|(_, allowed)| allowed.cast::<pg_sys::Node>())
+        .collect_vec();
+    let quals = conjuncts(jointree.quals, &[]);
+    if !quals.iter().any(|qual| allowed_among_keys.contains(qual))
+        || !is_top_k(query)
+        || extension_may_scan(query)
+    {
+        return;
+    }
+    jointree.quals = make_and(quals.into_iter().map(|qual| {
+        if !allowed_among_keys.contains(&qual) {
+            return qual;
+        }
+        let mut allowed = PgBox::<pg_sys::CoalesceExpr>::alloc_node(NodeTag::T_CoalesceExpr);
+        allowed.coalescetype = pg_sys::BOOLOID;
+        allowed.args = pg_sys::lappend(
+            pg_sys::lappend(null_mut(), qual.cast()),
+            pg_sys::makeBoolConst(false, false).cast(),
+        );
+        allowed.location = -1;
+        allowed.into_pg().cast()
+    }));
 }
 
 /// The keys CTE of `allowed_among_keys`, a `WITH keys AS (..) <allowed query>`.

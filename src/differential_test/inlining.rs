@@ -1176,6 +1176,116 @@ m = g(r.sub, p.sub) && {object} && r.act == p.act
         }
     }
 
+    /// A top-k returns the rows the function allows, and filters the rows an index orders by
+    /// the allowed keys of a key domain instead of joining them.
+    #[pg_test]
+    fn enforce_among_keys_filters_a_top_k() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
+";
+        let policy = "p, alice, doc*, read, allow, 5\np, alice, doc3*, read, deny, 1\n\
+             p, alice, doc2*, write, allow, 5\np, bob, doc17*, read, allow, 5\n\
+             p, bob, doc170, write, allow, 5\np, all, *, read, allow, 5\n\
+             p, all, *, write, allow, 5";
+        for (model, effect) in [
+            ("top_allow", "some(where (p.eft == allow))"),
+            ("top_priority", "priority(p.eft) || deny"),
+        ] {
+            setup(model, &CONF.replace("{effect}", effect), policy);
+        }
+        Spi::run(
+            "create table top_docs (id int primary key, key text);
+             insert into top_docs
+               select g, case when g % 10 <> 9 then 'doc' || g end from generate_series(1, 3000) g;
+             analyze top_docs;",
+        )
+        .unwrap();
+        let call = |model: &str, forced: bool, user: &str, act: &str| {
+            format!(
+                "pgcasbin.enforce(array['{user}', d.key, '{act}'], '{model}'{forced})",
+                forced = if forced { " || ''" } else { "" }
+            )
+        };
+        let conditions = |forced: bool, user: &str| {
+            let call = |model, act| call(model, forced, user, act);
+            [
+                call("top_allow", "read"),
+                format!(
+                    "{priority} and d.id % 2 = 0",
+                    priority = call("top_priority", "read")
+                ),
+                format!(
+                    "{priority} and {allow}",
+                    priority = call("top_priority", "read"),
+                    allow = call("top_allow", "write")
+                ),
+                format!(
+                    "{priority} or {allow}",
+                    priority = call("top_priority", "read"),
+                    allow = call("top_allow", "write")
+                ),
+            ]
+        };
+        let tails = [
+            "order by d.id limit 7",
+            "order by d.id desc limit 5 offset 3",
+            "order by d.key desc nulls last, d.id fetch first 4 rows with ties",
+        ];
+        for user in ["alice", "bob", "all", "nobody"] {
+            for (inlined, forced) in conditions(false, user).iter().zip(conditions(true, user)) {
+                for tail in tails {
+                    let top_k = |condition: &str| {
+                        texts(&format!(
+                            "select d.id::text from top_docs d where {condition} {tail}"
+                        ))
+                    };
+                    assert_eq!(top_k(inlined), top_k(&forced), "{inlined} {tail}");
+                }
+            }
+        }
+        let alice = conditions(false, "alice");
+        assert_eq!(
+            texts(&format!(
+                "select d.id::text from top_docs d where {condition} order by d.id limit 7",
+                condition = alice[2]
+            )),
+            ["2", "20", "21", "22", "23", "24", "25"]
+        );
+        let plan = |condition: &str, tail: &str| {
+            texts(&format!(
+                "explain (costs off) select d.id from top_docs d where {condition} {tail}"
+            ))
+        };
+        for condition in [&alice[0], &alice[2]] {
+            let plan = plan(condition, tails[0]);
+            assert!(
+                plan[0] == "Limit"
+                    && plan[1].contains("Index Scan using top_docs_pkey")
+                    && plan[2].contains("Filter: COALESCE(")
+                    && plan[2].contains("hashed SubPlan")
+                    && !plan.iter().any(|line| line.contains("Materialize")),
+                "{plan:#?}"
+            );
+        }
+        // Not a top-k: all the rows, or the first of the groups.
+        for tail in ["", "group by d.id order by d.id limit 7"] {
+            let plan = plan(&alice[0], tail).join("\n");
+            assert!(
+                plan.contains("Semi Join") && !plan.contains("hashed SubPlan"),
+                "{plan}"
+            );
+        }
+    }
+
     /// A key that is a cast or a constant prefix or suffix of an operand decides as the function
     /// does, by rules written as the key is and by others, and joins the allowed keys by the
     /// operand.

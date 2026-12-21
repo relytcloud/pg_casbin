@@ -233,6 +233,103 @@ from ann group by sub order by sub;
  u50 |      10 | t         | t
 (4 rows)
 
+-- A check that matches paths decides those of the items. The search filters the rows of its
+-- index by the paths allowed among them, and stops at the limit.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
+$$, 'paths');
+ create_model 
+--------------
+ 
+(1 row)
+
+insert into pgcasbin.rule_paths__p (sub, obj, act) values ('u11', '/f/1*', 'read');
+select count(*) as results, bool_and(folder = 1 or folder between 10 and 19) as permitted,
+  count(*) filter (where id in (select id from (
+    select id from item where folder = 1 or folder between 10 and 19
+    order by (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]') + 0 limit 10) exact)) >= 9 as recall_90
+from (
+  select id, folder from item
+  where pgcasbin.enforce(array['u11', '/f/' || item.folder || '/' || item.id, 'read'], 'paths')
+  order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+  limit 10) ann;
+ results | permitted | recall_90 
+---------+-----------+-----------
+      10 | t         | t
+(1 row)
+
+set client_min_messages = debug1;
+explain (costs off)
+select id from item
+where pgcasbin.enforce(array['u11', '/f/' || item.folder || '/' || item.id, 'read'], 'paths')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM item
+  WHERE COALESCE((((('/f/'::text || folder) || '/'::text) || id) COLLATE "C" IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT ((('/f/'::text || item_1.folder) || '/'::text) || item_1.id) COLLATE "C" AS k1
+                           FROM item item_1) key_domain
+                )
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin.rule_paths__p p ON 'read'::text = p.act AND (keys.k1 COLLATE "default") = p.obj
+             JOIN pgcasbin._role_closure_paths__g c1 ON c1.member = 'u11'::text AND c1.role = p.sub
+        UNION ALL
+         SELECT keys.k1
+           FROM keys
+             JOIN pgcasbin.rule_paths__p p ON 'read'::text = p.act AND strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+             JOIN pgcasbin._role_closure_paths__g c1 ON c1.member = 'u11'::text AND c1.role = p.sub)), false)
+  ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+ LIMIT 10
+                                                            QUERY PLAN                                                             
+-----------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   ->  Index Scan using item_emb_idx on item
+         Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+         Filter: COALESCE((ANY ((((('/f/'::text || (folder)::text) || '/'::text) || id))::text = (hashed SubPlan 2).col1)), false)
+         SubPlan 2
+           ->  Append
+                 CTE keys
+                   ->  HashAggregate
+                         Group Key: (((('/f/'::text || (item_1.folder)::text) || '/'::text) || item_1.id))::text
+                         ->  Seq Scan on item item_1
+                 ->  Hash Join
+                       Hash Cond: ((keys.k1)::text = p.obj)
+                       ->  CTE Scan on keys
+                       ->  Hash
+                             ->  Nested Loop
+                                   ->  Seq Scan on _role_closure_paths__g c1
+                                         Filter: (member = 'u11'::text)
+                                   ->  Index Scan using rule_paths__p_casbin2 on rule_paths__p p
+                                         Index Cond: ((act = 'read'::text) AND (sub = c1.role))
+                 ->  Nested Loop
+                       Join Filter: starts_with(keys_1.k1, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
+                       ->  Nested Loop
+                             ->  Seq Scan on _role_closure_paths__g c1_1
+                                   Filter: (member = 'u11'::text)
+                             ->  Index Only Scan using rule_paths__p_casbin4 on rule_paths__p p_1
+                                   Index Cond: ((sub = c1_1.role) AND (act = 'read'::text))
+                       ->  CTE Scan on keys keys_1
+(27 rows)
+
+reset client_min_messages;
+select pgcasbin.drop_model('paths');
+ drop_model 
+------------
+ 
+(1 row)
+
 drop table item, allowed, ann, exact;
 select pgcasbin.drop_model('docs');
  drop_model 

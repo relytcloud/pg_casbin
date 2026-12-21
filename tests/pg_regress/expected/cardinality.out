@@ -465,6 +465,96 @@ select id from docs d where id in ('doc7', 'doc20000') and pgcasbin.enforce(arra
  doc20000
 (1 row)
 
+-- A top-k in the order of an index filters its rows by the documents allowed among them, and
+-- stops at the limit.
+set client_min_messages = debug1;
+explain (costs off)
+select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
+order by id limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ SELECT id
+   FROM docs d
+  WHERE COALESCE(((id COLLATE "C") IN ( WITH keys(k1) AS (
+                 SELECT DISTINCT key_domain.k1
+                   FROM ( SELECT d_1.id COLLATE "C" AS k1
+                           FROM docs d_1) key_domain
+                )
+         SELECT decided.k1
+           FROM ( SELECT DISTINCT ON (matched.k1) matched.k1,
+                    matched.eft = 'allow'::text AS allowed
+                   FROM ( SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM keys
+                             JOIN pgcasbin.rule_ranked__p p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND (keys.k1 COLLATE "default") = p.obj
+                             JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
+                        UNION ALL
+                         SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM keys
+                             JOIN pgcasbin.rule_ranked__p p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+                             JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub) matched
+                  ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+          WHERE decided.allowed)), false)
+  ORDER BY id
+ LIMIT 10
+                                                                  QUERY PLAN                                                                   
+-----------------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   ->  Index Only Scan using docs_pkey on docs d
+         Filter: COALESCE((ANY ((id)::text = (hashed SubPlan 2).col1)), false)
+         SubPlan 2
+           ->  Subquery Scan on decided
+                 Filter: decided.allowed
+                 CTE keys
+                   ->  HashAggregate
+                         Group Key: (d_1.id)::text
+                         ->  Seq Scan on docs d_1
+                 ->  Unique
+                       ->  Sort
+                             Sort Key: "*SELECT* 1".k1 COLLATE "C", ((NULLIF("*SELECT* 1".priority, ''::text))::integer), "*SELECT* 1".id
+                             ->  Result
+                                   ->  Append
+                                         ->  Subquery Scan on "*SELECT* 1"
+                                               ->  Nested Loop
+                                                     Join Filter: (c1.role = p.sub)
+                                                     ->  Seq Scan on _role_closure_ranked__g c1
+                                                           Filter: (member = 'frank'::text)
+                                                     ->  Hash Join
+                                                           Hash Cond: ((keys.k1)::text = p.obj)
+                                                           ->  CTE Scan on keys
+                                                           ->  Hash
+                                                                 ->  Seq Scan on rule_ranked__p p
+                                                                       Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
+                                         ->  Subquery Scan on "*SELECT* 2"
+                                               ->  Nested Loop
+                                                     Join Filter: starts_with(keys_1.k1, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
+                                                     ->  CTE Scan on keys keys_1
+                                                     ->  Materialize
+                                                           ->  Nested Loop
+                                                                 Join Filter: (c1_1.role = p_1.sub)
+                                                                 ->  Seq Scan on _role_closure_ranked__g c1_1
+                                                                       Filter: (member = 'frank'::text)
+                                                                 ->  Bitmap Heap Scan on rule_ranked__p p_1
+                                                                       Recheck Cond: (('read'::text = act) AND (strpos(obj, '*'::text) > 0))
+                                                                       Filter: (eft = ANY ('{allow,deny}'::text[]))
+                                                                       ->  Bitmap Index Scan on rule_ranked__p_casbin4
+                                                                             Index Cond: (act = 'read'::text)
+(40 rows)
+
+reset client_min_messages;
+select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
+order by id limit 3;
+    id    
+----------
+ doc10000
+ doc10001
+ doc10002
+(3 rows)
+
 select pgcasbin.drop_model('ranked');
  drop_model 
 ------------

@@ -89,6 +89,39 @@ select sub, count(*) as results,
   count(*) filter (where (sub, id) in (select * from exact)) >= 9 as recall_90
 from ann group by sub order by sub;
 
+-- A check that matches paths decides those of the items. The search filters the rows of its
+-- index by the paths allowed among them, and stops at the limit.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
+$$, 'paths');
+insert into pgcasbin.rule_paths__p (sub, obj, act) values ('u11', '/f/1*', 'read');
+select count(*) as results, bool_and(folder = 1 or folder between 10 and 19) as permitted,
+  count(*) filter (where id in (select id from (
+    select id from item where folder = 1 or folder between 10 and 19
+    order by (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]') + 0 limit 10) exact)) >= 9 as recall_90
+from (
+  select id, folder from item
+  where pgcasbin.enforce(array['u11', '/f/' || item.folder || '/' || item.id, 'read'], 'paths')
+  order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+  limit 10) ann;
+set client_min_messages = debug1;
+explain (costs off)
+select id from item
+where pgcasbin.enforce(array['u11', '/f/' || item.folder || '/' || item.id, 'read'], 'paths')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+reset client_min_messages;
+select pgcasbin.drop_model('paths');
+
 drop table item, allowed, ann, exact;
 select pgcasbin.drop_model('docs');
 drop extension vectors;

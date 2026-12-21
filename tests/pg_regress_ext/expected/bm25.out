@@ -809,7 +809,8 @@ WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expressi
  request expression |      20 | t             | t
 (4 rows)
 
--- Both checks decide the folders of one copy of the search, which so runs twice.
+-- Both checks decide the folders of one copy of the search, which so runs twice. The best matches
+-- join the folders allowed: a filter by a subquery is not for a scan of pg_search.
 set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item

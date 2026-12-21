@@ -242,7 +242,8 @@ from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 
      order by s desc, id limit 20', c.request) as search) q
 order by q.shape;
 
--- Both checks decide the folders of one copy of the search, which so runs twice.
+-- Both checks decide the folders of one copy of the search, which so runs twice. The best matches
+-- join the folders allowed: a filter by a subquery is not for a scan of pg_search.
 set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
