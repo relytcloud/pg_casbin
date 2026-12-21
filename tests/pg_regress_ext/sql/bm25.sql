@@ -242,6 +242,16 @@ from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 
      order by s desc, id limit 20', c.request) as search) q
 order by q.shape;
 
+-- Each check decides the folders of its own copy of the search, which so runs three times.
+set client_min_messages = debug1;
+explain (analyze, costs off, timing off, summary off)
+select id from item
+where body ||| 'w7 w8' and pgcasbin.enforce(array['some', 'folder:' || item.folder, 'read'], 'ranked')
+  and pgcasbin.enforce(array['some', 'folder:' || item.folder, 'read'], 'ranked', '2')
+order by pdb.score(id) desc, id
+limit 10;
+reset client_min_messages;
+
 -- A generic plan tests that the parameter is not NULL, a qual reading no row.
 set plan_cache_mode = force_generic_plan;
 prepare ranked(text) as
