@@ -1176,6 +1176,78 @@ m = g(r.sub, p.sub) && {object} && r.act == p.act
         }
     }
 
+    /// The arms of a check read its rules from one CTE, which decides as the function does and
+    /// stays part of each arm: a lookup of one key reads the rules of that key by an index.
+    #[pg_test]
+    fn enforce_arms_share_the_rules_of_a_check() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) && keyMatch(r.obj, p.obj)
+";
+        let policy = "p, staff, doc1*, read, allow, 5\np, staff, doc12, read, deny, 1\n\
+             p, staff, doc2*, *, allow, 5\np, staff, doc3*, view, allow, 5\n\
+             p, bob, *, view, deny, 1\np, bob, doc4*, read, allow, 5\n\
+             g, alice, staff\ng2, read, view";
+        let models = [
+            ("shared_allow", "some(where (p.eft == allow))"),
+            (
+                "shared_deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+            ("shared_override", "!some(where (p.eft == deny))"),
+            ("shared_priority", "priority(p.eft) || deny"),
+        ];
+        for (model, effect) in models {
+            setup(model, &CONF.replace("{effect}", effect), policy);
+        }
+        Spi::run(
+            "create table shared_docs (key text primary key);
+             insert into shared_docs select 'doc' || g from generate_series(1, 3000) g;
+             insert into pgcasbin.rule_shared_priority__p (sub, obj, act, eft, priority)
+               select 'staff', 'doc' || g, 'read', 'allow', '3' from generate_series(5000, 9000) g;
+             analyze shared_docs, pgcasbin.rule_shared_priority__p;",
+        )
+        .unwrap();
+        let checked = |model: &str, user: &str, act: &str, forced: &str| {
+            texts(&format!(
+                "select d.key from (select key from shared_docs union all select null) d \
+                 where pgcasbin.enforce(array[{user}, d.key, {act}], '{model}'{forced}) order by 1"
+            ))
+        };
+        for (model, _) in models {
+            for user in ["'alice'", "'bob'", "'nobody'", "null"] {
+                for act in ["'read'", "'view'", "'write'", "''"] {
+                    assert_eq!(
+                        checked(model, user, act, ""),
+                        checked(model, user, act, " || ''"),
+                        "{model} {user} {act}"
+                    );
+                }
+            }
+        }
+        assert_eq!(checked("shared_deny", "'alice'", "'read'", "").len(), 2333);
+        let plan = texts(
+            "explain (costs off) select key from shared_docs d where key = 'doc7000' \
+             and pgcasbin.enforce(array['alice', d.key, 'read'], 'shared_priority')",
+        )
+        .join("\n");
+        assert!(
+            !plan.contains("Scan on enforce_1_rules")
+                && plan.matches("CTE enforce_1_act_names").count() == 1
+                && plan.contains("Index Cond: ((sub = c1.role) AND (obj = (keys.k1)::text)"),
+            "{plan}"
+        );
+    }
+
     /// A top-k returns the rows the function allows, and filters the rows an index orders by
     /// the allowed keys of a key domain instead of joining them.
     #[pg_test]

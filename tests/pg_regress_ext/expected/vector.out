@@ -280,16 +280,20 @@ DEBUG:  pgcasbin rewrote the query as:
                  SELECT DISTINCT key_domain.k1
                    FROM ( SELECT ((('/f/'::text || item_1.folder) || '/'::text) || item_1.id) COLLATE "C" AS k1
                            FROM item item_1) key_domain
+                ), enforce_1_rules AS NOT MATERIALIZED (
+                 SELECT p.id,
+                    p.obj
+                   FROM pgcasbin.rule_paths__p p
+                     JOIN pgcasbin._role_closure_paths__g c1 ON c1.member = 'u11'::text AND c1.role = p.sub
+                  WHERE 'read'::text = p.act
                 )
          SELECT keys.k1
            FROM keys
-             JOIN pgcasbin.rule_paths__p p ON 'read'::text = p.act AND (keys.k1 COLLATE "default") = p.obj
-             JOIN pgcasbin._role_closure_paths__g c1 ON c1.member = 'u11'::text AND c1.role = p.sub
+             JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj
         UNION ALL
          SELECT keys.k1
            FROM keys
-             JOIN pgcasbin.rule_paths__p p ON 'read'::text = p.act AND strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
-             JOIN pgcasbin._role_closure_paths__g c1 ON c1.member = 'u11'::text AND c1.role = p.sub)), false)
+             JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)))), false)
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
                                                             QUERY PLAN                                                             

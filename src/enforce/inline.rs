@@ -4,7 +4,7 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::matcher::FieldSet;
+use crate::matcher::{AllowedQuery, FieldSet};
 use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
@@ -205,8 +205,8 @@ pub(super) enum Site {
 
 /// The expression that pgcasbin.enforce(request, 'model', ...) inlines as, deciding the same.
 /// A call that cannot be inlined is left to run as a function call per row. `query` is the
-/// call's query as written, `site` where the call is in it, and `filters_rows` whether NULL
-/// would do for false there.
+/// call's query as written, `site` where the call is in it, `filters_rows` whether NULL would
+/// do for false there, and `ordinal` its place among the calls of `query` inlined.
 ///
 /// The request fields that read columns of `query` are the call's key. The call is the
 /// dependent join of the query's rows with the decision of their key, which unnests (Neumann,
@@ -245,6 +245,7 @@ pub(super) unsafe fn check(
     filters_rows: bool,
     enclosing_reads: usize,
     allowed_from_items: Option<&mut Vec<*mut pg_sys::RangeTblEntry>>,
+    ordinal: usize,
 ) -> Option<*mut pg_sys::Node> {
     // A call reading no column decides once per statement, which the function does with the plan
     // it keeps.
@@ -299,7 +300,10 @@ pub(super) unsafe fn check(
     let (keys, allowed_query) = [fields_of_levels(enclosing_reads), row_keys]
         .into_iter()
         .filter(|keys| !keys.is_empty())
-        .map(|keys| (keys, model.allowed_query(enforce_context, keys, nonempty)))
+        .map(|keys| {
+            let allowed_query = model.allowed_query(enforce_context, keys, nonempty, ordinal);
+            (keys, allowed_query)
+        })
         .find_or_last(|(_, allowed_query)| !allowed_query.reads_keys)?;
     if allowed_query.reads_keys && keys != row_keys {
         return None;
@@ -311,7 +315,7 @@ pub(super) unsafe fn check(
     };
     let allowed: *mut pg_sys::Node = if allowed_query.reads_keys {
         allowed_among_key_domain(
-            &allowed_query.sql,
+            &allowed_query,
             key_domain(query, &key_fields, site, enclosing_reads)?,
             keys,
             &fields,
@@ -511,10 +515,10 @@ unsafe fn equality_collation(operand: *mut pg_sys::Node) -> String {
     }
 }
 
-/// `key IN (WITH keys AS (SELECT DISTINCT key FROM <key_domain>), <allowed_query>)` for the
-/// `keys` among request `fields`.
+/// `key IN (WITH keys AS (SELECT DISTINCT key FROM <key_domain>), <CTEs of allowed_query>
+/// <allowed_query>)` for the `keys` among request `fields`.
 unsafe fn allowed_among_key_domain(
-    allowed_query: &str,
+    allowed_query: &AllowedQuery,
     key_domain: *mut pg_sys::Query,
     keys: FieldSet,
     fields: &[*mut pg_sys::Node],
@@ -527,8 +531,10 @@ unsafe fn allowed_among_key_domain(
     let allowed_sublink_query = format!(
         "select ({key_params}) in (\
            with keys({key_columns}) as (\
-             select distinct {key_columns} from (select {placeholders}) key_domain{not_null}) \
-           {allowed_query})",
+             select distinct {key_columns} from (select {placeholders}) key_domain{not_null})\
+           {ctes} {allowed_query})",
+        ctes = allowed_query.ctes,
+        allowed_query = allowed_query.sql,
         key_params = key_list(&|i| format!("${param} collate \"C\"", param = i + 1)),
         key_columns = key_list(&|i| format!("k{i}")),
         placeholders = key_list(&|i| format!("null::text collate \"C\" as k{i}")),
@@ -867,7 +873,12 @@ unsafe fn intersect_among_keys(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Q
         .iter()
         .map(|&query| (*keys_cte(query)).cterefcount)
         .sum();
-    let cte_list = (*queries[0]).cteList;
+    // The CTEs of each query after `keys` are named after its check.
+    let cte_list = queries[1..]
+        .iter()
+        .fold((*queries[0]).cteList, |ctes, &query| {
+            pg_sys::list_concat(ctes, pg_sys::list_copy_tail((*query).cteList, 1))
+        });
     let (mut rtable, mut operations) = (null_mut(), null_mut::<pg_sys::Node>());
     for &query in queries {
         let offset = pg_sys::list_length(rtable);

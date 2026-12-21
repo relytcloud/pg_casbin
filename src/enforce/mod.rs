@@ -316,6 +316,7 @@ unsafe extern "C-unwind" fn mutate(
             };
             let filters_rows = rewrite.filtering_calls.contains(&node);
             let enclosing_reads = rewrite.reading_levels.saturating_sub(1);
+            let ordinal = rewrite.checks.len() + 1;
             let allowed_from_items = rewrite
                 .where_quals
                 .contains(&node)
@@ -327,6 +328,7 @@ unsafe extern "C-unwind" fn mutate(
                 filters_rows,
                 enclosing_reads,
                 allowed_from_items,
+                ordinal,
             )
             .inspect(|&check| {
                 rewrite.sublinks = true;

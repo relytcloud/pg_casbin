@@ -478,6 +478,14 @@ DEBUG:  pgcasbin rewrote the query as:
                  SELECT DISTINCT key_domain.k1
                    FROM ( SELECT d_1.id COLLATE "C" AS k1
                            FROM docs d_1) key_domain
+                ), enforce_1_rules AS NOT MATERIALIZED (
+                 SELECT p.id,
+                    p.obj,
+                    p.eft,
+                    p.priority
+                   FROM pgcasbin.rule_ranked__p p
+                     JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
+                  WHERE 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
                 )
          SELECT decided.k1
            FROM ( SELECT DISTINCT ON (matched.k1) matched.k1,
@@ -487,16 +495,14 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.eft,
                             p.priority
                            FROM keys
-                             JOIN pgcasbin.rule_ranked__p p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND (keys.k1 COLLATE "default") = p.obj
-                             JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
+                             JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj
                         UNION ALL
                          SELECT keys.k1,
                             p.id,
                             p.eft,
                             p.priority
                            FROM keys
-                             JOIN pgcasbin.rule_ranked__p p ON 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text])) AND strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
-                             JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub) matched
+                             JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))) matched
                   ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
           WHERE decided.allowed)), false)
   ORDER BY id
