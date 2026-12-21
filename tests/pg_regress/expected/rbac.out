@@ -163,7 +163,7 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT datasource_id,
     dataset_id
    FROM vec
-  WHERE (datasource_id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((datasource_id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_rbac__p p
              JOIN pgcasbin._role_closure_rbac__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
           WHERE 'write'::text = p.act)) AND (dataset_id = ANY (ARRAY['ds1'::text, 'ds2'::text]))

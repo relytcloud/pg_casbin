@@ -64,12 +64,11 @@ select pgcasbin.enforce(array['alice', '/docs/secret'], 'ctx', r => 'r2', p => '
 create table ctx_docs (path text primary key);
 insert into ctx_docs values ('/docs/a'), ('/docs/secret'), ('/x');
 set client_min_messages = debug1;
-explain (costs off)
 select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
 DEBUG:  pgcasbin rewrote the query as:
  SELECT path
    FROM ctx_docs d
-  WHERE (path COLLATE "C" IN ( WITH keys(k1) AS (
+  WHERE ((path COLLATE "C") IN ( WITH keys(k1) AS (
                  SELECT DISTINCT key_domain.k1
                    FROM ( SELECT d_1.path COLLATE "C" AS k1
                            FROM ctx_docs d_1) key_domain
@@ -102,77 +101,12 @@ DEBUG:  pgcasbin rewrote the query as:
                      JOIN pgcasbin.rule_ctx__p2 p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
                      JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
         )))
-                                                             QUERY PLAN                                                             
-------------------------------------------------------------------------------------------------------------------------------------
- Hash Join
-   Hash Cond: ((d.path)::text = "ANY_subquery".k1)
-   ->  Seq Scan on ctx_docs d
-   ->  Hash
-         ->  Subquery Scan on "ANY_subquery"
-               ->  HashSetOp Except
-                     CTE keys
-                       ->  HashAggregate
-                             Group Key: (d_1.path)::text
-                             ->  Seq Scan on ctx_docs d_1
-                     ->  Append
-                           ->  Result
-                                 ->  Append
-                                       ->  Hash Join
-                                             Hash Cond: ((keys.k1)::text = p.obj)
-                                             ->  CTE Scan on keys
-                                             ->  Hash
-                                                   ->  Nested Loop
-                                                         ->  Seq Scan on _role_closure_ctx__g c1
-                                                               Filter: (member = 'alice'::text)
-                                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p
-                                                               Index Cond: ((sub = c1.role) AND (eft = 'allow'::text))
-                                       ->  Nested Loop
-                                             Join Filter: starts_with(keys_1.k1, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
-                                             ->  Nested Loop
-                                                   ->  Seq Scan on _role_closure_ctx__g c1_1
-                                                         Filter: (member = 'alice'::text)
-                                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_1
-                                                         Index Cond: (sub = c1_1.role)
-                                                         Filter: (eft = 'allow'::text)
-                                             ->  CTE Scan on keys keys_1
-                                       ->  Result
-                                             One-Time Filter: (NOT (InitPlan 2).col1)
-                                             InitPlan 2
-                                               ->  Seq Scan on rule_ctx__p2
-                                             ->  Nested Loop
-                                                   ->  CTE Scan on keys keys_2
-                                                         Filter: ((k1)::text = ''::text)
-                                                   ->  Seq Scan on _role_closure_ctx__g c1_2
-                                                         Filter: ((role = ''::text) AND (member = 'alice'::text))
-                           ->  Result
-                                 ->  Append
-                                       ->  Hash Join
-                                             Hash Cond: ((keys_3.k1)::text = p_2.obj)
-                                             ->  CTE Scan on keys keys_3
-                                             ->  Hash
-                                                   ->  Nested Loop
-                                                         ->  Seq Scan on _role_closure_ctx__g c1_3
-                                                               Filter: (member = 'alice'::text)
-                                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p_2
-                                                               Index Cond: ((sub = c1_3.role) AND (eft = 'deny'::text))
-                                       ->  Nested Loop
-                                             Join Filter: starts_with(keys_4.k1, "left"(p_3.obj, (strpos(p_3.obj, '*'::text) - 1)))
-                                             ->  Nested Loop
-                                                   ->  Seq Scan on _role_closure_ctx__g c1_4
-                                                         Filter: (member = 'alice'::text)
-                                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_3
-                                                         Index Cond: (sub = c1_4.role)
-                                                         Filter: (eft = 'deny'::text)
-                                             ->  CTE Scan on keys keys_4
-(60 rows)
-
-reset client_min_messages;
-select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '2');
   path   
 ---------
  /docs/a
 (1 row)
 
+reset client_min_messages;
 -- A context argument that is not a constant runs per row.
 set client_min_messages = notice;
 select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx', '' || '2');

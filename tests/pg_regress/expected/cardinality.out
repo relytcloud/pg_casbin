@@ -40,7 +40,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', 
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
@@ -64,7 +64,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['bob', d.
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
@@ -89,7 +89,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['carol', 
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'carol'::text AND c1.role = p.sub
           WHERE 'write'::text = p.act))
@@ -113,7 +113,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['dave', d
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'dave'::text AND c1.role = p.sub
           WHERE 'write'::text = p.act))
@@ -139,7 +139,7 @@ explain (costs off) select id from docs d where pgcasbin.enforce(array['alice', 
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
@@ -165,7 +165,7 @@ where pgcasbin.enforce(array['carol', d.id, 'read'], 'card') or pgcasbin.enforce
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE id IS NOT NULL AND (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE id IS NOT NULL AND ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'carol'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act
@@ -201,7 +201,7 @@ explain (costs off) execute readable('alice');
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE $1 IS NOT NULL AND (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE $1 IS NOT NULL AND ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = $1 AND c1.role = p.sub
           WHERE 'read'::text = p.act))
@@ -225,7 +225,7 @@ explain (costs off) execute readable('bob');
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE $1 IS NOT NULL AND (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE $1 IS NOT NULL AND ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = $1 AND c1.role = p.sub
           WHERE 'read'::text = p.act))
@@ -268,7 +268,7 @@ explain (costs off) select id from numbered n where pgcasbin.enforce(array['fran
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM numbered n
-  WHERE (id::text COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((id::text COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'frank'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))
@@ -343,7 +343,7 @@ order by md5(id) limit 10;
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
-  WHERE (id COLLATE "default" IN ( SELECT p.obj AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT p.obj AS k1
            FROM pgcasbin.rule_card__p p
              JOIN pgcasbin._role_closure_card__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
           WHERE 'read'::text = p.act))

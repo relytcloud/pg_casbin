@@ -105,7 +105,7 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM doc d
-  WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT c2.member AS k1
            FROM pgcasbin.rule_meta__p p
              JOIN pgcasbin._role_closure_meta__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
              JOIN pgcasbin._role_closure_meta__g2 c2 ON c2.role = p.obj
@@ -132,7 +132,7 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM doc d
-  WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT c2.member AS k1
            FROM pgcasbin.rule_plain2__p p
              JOIN pgcasbin._role_closure_plain2__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
              JOIN pgcasbin._role_closure_plain2__g2 c2 ON c2.role = p.obj
