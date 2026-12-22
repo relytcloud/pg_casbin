@@ -71,13 +71,13 @@ insert into pgcasbin.rule_recall__g (member, role, dom)
     ('user:boundary', 'group:owner', 't1'),
     ('user:boundary', 'boundary:b50', 't1');
 
--- 5 chunks per document of dataset d1, and as many chunks of other datasets.
+-- 5 chunks per document of dataset d1, and as many chunks of other datasets. A few have no body.
 create table chunk (id int primary key, dataset text not null, key text not null, score float8,
   body text);
 insert into chunk
 select i, case when i <= 10000 then 'd1' else 'd' || i % 10 + 2 end,
   'doc:t1:doc' || i % 2000 + case when i <= 10000 then 0 else 2000 end,
-  (i * 7919 % 10007) / 10007.0, repeat('x', 300)
+  (i * 7919 % 10007) / 10007.0, case when i % 1000 <> 2 then repeat('x', 300) end
 from generate_series(1, 20000) i;
 create index chunk_dataset on chunk (dataset);
 create index chunk_dataset_key on chunk (dataset, key);

@@ -1206,6 +1206,7 @@ unsafe fn key_domain(
                     !qual.is_null()
                         && !any_node(qual, |node| super::is_enforce(node))
                         && !pg_sys::contain_volatile_functions(qual)
+                        && !keeps_most_keys(domain, qual, key_fields)
                 })
                 .collect_vec();
             *quals = if kept.is_empty() {
@@ -1319,6 +1320,53 @@ unsafe fn key_domain(
                 pg_sys::lappend(list, entry.cast())
             });
     Some(domain)
+}
+
+/// The most rows of a table that a column may be NULL in for a test of it to keep most keys.
+const FEW_NULLS: f32 = 0.1;
+
+/// Whether `qual` is `column IS NOT NULL` of a table column of `query` that `key_fields` do not
+/// read and that is NULL in few rows, by its statistics. A key domain without the test has few
+/// more keys and need not read the column, so an index that has the key may give it.
+unsafe fn keeps_most_keys(
+    query: *mut pg_sys::Query,
+    qual: *mut pg_sys::Node,
+    key_fields: &[*mut pg_sys::Node],
+) -> bool {
+    let test = qual.cast::<pg_sys::NullTest>();
+    if !is_node(qual, NodeTag::T_NullTest)
+        || (*test).nulltesttype != pg_sys::NullTestType::IS_NOT_NULL
+        || !is_node((*test).arg.cast(), NodeTag::T_Var)
+    {
+        return false;
+    }
+    let column = (*test).arg.cast::<pg_sys::Var>();
+    let reads_column = |&field: &*mut pg_sys::Node| {
+        any_node(field, |node| pg_sys::equal(node.cast(), column.cast()))
+    };
+    if (*column).varlevelsup != 0 || key_fields.iter().any(reads_column) {
+        return false;
+    }
+    let table = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable)
+        .get_ptr((*column).varno as usize - 1)
+        .expect("the range table entry of a column");
+    (*table).rtekind == pg_sys::RTEKind::RTE_RELATION
+        && [false, true].into_iter().any(|inherited| {
+            let statistics = pg_sys::SearchSysCache3(
+                pg_sys::SysCacheIdentifier::STATRELATTINH as c_int,
+                (*table).relid.into(),
+                (*column).varattno.into(),
+                inherited.into(),
+            );
+            if statistics.is_null() {
+                return false;
+            }
+            let null_fraction = (*pg_sys::GETSTRUCT(statistics)
+                .cast::<pg_sys::FormData_pg_statistic>())
+            .stanullfrac;
+            pg_sys::ReleaseSysCache(statistics);
+            null_fraction <= FEW_NULLS
+        })
 }
 
 /// Whether `expr` reads a grouping column of `query` through its RTE_GROUP entry.

@@ -73,13 +73,13 @@ insert into pgcasbin.rule_recall__g (member, role, dom)
     ('user:owner', 'group:owner', 't1'),
     ('user:boundary', 'group:owner', 't1'),
     ('user:boundary', 'boundary:b50', 't1');
--- 5 chunks per document of dataset d1, and as many chunks of other datasets.
+-- 5 chunks per document of dataset d1, and as many chunks of other datasets. A few have no body.
 create table chunk (id int primary key, dataset text not null, key text not null, score float8,
   body text);
 insert into chunk
 select i, case when i <= 10000 then 'd1' else 'd' || i % 10 + 2 end,
   'doc:t1:doc' || i % 2000 + case when i <= 10000 then 0 else 2000 end,
-  (i * 7919 % 10007) / 10007.0, repeat('x', 300)
+  (i * 7919 % 10007) / 10007.0, case when i % 1000 <> 2 then repeat('x', 300) end
 from generate_series(1, 20000) i;
 create index chunk_dataset on chunk (dataset);
 create index chunk_dataset_key on chunk (dataset, key);
@@ -122,7 +122,7 @@ DEBUG:  pgcasbin rewrote the query as:
          SELECT key_domain.k2
            FROM ( SELECT chunk_1.key COLLATE "C" AS k2
                    FROM chunk chunk_1
-                  WHERE chunk_1.dataset = 'd1'::text AND chunk_1.body IS NOT NULL) key_domain
+                  WHERE chunk_1.dataset = 'd1'::text) key_domain
         ), enforce_1_act_names AS MATERIALIZED (
          SELECT 'doc:read'::text AS name
         UNION
@@ -329,8 +329,8 @@ DEBUG:  pgcasbin rewrote the query as:
                        One-Time Filter: (InitPlan 4).col1
                        InitPlan 4
                          ->  CTE Scan on unnamed_key_rules
-                       ->  Seq Scan on chunk chunk_1
-                             Filter: ((body IS NOT NULL) AND (dataset = 'd1'::text))
+                       ->  Index Only Scan using chunk_dataset_key on chunk chunk_1
+                             Index Cond: (dataset = 'd1'::text)
                  ->  Result
                        One-Time Filter: (NOT (InitPlan 5).col1)
                        InitPlan 5
@@ -367,9 +367,8 @@ DEBUG:  pgcasbin rewrote the query as:
                                                            Index Cond: ((member = 'user:few'::text) AND (role = p_3.sub))
                                                            Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
                                                ->  CTE Scan on enforce_1_act_names c2_3
-                             ->  Index Scan using chunk_dataset_key on chunk chunk_2
+                             ->  Index Only Scan using chunk_dataset_key on chunk chunk_2
                                    Index Cond: ((dataset = 'd1'::text) AND (key = p_2.obj))
-                                   Filter: (body IS NOT NULL)
    CTE enforce_1_allowed
      ->  Subquery Scan on decided
            Filter: decided.allowed
@@ -548,25 +547,25 @@ DEBUG:  pgcasbin rewrote the query as:
                            Index Cond: (dataset = 'd1'::text)
                      SubPlan 11
                        ->  CTE Scan on enforce_2_allowed enforce_2_allowed_1
-(276 rows)
+(275 rows)
 
 reset client_min_messages;
 -- The chunks read for a user granted 20 documents, and for one granted all by a wildcard.
 select recall_chunk_scans(recall_query('user:few', '1 - score desc'));
-                          recall_chunk_scans                           
------------------------------------------------------------------------
- Seq Scan on chunk chunk_1 (never executed)
- Index Scan using chunk_dataset_key on chunk chunk_2 (rows=5 loops=20)
- Bitmap Heap Scan on chunk (rows=100 loops=1)
+                             recall_chunk_scans                             
+----------------------------------------------------------------------------
+ Index Only Scan using chunk_dataset_key on chunk chunk_1 (never executed)
+ Index Only Scan using chunk_dataset_key on chunk chunk_2 (rows=5 loops=20)
+ Bitmap Heap Scan on chunk (rows=95 loops=1)
  Bitmap Index Scan on chunk_dataset (rows=10000 loops=1)
 (4 rows)
 
 select recall_chunk_scans(recall_query('user:owner', '1 - score desc'));
-                          recall_chunk_scans                          
-----------------------------------------------------------------------
- Seq Scan on chunk chunk_1 (rows=10000 loops=1)
- Index Scan using chunk_dataset_key on chunk chunk_2 (never executed)
- Bitmap Heap Scan on chunk (rows=10000 loops=1)
+                              recall_chunk_scans                               
+-------------------------------------------------------------------------------
+ Index Only Scan using chunk_dataset_key on chunk chunk_1 (rows=10000 loops=1)
+ Index Only Scan using chunk_dataset_key on chunk chunk_2 (never executed)
+ Bitmap Heap Scan on chunk (rows=9990 loops=1)
  Bitmap Index Scan on chunk_dataset (rows=10000 loops=1)
 (4 rows)
 
@@ -579,7 +578,7 @@ DEBUG:  pgcasbin rewrote the query as:
          SELECT key_domain.k2
            FROM ( SELECT chunk_1.key COLLATE "C" AS k2
                    FROM chunk chunk_1
-                  WHERE chunk_1.dataset = 'd1'::text AND chunk_1.body IS NOT NULL) key_domain
+                  WHERE chunk_1.dataset = 'd1'::text) key_domain
         ), enforce_1_act_names AS MATERIALIZED (
          SELECT 'doc:read'::text AS name
         UNION
@@ -786,8 +785,8 @@ DEBUG:  pgcasbin rewrote the query as:
                        One-Time Filter: (InitPlan 4).col1
                        InitPlan 4
                          ->  CTE Scan on unnamed_key_rules
-                       ->  Seq Scan on chunk chunk_1
-                             Filter: ((body IS NOT NULL) AND (dataset = 'd1'::text))
+                       ->  Index Only Scan using chunk_dataset_key on chunk chunk_1
+                             Index Cond: (dataset = 'd1'::text)
                  ->  Result
                        One-Time Filter: (NOT (InitPlan 5).col1)
                        InitPlan 5
@@ -824,9 +823,8 @@ DEBUG:  pgcasbin rewrote the query as:
                                                            Index Cond: ((member = 'user:few'::text) AND (role = p_3.sub))
                                                            Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
                                                ->  CTE Scan on enforce_1_act_names c2_3
-                             ->  Index Scan using chunk_dataset_key on chunk chunk_2
+                             ->  Index Only Scan using chunk_dataset_key on chunk chunk_2
                                    Index Cond: ((dataset = 'd1'::text) AND (key = p_2.obj))
-                                   Filter: (body IS NOT NULL)
    CTE enforce_1_allowed
      ->  Subquery Scan on decided
            Filter: decided.allowed
@@ -1000,22 +998,22 @@ DEBUG:  pgcasbin rewrote the query as:
                Filter: ((body IS NOT NULL) AND COALESCE((ANY (key = (hashed SubPlan 11).col1)), false) AND (dataset = 'd1'::text))
                SubPlan 11
                  ->  CTE Scan on enforce_2_allowed enforce_2_allowed_1
-(271 rows)
+(270 rows)
 
 reset client_min_messages;
 select recall_chunk_scans(recall_query('user:few', 'id'));
-                          recall_chunk_scans                           
------------------------------------------------------------------------
- Seq Scan on chunk chunk_1 (never executed)
- Index Scan using chunk_dataset_key on chunk chunk_2 (rows=5 loops=20)
+                             recall_chunk_scans                             
+----------------------------------------------------------------------------
+ Index Only Scan using chunk_dataset_key on chunk chunk_1 (never executed)
+ Index Only Scan using chunk_dataset_key on chunk chunk_2 (rows=5 loops=20)
  Index Scan using chunk_pkey on chunk (rows=5 loops=1)
 (3 rows)
 
 select recall_chunk_scans(recall_query('user:owner', 'id'));
-                          recall_chunk_scans                          
-----------------------------------------------------------------------
- Seq Scan on chunk chunk_1 (rows=10000 loops=1)
- Index Scan using chunk_dataset_key on chunk chunk_2 (never executed)
+                              recall_chunk_scans                               
+-------------------------------------------------------------------------------
+ Index Only Scan using chunk_dataset_key on chunk chunk_1 (rows=10000 loops=1)
+ Index Only Scan using chunk_dataset_key on chunk chunk_2 (never executed)
  Index Scan using chunk_pkey on chunk (rows=5 loops=1)
 (3 rows)
 
@@ -1031,17 +1029,17 @@ order by ranking, sub;
       sub      |    ranking     |            ids             | same_as_per_row 
 ---------------+----------------+----------------------------+-----------------
  user:boundary | 1 - score desc | {8967,7927,6887,5847,4807} | t
- user:few      | 1 - score desc | {7002,1016,5013,9010,1011} | t
- user:mixed    | 1 - score desc | {7002,5008,9005,1006,5003} | t
+ user:few      | 1 - score desc | {1016,5013,9010,1011,5008} | t
+ user:mixed    | 1 - score desc | {5008,9005,1006,5003,3009} | t
  user:nobody   | 1 - score desc |                            | t
  user:owner    | 1 - score desc | {8967,7927,6887,5847,4807} | t
  user:project  | 1 - score desc | {8967,7927,6887,5847,4807} | t
  user:boundary | id             | {51,52,53,54,55}           | t
- user:few      | id             | {1001,1002,1003,1004,1005} | t
- user:mixed    | id             | {1002,1003,1004,1005,1006} | t
+ user:few      | id             | {1001,1003,1004,1005,1006} | t
+ user:mixed    | id             | {1003,1004,1005,1006,1007} | t
  user:nobody   | id             |                            | t
- user:owner    | id             | {1,2,3,4,5}                | t
- user:project  | id             | {1,2,3,4,5}                | t
+ user:owner    | id             | {1,3,4,5,6}                | t
+ user:project  | id             | {1,3,4,5,6}                | t
 (12 rows)
 
 reset client_min_messages;
