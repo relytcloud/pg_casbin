@@ -273,6 +273,7 @@ unsafe fn rewrite_query(
         (*query).hasSubLinks = true;
     }
     inline::filter_top_k_by_allowed_among_keys(query, &rewrite.checks);
+    inline::select_allowed_read_once(query, &rewrite.checks);
     for from_item in rewrite.allowed_from_items {
         (*query).rtable = pg_sys::lappend((*query).rtable, from_item.cast());
         let mut table = PgBox::<pg_sys::RangeTblRef>::alloc_node(NodeTag::T_RangeTblRef);

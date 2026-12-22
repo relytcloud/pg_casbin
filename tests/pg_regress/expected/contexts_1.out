@@ -79,37 +79,34 @@ DEBUG:  pgcasbin rewrote the query as:
                     p.eft
                    FROM pgcasbin.rule_ctx__p2 p
                      JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-                ), enforce_1_allowed AS (
-                (
-                         SELECT keys.k1
-                           FROM keys
-                             JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'allow'::text
-                        UNION ALL
-                         SELECT keys.k1
-                           FROM keys
-                             JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'allow'::text
-                        UNION ALL
-                         SELECT keys.k1
-                           FROM keys
-                             JOIN ( SELECT
-                                  WHERE NOT (EXISTS ( SELECT 1
-   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
-                             JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = ''::text
-                ) EXCEPT (
-                         SELECT keys.k1
-                           FROM keys
-                             JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'deny'::text
-                        UNION ALL
-                         SELECT keys.k1
-                           FROM keys
-                             JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
                 )
-                )
-         SELECT enforce_1_allowed.k1
-           FROM enforce_1_allowed))
+        (
+                 SELECT keys.k1
+                   FROM keys
+                     JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'allow'::text
+                UNION ALL
+                 SELECT keys.k1
+                   FROM keys
+                     JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'allow'::text
+                UNION ALL
+                 SELECT keys.k1
+                   FROM keys
+                     JOIN ( SELECT
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
+                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = ''::text
+        ) EXCEPT (
+                 SELECT keys.k1
+                   FROM keys
+                     JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'deny'::text
+                UNION ALL
+                 SELECT keys.k1
+                   FROM keys
+                     JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
+        )))
                                                        QUERY PLAN                                                       
 ------------------------------------------------------------------------------------------------------------------------
- Hash Semi Join
+ Hash Join
    Hash Cond: ((d.path)::text = keys.k1)
    ->  Seq Scan on ctx_docs d
    ->  Hash
@@ -220,37 +217,34 @@ DEBUG:  pgcasbin rewrote the query as:
                     p.eft
                    FROM pgcasbin.rule_ctx__p2 p
                      JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
-                ), enforce_2_allowed AS (
-                (
-                         SELECT keys.k1
-                           FROM enforce_1_allowed keys
-                             JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'allow'::text
-                        UNION ALL
-                         SELECT keys.k1
-                           FROM enforce_1_allowed keys
-                             JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'allow'::text
-                        UNION ALL
-                         SELECT keys.k1
-                           FROM enforce_1_allowed keys
-                             JOIN ( SELECT
-                                  WHERE NOT (EXISTS ( SELECT 1
-   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
-                             JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'bob'::text AND c1.role = ''::text
-                ) EXCEPT (
-                         SELECT keys.k1
-                           FROM enforce_1_allowed keys
-                             JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'deny'::text
-                        UNION ALL
-                         SELECT keys.k1
-                           FROM enforce_1_allowed keys
-                             JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
                 )
-                )
-         SELECT enforce_2_allowed.k1
-           FROM enforce_2_allowed))
+        (
+                 SELECT keys.k1
+                   FROM enforce_1_allowed keys
+                     JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'allow'::text
+                UNION ALL
+                 SELECT keys.k1
+                   FROM enforce_1_allowed keys
+                     JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'allow'::text
+                UNION ALL
+                 SELECT keys.k1
+                   FROM enforce_1_allowed keys
+                     JOIN ( SELECT
+                          WHERE NOT (EXISTS ( SELECT 1
+                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
+                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'bob'::text AND c1.role = ''::text
+        ) EXCEPT (
+                 SELECT keys.k1
+                   FROM enforce_1_allowed keys
+                     JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'deny'::text
+                UNION ALL
+                 SELECT keys.k1
+                   FROM enforce_1_allowed keys
+                     JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
+        )))
                                                        QUERY PLAN                                                       
 ------------------------------------------------------------------------------------------------------------------------
- Hash Semi Join
+ Hash Join
    Hash Cond: ((d.path)::text = keys.k1)
    ->  Seq Scan on ctx_docs d
          Filter: (path <> '/x'::text)

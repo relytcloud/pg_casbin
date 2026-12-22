@@ -872,7 +872,7 @@ DEBUG:  pgcasbin rewrote the query as:
                      JOIN pgcasbin._role_closure_ranked__g c1 ON c1.member = 'some'::text AND c1.role = p.sub
                   WHERE 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
                 ), enforce_1_allowed AS (
-                 SELECT decided.k1
+                 SELECT decided_1.k1
                    FROM ( SELECT DISTINCT ON (matched.k1) matched.k1,
                             matched.eft = 'allow'::text AS allowed
                            FROM ( SELECT keys.k1,
@@ -888,8 +888,8 @@ DEBUG:  pgcasbin rewrote the query as:
                                     p.priority
                                    FROM keys
                                      JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))) matched
-                          ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
-                  WHERE decided.allowed
+                          ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided_1
+                  WHERE decided_1.allowed
                 ), enforce_2_sub_names AS MATERIALIZED (
                  SELECT '*'::text AS name
                 UNION
@@ -906,36 +906,33 @@ DEBUG:  pgcasbin rewrote the query as:
                    FROM pgcasbin.rule_ranked__p2 p
                      JOIN enforce_2_sub_names c1 ON p.sub = c1.name
                   WHERE 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
-                ), enforce_2_allowed AS (
-                 SELECT decided.k1
-                   FROM ( SELECT DISTINCT ON (matched.k1) matched.k1,
-                            matched.eft = 'allow'::text AS allowed
-                           FROM ( SELECT keys.k1,
-                                    p.id,
-                                    p.eft,
-                                    p.priority
-                                   FROM enforce_1_allowed keys
-                                     JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj
-                                UNION ALL
-                                 SELECT keys.k1,
-                                    p.id,
-                                    p.eft,
-                                    p.priority
-                                   FROM enforce_1_allowed keys
-                                     JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
-                                UNION ALL
-                                 SELECT keys.k1,
-                                    p.id,
-                                    p.eft,
-                                    p.priority
-                                   FROM enforce_1_allowed keys
-                                     JOIN pgcasbin._role_closure_ranked__g2 c2 ON c2.member = (keys.k1 COLLATE "default")
-                                     JOIN enforce_2_rules p ON c2.role = p.obj) matched
-                          ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
-                  WHERE decided.allowed
                 )
-         SELECT enforce_2_allowed.k1
-           FROM enforce_2_allowed))
+         SELECT decided.k1
+           FROM ( SELECT DISTINCT ON (matched.k1) matched.k1,
+                    matched.eft = 'allow'::text AS allowed
+                   FROM ( SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM enforce_1_allowed keys
+                             JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj
+                        UNION ALL
+                         SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM enforce_1_allowed keys
+                             JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+                        UNION ALL
+                         SELECT keys.k1,
+                            p.id,
+                            p.eft,
+                            p.priority
+                           FROM enforce_1_allowed keys
+                             JOIN pgcasbin._role_closure_ranked__g2 c2 ON c2.member = (keys.k1 COLLATE "default")
+                             JOIN enforce_2_rules p ON c2.role = p.obj) matched
+                  ORDER BY matched.k1, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+          WHERE decided.allowed))
   ORDER BY (pdb.score(id)) DESC, id
  LIMIT 10
 WARNING:  Aggregate Scan (DataFusion) not used: DISTINCT column 1 is an expression; only plain columns are pushed down (table: item)

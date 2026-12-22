@@ -1246,6 +1246,7 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
         .join("\n");
         assert!(
             !plan.contains("Scan on enforce_1_rules")
+                && !plan.contains("enforce_1_allowed")
                 && plan.matches("CTE enforce_1_act_names").count() == 1
                 && plan.contains("Index Cond: ((sub = c1.role) AND (obj = (keys.k1)::text)"),
             "{plan}"
@@ -1264,6 +1265,7 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
         assert!(
             plan.matches("CTE enforce_1_act_names").count() == 1
                 && plan.contains("CTE Scan on enforce_1_allowed keys")
+                && !plan.contains("enforce_2_allowed")
                 && !plan.contains("enforce_2_act_names"),
             "{plan}"
         );

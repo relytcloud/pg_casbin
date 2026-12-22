@@ -542,6 +542,9 @@ unsafe fn equality_collation(operand: *mut pg_sys::Node) -> String {
 ///        enforce_<ordinal>_allowed AS (<allowed_query>)
 ///   SELECT key FROM enforce_<ordinal>_allowed)
 /// ```
+///
+/// The allowed keys keep their name where more than this reads them (see
+/// `select_allowed_read_once`).
 unsafe fn allowed_among_key_domain(
     allowed_query: &AllowedQuery,
     ordinal: usize,
@@ -946,6 +949,42 @@ unsafe extern "C-unwind" fn reads_enclosing_query(
             reads
         }
         _ => pg_sys::expression_tree_walker_impl(node, Some(reads_enclosing_query), context),
+    }
+}
+
+/// Turns each `key IN (WITH .., <allowed> AS (<allowed query>) SELECT key FROM <allowed>)` of
+/// `checks` in `query`, where nothing else reads `<allowed>`, into
+///
+/// ```sql
+/// key IN (WITH .. <allowed query>)
+/// ```
+pub(super) unsafe fn select_allowed_read_once(
+    query: *mut pg_sys::Query,
+    checks: &[*mut pg_sys::Node],
+) {
+    let allowed_among_keys = checks
+        .iter()
+        .filter_map(|&check| allowed_sublink(check, true))
+        .map(|(_, allowed)| allowed.cast::<pg_sys::Node>())
+        .collect_vec();
+    // A check chained into another is no longer of the query.
+    let mut of_query = vec![];
+    any_node(query.cast(), |node| {
+        if allowed_among_keys.contains(&node) {
+            of_query.push(node.cast::<pg_sys::SubLink>());
+        }
+        false
+    });
+    for allowed in of_query {
+        let named = (*allowed).subselect.cast::<pg_sys::Query>();
+        let allowed_cte = allowed_cte(named);
+        if (*allowed_cte).cterefcount != 1 {
+            continue;
+        }
+        let allowed_query = (*allowed_cte).ctequery.cast::<pg_sys::Query>();
+        pg_sys::IncrementVarSublevelsUp(allowed_query.cast(), -1, 1);
+        (*allowed_query).cteList = pg_sys::list_delete_last((*named).cteList);
+        (*allowed).subselect = allowed_query.cast();
     }
 }
 
