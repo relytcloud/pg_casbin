@@ -229,8 +229,6 @@ pub struct Check {
     pub nonempty: FieldSet,
     /// Its place among the checks of its query, which the CTEs of its query are named after.
     pub ordinal: usize,
-    /// Whether its query may select the keys denied instead of those allowed.
-    pub may_select_denied: bool,
 }
 
 /// A model with the r and p definitions whose fields a matcher reads.
@@ -1417,7 +1415,6 @@ impl Model {
             keys,
             nonempty,
             ordinal,
-            may_select_denied,
         } = check;
         let bound = Bound {
             keys,
@@ -1454,8 +1451,7 @@ impl Model {
         });
         // Deny-override allows the keys that no rule denies: read from the rules, the keys are
         // the denied ones.
-        let selects_denied =
-            may_select_denied && effect == Effect::DenyOverride && eft.is_some() && !needs_keys;
+        let selects_denied = effect == Effect::DenyOverride && eft.is_some() && !needs_keys;
         let reads_keys = needs_keys || effect == Effect::DenyOverride && !selects_denied;
         let where_clause = |conditions: &str| {
             if conditions.is_empty() {
@@ -1719,7 +1715,6 @@ mod tests {
             keys,
             nonempty,
             ordinal: 1,
-            may_select_denied: true,
         }
     }
 

@@ -1402,7 +1402,7 @@ m = g(r.sub, p.sub) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.act
         assert!(
             all.matches("Scan on denied_many").count() == 1
                 && all.contains(
-                    "Filter: ((obj IS NOT NULL) AND (NOT (ANY (obj = (hashed SubPlan 1).col1))))"
+                    "Filter: COALESCE(((obj IS NOT NULL) AND (NOT (ANY (obj = (hashed SubPlan 1).col1)))), false)"
                 ),
             "{all}"
         );
@@ -1491,6 +1491,40 @@ m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
                 }
             }
         }
+        // A subject that is not a column is tested for NULL within the filter.
+        let of_setting = |forced: &str, tail: &str| {
+            format!(
+                "select d.id::text from top_docs d where pgcasbin.enforce(\
+                 array[current_setting('top.user', true), d.key, 'read'], 'top_priority'{forced}) \
+                 and pgcasbin.enforce(\
+                 array[current_setting('top.user', true), d.key, 'write'], 'top_allow'{forced}) \
+                 {tail}"
+            )
+        };
+        for user in ["alice", "nobody", ""] {
+            Spi::run(&format!(
+                "select set_config('top.user', nullif('{user}', ''), false)"
+            ))
+            .unwrap();
+            for tail in tails {
+                assert_eq!(
+                    texts(&of_setting("", tail)),
+                    texts(&of_setting(" || ''", tail)),
+                    "{user} {tail}"
+                );
+            }
+        }
+        let of_setting_plan = texts(&format!(
+            "explain (costs off) {top_k}",
+            top_k = of_setting("", tails[0])
+        ))
+        .join("\n");
+        assert!(
+            of_setting_plan.contains(
+                "Filter: COALESCE(((current_setting('top.user'::text, true) IS NOT NULL) AND (ANY"
+            ) && of_setting_plan.matches("IS NOT NULL").count() == 1,
+            "{of_setting_plan}"
+        );
         let alice = conditions(false, "alice");
         assert_eq!(
             texts(&format!(

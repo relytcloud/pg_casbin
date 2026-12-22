@@ -148,8 +148,8 @@ order by pdb.score(id) desc, id
 limit 10;
 
 -- A scan computes pdb.score only when it is pg_search's own, and pg_search takes a scan only
--- with quals it can evaluate. An inlined check is a join with the keys allowed, which leaves the
--- scan the query's quals alone.
+-- with quals it can evaluate. An inlined check is a join with the keys allowed, or one filter by
+-- them that holds its tests for NULL: pg_search takes the scan with either.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -178,24 +178,25 @@ insert into pgcasbin.rule_ranked__g (member, role)
   values ('owner', 'owners'), ('owner', 'boundary'), ('some', 'boundary');
 analyze pgcasbin.rule_ranked__p, pgcasbin.rule_ranked__p2;
 
--- The rows of `checked`, a search with checks returning id and score, and whether each has the
--- score the search alone gives it.
-create function scored(checked text) returns table (results bigint, scores_intact boolean)
-language plpgsql set paradedb.planner_warnings = off as $$
+-- The rows of `checked`, a search with checks returning id and score, whether each has the
+-- score the search alone gives it, and whether they are the rows of the search with the checks
+-- run per row.
+create function scored(checked text)
+returns table (results bigint, scores_intact boolean, as_per_row boolean)
+language plpgsql set paradedb.planner_warnings = off set client_min_messages = warning as $$
 begin
   return query execute format(
-    'select count(*), coalesce(bool_and(c.s is not distinct from a.s and c.s is not null), true)
-     from (%s) c left join (select id, pdb.score(id) as s from item where body ||| ''w7 w8'') a
-       using (id)', checked);
+    'select count(*), coalesce(bool_and(c.s is not distinct from a.s and c.s is not null), true),
+       array(select id from (%1$s) c order by id) = array(select id from (%2$s) r order by id)
+     from (%1$s) c left join (select id, pdb.score(id) as s from item where body ||| ''w7 w8'') a
+       using (id)', checked, regexp_replace(checked, $r$'(ranked|either|barred)'$r$, $r$'\1' || ''$r$, 'g'));
 end $$;
--- Whether pg_search scans item wherever `statement` reads it, filtering by no subquery.
+-- Whether pg_search scans item wherever `statement` reads it.
 create function scans_are_own(statement text) returns boolean language plpgsql as $$
 declare plan jsonb;
 begin
   execute 'explain (format json, costs off) ' || statement into plan;
   return exists (select from jsonb_path_query(plan, '$.** ? (@."Node Type" == "Custom Scan")'))
-    and not exists (select from jsonb_path_query(plan,
-      '$.** ? (@."Node Type" == "Custom Scan" && @.Filter like_regex "SubPlan")'))
     and not exists (select from jsonb_path_query(plan,
       '$.** ? (@."Index Name" == "item_bm25_idx")'));
 end $$;
@@ -242,9 +243,7 @@ from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 
      order by s desc, id limit 20', c.request) as search) q
 order by q.shape;
 
--- Under deny-override the rules give the folders denied, which filter the rows of a table. A
--- search joins the folders allowed among its rows instead: pg_search gives no score to rows
--- that a subquery filters.
+-- Under deny-override the rules give the folders denied, which filter the rows of the search.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -268,7 +267,7 @@ from (values ('top 20', ' order by s desc, id limit 20'), ('all', '')) s(shape, 
 order by s.shape;
 
 -- Both checks decide the folders of one copy of the search, which so runs twice. The best matches
--- join the folders allowed: a filter by a subquery is not for a scan of pg_search.
+-- are filtered by the folders allowed, under a test that there is one.
 set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
@@ -278,7 +277,8 @@ order by pdb.score(id) desc, id
 limit 10;
 reset client_min_messages;
 
--- A generic plan tests that the parameter is not NULL, a qual reading no row.
+-- A generic plan tests that the parameter is not NULL within the filter: a qual that tests an
+-- expression for NULL is not one pg_search takes a scan with.
 set plan_cache_mode = force_generic_plan;
 prepare ranked(text) as
 select id, pdb.score(id) as s from item
@@ -286,7 +286,15 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 
   and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 'read'], 'ranked', '2')
 order by s desc, id limit 20;
 create temp table generic as execute ranked('some');
-select (scored('select * from generic')).*, scans_are_own($$execute ranked('some')$$);
+set client_min_messages = warning;
+select s.results, s.scores_intact, scans_are_own($$execute ranked('some')$$),
+  array(select id from generic order by id) = array(select id from (
+    select id, pdb.score(id) as s from item
+    where body ||| 'w7 w8' and pgcasbin.enforce(array['some', 'folder:' || item.folder, 'read'], 'ranked' || '')
+      and pgcasbin.enforce(array['some', 'folder:' || item.folder, 'read'], 'ranked' || '', '2')
+    order by s desc, id limit 20) per_row order by id) as as_per_row
+from scored('select * from generic') s;
+reset client_min_messages;
 deallocate ranked;
 reset plan_cache_mode;
 

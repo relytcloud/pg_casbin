@@ -610,7 +610,6 @@ impl Model {
                     keys: FieldSet::ALL,
                     nonempty: FieldSet::default(),
                     ordinal: 1,
-                    may_select_denied: true,
                 },
             )?;
         }

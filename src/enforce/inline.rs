@@ -11,7 +11,7 @@ use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{PgBox, PgList};
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
@@ -304,8 +304,6 @@ pub(super) unsafe fn check(
         .iter()
         .positions(|&field| text_const(field).is_some_and(|text| !text.is_empty()))
         .collect();
-    // A scan of an extension may not filter by a subquery, where a join would do.
-    let may_select_denied = !extension_may_scan(query);
     let (keys, allowed_query) = [fields_of_levels(enclosing_reads), row_keys]
         .into_iter()
         .filter(|keys| !keys.is_empty())
@@ -314,7 +312,6 @@ pub(super) unsafe fn check(
                 keys,
                 nonempty,
                 ordinal,
-                may_select_denied,
             };
             (keys, model.allowed_query(enforce_context, check))
         })
@@ -446,7 +443,25 @@ pub(super) unsafe fn check(
             test.location = -1;
             test.into_pg().cast()
         });
-    Some(make_and(not_null.chain([allowed])))
+    let check = make_and(not_null.chain([allowed]));
+    // The rows are filtered by the tests and the keys denied as one qual.
+    Some(if selects_denied {
+        false_if_null(check)
+    } else {
+        check
+    })
+}
+
+/// `COALESCE(qual, false)`: no part of it is a qual of its own to a scan that takes quals.
+unsafe fn false_if_null(qual: *mut pg_sys::Node) -> *mut pg_sys::Node {
+    let mut coalesce = PgBox::<pg_sys::CoalesceExpr>::alloc_node(NodeTag::T_CoalesceExpr);
+    coalesce.coalescetype = pg_sys::BOOLOID;
+    coalesce.args = pg_sys::lappend(
+        pg_sys::lappend(null_mut(), qual.cast()),
+        pg_sys::makeBoolConst(false, false).cast(),
+    );
+    coalesce.location = -1;
+    coalesce.into_pg().cast()
 }
 
 /// The inverse of a text expression that is a one-to-one function of `operand`.
@@ -764,61 +779,11 @@ unsafe fn is_top_k(query: *mut pg_sys::Query) -> bool {
         && (*query).distinctClause.is_null()
 }
 
-/// Whether an extension may scan a table of `query` in its own way, which may not evaluate a
-/// subquery in a filter: some extension proposes scans, and `query` calls a function of an
-/// extension other than pgcasbin.enforce() or an operator that indexes order by.
-unsafe fn extension_may_scan(query: *mut pg_sys::Query) -> bool {
-    let proposes_scans = pg_sys::set_rel_pathlist_hook;
-    proposes_scans.is_some()
-        && any_node(query.cast(), |node| {
-            let function = match (*node).type_ {
-                NodeTag::T_FuncExpr if super::is_enforce(node) => return false,
-                NodeTag::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid,
-                NodeTag::T_OpExpr => {
-                    let operator = node.cast::<pg_sys::OpExpr>();
-                    if orders_an_index((*operator).opno) {
-                        return false;
-                    }
-                    (*operator).opfuncid
-                }
-                _ => return false,
-            };
-            function.to_u32() >= pg_sys::FirstNormalObjectId
-                && pg_sys::getExtensionOfObject(pg_sys::ProcedureRelationId, function)
-                    != pg_sys::InvalidOid
-        })
-}
-
-/// Whether some index returns rows in the order of `operator`'s result, e.g. a distance.
-unsafe fn orders_an_index(operator: Oid) -> bool {
-    if operator.to_u32() < pg_sys::FirstNormalObjectId {
-        return false;
-    }
-    let strategies = pg_sys::SearchSysCacheList(
-        pg_sys::SysCacheIdentifier::AMOPOPID as c_int,
-        1,
-        operator.into(),
-        pg_sys::Datum::from(0),
-        pg_sys::Datum::from(0),
-    );
-    let orders = (*strategies)
-        .members
-        .as_slice((*strategies).n_members as usize)
-        .iter()
-        .any(|&member| {
-            let strategy =
-                pg_sys::GETSTRUCT(&raw mut (*member).tuple).cast::<pg_sys::FormData_pg_amop>();
-            (*strategy).amoppurpose == pg_sys::AMOP_ORDER as c_char
-        });
-    pg_sys::ReleaseCatCacheList(strategies);
-    orders
-}
-
-/// Turns each `key IN (WITH .. SELECT key FROM <allowed>)` of `checks` among the conjuncts of
-/// the WHERE of `query`, if a top-k, into
+/// Turns each `<tests> AND key IN (WITH .. SELECT key FROM <allowed>)` of `checks` among the
+/// conjuncts of the WHERE of `query`, if a top-k, into
 ///
 /// ```sql
-/// COALESCE(key IN (WITH .. SELECT key FROM <allowed>), false)
+/// COALESCE(<tests> AND key IN (WITH .. SELECT key FROM <allowed>), false)
 /// ```
 ///
 /// which the planner keeps a filter that probes the hashed keys, so that the rows may come in
@@ -832,7 +797,7 @@ unsafe fn orders_an_index(operator: Oid) -> bool {
 /// ```sql
 /// WITH .., <allowed> AS MATERIALIZED (..)
 /// SELECT .. WHERE EXISTS (SELECT FROM <allowed>)
-///   AND COALESCE(key IN (SELECT key FROM <allowed>), false)
+///   AND COALESCE(<tests> AND key IN (SELECT key FROM <allowed>), false)
 /// ```
 pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
     query: *mut pg_sys::Query,
@@ -841,22 +806,45 @@ pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
     let Some(jointree) = (*query).jointree.as_mut() else {
         return;
     };
-    let allowed_among_keys = checks
+    let checks = checks
         .iter()
         .filter_map(|&check| allowed_sublink(check, true))
-        .map(|(_, allowed)| allowed.cast::<pg_sys::Node>())
         .collect_vec();
     let quals = conjuncts(jointree.quals, &[]);
-    if !quals.iter().any(|qual| allowed_among_keys.contains(qual))
-        || !is_top_k(query)
-        || extension_may_scan(query)
-    {
+    let filters = checks
+        .iter()
+        .map(|&(_, allowed)| allowed)
+        .filter(|&allowed| quals.contains(&allowed.cast()))
+        .collect_vec();
+    if filters.is_empty() || !is_top_k(query) {
         return;
     }
+    let of_one_key = |a: *mut pg_sys::SubLink, b: *mut pg_sys::SubLink| {
+        pg_sys::equal((*a).testexpr.cast(), (*b).testexpr.cast())
+    };
+    // The tests of a check chained into another are that one's.
+    let tests = |filter: *mut pg_sys::SubLink| {
+        checks
+            .iter()
+            .filter(|&&(_, allowed)| {
+                filters.iter().find(|&&first| of_one_key(first, allowed)) == Some(&filter)
+            })
+            .flat_map(|(not_null, _)| not_null)
+            .copied()
+            .filter(|test| quals.contains(test))
+            .collect_vec()
+    };
+    let tests = filters
+        .iter()
+        .map(|&filter| (filter.cast::<pg_sys::Node>(), tests(filter)))
+        .collect_vec();
     jointree.quals = make_and(quals.into_iter().flat_map(|qual| {
-        if !allowed_among_keys.contains(&qual) {
-            return vec![qual];
+        if tests.iter().any(|(_, tests)| tests.contains(&qual)) {
+            return vec![];
         }
+        let Some((_, tests)) = tests.iter().find(|&&(filter, _)| filter == qual) else {
+            return vec![qual];
+        };
         let allowed_query = (*qual.cast::<pg_sys::SubLink>()).subselect.cast();
         let any_allowed = raise_ctes(allowed_query, query).then(|| {
             let mut any_allowed = PgBox::<pg_sys::SubLink>::alloc_node(NodeTag::T_SubLink);
@@ -867,17 +855,8 @@ pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
             any_allowed.location = -1;
             any_allowed.into_pg().cast()
         });
-        let mut allowed = PgBox::<pg_sys::CoalesceExpr>::alloc_node(NodeTag::T_CoalesceExpr);
-        allowed.coalescetype = pg_sys::BOOLOID;
-        allowed.args = pg_sys::lappend(
-            pg_sys::lappend(null_mut(), qual.cast()),
-            pg_sys::makeBoolConst(false, false).cast(),
-        );
-        allowed.location = -1;
-        any_allowed
-            .into_iter()
-            .chain([allowed.into_pg().cast()])
-            .collect()
+        let filter = false_if_null(make_and(tests.iter().copied().chain([qual])));
+        any_allowed.into_iter().chain([filter]).collect()
     }));
 }
 
