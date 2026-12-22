@@ -1230,6 +1230,29 @@ unsafe extern "C-unwind" fn visit_cte_references(
     found
 }
 
+/// Drops the CTEs of `query` that nothing in it reads.
+unsafe fn drop_unread_ctes(query: *mut pg_sys::Query) {
+    let unread = |query: *mut pg_sys::Query| {
+        PgList::<pg_sys::CommonTableExpr>::from_pg((*query).cteList)
+            .iter_ptr()
+            .find(|&cte| {
+                let mut is_read = false;
+                let mut references = CteReferences {
+                    levels_up: 0,
+                    visit: &mut |reference: *mut pg_sys::RangeTblEntry| {
+                        is_read |=
+                            CStr::from_ptr((*reference).ctename) == CStr::from_ptr((*cte).ctename)
+                    },
+                };
+                visit_cte_references(query.cast(), (&raw mut references).cast());
+                !is_read
+            })
+    };
+    while let Some(cte) = unread(query) {
+        (*query).cteList = pg_sys::list_delete_ptr((*query).cteList, cte.cast());
+    }
+}
+
 /// Whether `query` only reads. A statement that locks rows decides a row again by the values
 /// another transaction gave it, with the rows it was first joined with.
 pub(super) unsafe fn reads_only(query: *mut pg_sys::Query) -> bool {
@@ -1365,6 +1388,7 @@ unsafe fn key_domain(
             (*rte).groupexprs = null_mut();
         }
     }
+    drop_unread_ctes(domain);
     // What it reads returns the same rows each time it is read.
     let repeatable = !pg_sys::contain_volatile_functions(domain.cast())
         && !any_node(domain.cast(), |node| match (*node).type_ {
