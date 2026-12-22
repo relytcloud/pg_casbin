@@ -3,7 +3,8 @@
 -- document, every document (doc:*) or, through the request's parent, the dataset.
 --  * few is granted 20 documents one by one through a group, 100 of the 10000 chunks of d1;
 --  * owner every document by a wildcard, and boundary is an owner whose boundary denies 50;
---  * project the dataset; nobody nothing.
+--  * project the dataset; nobody nothing;
+--  * mixed 20 documents, but for one that a rule denies by name and ten by a pattern.
 -- The chunks are wide and the checked object is a column that an index has after the dataset.
 set max_parallel_workers_per_gather = 0;
 select pgcasbin.create_model($$
@@ -35,6 +36,10 @@ insert into pgcasbin.rule_recall__p (sub, tenant, obj, act, eft, priority)
   select 'policy:group.few', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
   from generate_series(1001, 1020) i union all
   select 'policy:user.project', 't1', 'project:t1:d1', 'doc:read', 'allow', '201' union all
+  select 'policy:user.mixed', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  from generate_series(1001, 1020) i union all
+  select 'policy:user.mixed', 't1', o, 'doc:read', 'deny', '100'
+  from unnest(array['doc:t1:doc1001', 'doc:t1:doc101*']) o union all
   select 'policy:user.o' || u, 't1', 'doc:t1:doc' || (u * 7 + j * 13) % 2000, 'doc:read', 'allow', '201'
   from generate_series(1, 200) u, generate_series(1, 20) j union all
   select 'policy:user.x' || t, 'x' || t, 'doc:x' || t || ':doc1', 'doc:read', 'allow', '101'
@@ -56,7 +61,7 @@ insert into pgcasbin.rule_recall__g (member, role, dom)
   from generate_series(1, 300) t, lateral unnest(array['group:owner', 'policy:user.x' || t]) r
   union all
   select 'user:' || u, 'group:member', 't1'
-  from unnest(array['few', 'owner', 'project', 'boundary', 'nobody']) u
+  from unnest(array['few', 'owner', 'project', 'boundary', 'nobody', 'mixed']) u
   union all
   select 'user:o' || u, r, 't1'
   from generate_series(1, 200) u, lateral unnest(array['group:member', 'policy:user.o' || u]) r
@@ -64,6 +69,7 @@ insert into pgcasbin.rule_recall__g (member, role, dom)
   values ('user:few', 'group:few', 't1'),
     ('group:few', 'policy:group.few', 't1'),
     ('user:project', 'policy:user.project', 't1'),
+    ('user:mixed', 'policy:user.mixed', 't1'),
     ('user:owner', 'group:owner', 't1'),
     ('user:boundary', 'group:owner', 't1'),
     ('user:boundary', 'boundary:b50', 't1');
@@ -112,8 +118,8 @@ select recall_query('user:few', '1 - score desc') as by_similarity \gset
 set client_min_messages = debug1;
 explain (costs off) :by_similarity;
 DEBUG:  pgcasbin rewrote the query as:
- WITH keys(k2) AS (
-         SELECT DISTINCT key_domain.k2
+ WITH keys(k2) AS NOT MATERIALIZED (
+         SELECT key_domain.k2
            FROM ( SELECT chunk_1.key COLLATE "C" AS k2
                    FROM chunk chunk_1
                   WHERE chunk_1.dataset = 'd1'::text AND chunk_1.body IS NOT NULL) key_domain
@@ -142,6 +148,33 @@ DEBUG:  pgcasbin rewrote the query as:
              JOIN pgcasbin._role_closure_recall__g c1 ON c1.member = 'user:few'::text AND c1.role = p.sub AND (c1.depth = 0 OR (c1.dom = ANY (ARRAY['t1'::text, '*'::text])))
              JOIN enforce_1_act_names c2 ON p.act = c2.name
           WHERE (p.tenant = ANY (ARRAY['t1'::text, '*'::text])) AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
+        ), enforce_1_keys AS (
+         WITH unnamed_key_rules AS MATERIALIZED (
+                 SELECT
+                   FROM enforce_1_rules p
+                  WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
+                UNION ALL
+                 SELECT
+                   FROM enforce_1_rules p
+                     JOIN enforce_1_obj_names c4 ON p.obj = c4.name
+                  WHERE 'project:t1:d1'::text <> ''::text AND p.eft = 'allow'::text
+                )
+         SELECT keys.k2
+           FROM keys
+          WHERE (EXISTS ( SELECT
+                   FROM unnamed_key_rules))
+        UNION
+         SELECT keys.k2
+           FROM keys
+          WHERE ((keys.k2 COLLATE "default") IN ( SELECT p.obj AS k2
+                   FROM enforce_1_rules p
+                  WHERE p.eft = 'allow'::text
+                UNION ALL
+                 SELECT c3.member AS k2
+                   FROM enforce_1_rules p
+                     JOIN pgcasbin._role_closure_recall__g2 c3 ON c3.role = p.obj AND (c3.depth = 0 OR (c3.dom = ANY (ARRAY['t1'::text, '*'::text])))
+                  WHERE p.eft = 'allow'::text)) AND NOT (EXISTS ( SELECT
+                   FROM unnamed_key_rules))
         ), enforce_1_allowed AS (
          SELECT decided.k2
            FROM ( SELECT DISTINCT ON (matched.k2) matched.k2,
@@ -150,21 +183,21 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN enforce_1_rules p ON (keys.k2 COLLATE "default") = p.obj
                         UNION ALL
                          SELECT keys.k2,
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k2, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
                         UNION ALL
                          SELECT keys.k2,
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN pgcasbin._role_closure_recall__g2 c3 ON c3.member = (keys.k2 COLLATE "default") AND (c3.depth = 0 OR (c3.dom = ANY (ARRAY['t1'::text, '*'::text])))
                              JOIN enforce_1_rules p ON c3.role = p.obj
                         UNION ALL
@@ -172,7 +205,7 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN enforce_1_rules p ON 'project:t1:d1'::text <> ''::text
                              JOIN enforce_1_obj_names c4 ON p.obj = c4.name) matched
                   ORDER BY matched.k2, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
@@ -240,11 +273,6 @@ DEBUG:  pgcasbin rewrote the query as:
                                                                                       QUERY PLAN                                                                                       
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   CTE keys
-     ->  HashAggregate
-           Group Key: (chunk_1.key)::text
-           ->  Seq Scan on chunk chunk_1
-                 Filter: ((body IS NOT NULL) AND (dataset = 'd1'::text))
    CTE enforce_1_act_names
      ->  HashAggregate
            Group Key: ('doc:read'::text)
@@ -262,89 +290,169 @@ DEBUG:  pgcasbin rewrote the query as:
                        ->  Result
                        ->  Seq Scan on _role_closure_recall__g2 c_1
                              Filter: ((member = 'project:t1:d1'::text) AND ((depth = 0) OR (dom = ANY ('{t1,*}'::text[]))))
+   CTE enforce_1_keys
+     ->  HashAggregate
+           Group Key: ((chunk_1.key)::text)
+           CTE unnamed_key_rules
+             ->  Append
+                   ->  Nested Loop
+                         Join Filter: (c2.name = p.act)
+                         ->  CTE Scan on enforce_1_act_names c2
+                         ->  Materialize
+                               ->  Nested Loop
+                                     ->  Bitmap Heap Scan on _role_closure_recall__g c1
+                                           Recheck Cond: (member = 'user:few'::text)
+                                           Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                           ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
+                                                 Index Cond: (member = 'user:few'::text)
+                                     ->  Bitmap Heap Scan on rule_recall__p p
+                                           Recheck Cond: ((c1.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                           Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                           ->  Bitmap Index Scan on rule_recall__p_casbin5
+                                                 Index Cond: ((sub = c1.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                   ->  Nested Loop
+                         Join Filter: (c2_1.name = p_1.act)
+                         ->  Nested Loop
+                               ->  Nested Loop
+                                     ->  CTE Scan on enforce_1_obj_names c4
+                                     ->  Bitmap Heap Scan on rule_recall__p p_1
+                                           Recheck Cond: ((c4.name = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                           Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                           ->  Bitmap Index Scan on rule_recall__p_casbin2
+                                                 Index Cond: ((obj = c4.name) AND (tenant = ANY ('{t1,*}'::text[])))
+                               ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_1
+                                     Index Cond: ((member = 'user:few'::text) AND (role = p_1.sub))
+                                     Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                         ->  CTE Scan on enforce_1_act_names c2_1
+           ->  Append
+                 ->  Result
+                       One-Time Filter: (InitPlan 4).col1
+                       InitPlan 4
+                         ->  CTE Scan on unnamed_key_rules
+                       ->  Seq Scan on chunk chunk_1
+                             Filter: ((body IS NOT NULL) AND (dataset = 'd1'::text))
+                 ->  Result
+                       One-Time Filter: (NOT (InitPlan 5).col1)
+                       InitPlan 5
+                         ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1
+                       ->  Nested Loop
+                             ->  HashAggregate
+                                   Group Key: p_2.obj
+                                   ->  Append
+                                         ->  Nested Loop
+                                               Join Filter: (c2_2.name = p_2.act)
+                                               ->  CTE Scan on enforce_1_act_names c2_2
+                                               ->  Materialize
+                                                     ->  Nested Loop
+                                                           ->  Bitmap Heap Scan on _role_closure_recall__g c1_2
+                                                                 Recheck Cond: (member = 'user:few'::text)
+                                                                 Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                                                 ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
+                                                                       Index Cond: (member = 'user:few'::text)
+                                                           ->  Index Scan using rule_recall__p_casbin1 on rule_recall__p p_2
+                                                                 Index Cond: ((tenant = ANY ('{t1,*}'::text[])) AND (sub = c1_2.role))
+                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                         ->  Nested Loop
+                                               Join Filter: (c2_3.name = p_3.act)
+                                               ->  Nested Loop
+                                                     ->  Nested Loop
+                                                           ->  Seq Scan on _role_closure_recall__g2 c3
+                                                                 Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                                           ->  Bitmap Heap Scan on rule_recall__p p_3
+                                                                 Recheck Cond: ((c3.role = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                                                 ->  Bitmap Index Scan on rule_recall__p_casbin2
+                                                                       Index Cond: ((obj = c3.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                     ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_3
+                                                           Index Cond: ((member = 'user:few'::text) AND (role = p_3.sub))
+                                                           Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                               ->  CTE Scan on enforce_1_act_names c2_3
+                             ->  Index Scan using chunk_dataset_key on chunk chunk_2
+                                   Index Cond: ((dataset = 'd1'::text) AND (key = p_2.obj))
+                                   Filter: (body IS NOT NULL)
    CTE enforce_1_allowed
      ->  Subquery Scan on decided
            Filter: decided.allowed
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_2".k2 COLLATE "C", ((NULLIF("*SELECT* 1_2".priority, ''::text))::integer), "*SELECT* 1_2".id
+                       Sort Key: "*SELECT* 1_4".k2 COLLATE "C", ((NULLIF("*SELECT* 1_4".priority, ''::text))::integer), "*SELECT* 1_4".id
                        ->  Result
                              ->  Append
-                                   ->  Subquery Scan on "*SELECT* 1_2"
+                                   ->  Subquery Scan on "*SELECT* 1_4"
                                          ->  Hash Join
-                                               Hash Cond: (p.act = c2.name)
+                                               Hash Cond: (p_4.act = c2_4.name)
                                                ->  Hash Join
-                                                     Hash Cond: ((keys.k2)::text = p.obj)
-                                                     ->  CTE Scan on keys
+                                                     Hash Cond: ((keys.k2)::text = p_4.obj)
+                                                     ->  CTE Scan on enforce_1_keys keys
                                                      ->  Hash
                                                            ->  Nested Loop
-                                                                 ->  Bitmap Heap Scan on _role_closure_recall__g c1
+                                                                 ->  Bitmap Heap Scan on _role_closure_recall__g c1_4
                                                                        Recheck Cond: (member = 'user:few'::text)
                                                                        Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
                                                                        ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
                                                                              Index Cond: (member = 'user:few'::text)
-                                                                 ->  Index Scan using rule_recall__p_casbin1 on rule_recall__p p
-                                                                       Index Cond: ((tenant = ANY ('{t1,*}'::text[])) AND (sub = c1.role))
+                                                                 ->  Index Scan using rule_recall__p_casbin1 on rule_recall__p p_4
+                                                                       Index Cond: ((tenant = ANY ('{t1,*}'::text[])) AND (sub = c1_4.role))
                                                                        Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                ->  Hash
-                                                     ->  CTE Scan on enforce_1_act_names c2
-                                   ->  Subquery Scan on "*SELECT* 2_2"
+                                                     ->  CTE Scan on enforce_1_act_names c2_4
+                                   ->  Subquery Scan on "*SELECT* 2_3"
                                          ->  Nested Loop
-                                               Join Filter: starts_with(keys_1.k2, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
-                                               ->  CTE Scan on keys keys_1
+                                               Join Filter: starts_with(keys_1.k2, "left"(p_5.obj, (strpos(p_5.obj, '*'::text) - 1)))
+                                               ->  CTE Scan on enforce_1_keys keys_1
                                                ->  Materialize
                                                      ->  Nested Loop
-                                                           Join Filter: (c2_1.name = p_1.act)
-                                                           ->  CTE Scan on enforce_1_act_names c2_1
+                                                           Join Filter: (c2_5.name = p_5.act)
+                                                           ->  CTE Scan on enforce_1_act_names c2_5
                                                            ->  Materialize
                                                                  ->  Nested Loop
-                                                                       ->  Bitmap Heap Scan on _role_closure_recall__g c1_1
+                                                                       ->  Bitmap Heap Scan on _role_closure_recall__g c1_5
                                                                              Recheck Cond: (member = 'user:few'::text)
                                                                              Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
                                                                              ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
                                                                                    Index Cond: (member = 'user:few'::text)
-                                                                       ->  Bitmap Heap Scan on rule_recall__p p_1
-                                                                             Recheck Cond: ((c1_1.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                       ->  Bitmap Heap Scan on rule_recall__p p_5
+                                                                             Recheck Cond: ((c1_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
                                                                              Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                              ->  Bitmap Index Scan on rule_recall__p_casbin5
-                                                                                   Index Cond: ((sub = c1_1.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                   Index Cond: ((sub = c1_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                    ->  Subquery Scan on "*SELECT* 3_1"
                                          ->  Nested Loop
-                                               Join Filter: (c2_2.name = p_2.act)
-                                               ->  Nested Loop
-                                                     ->  Nested Loop
-                                                           ->  Hash Join
-                                                                 Hash Cond: ((keys_2.k2)::text = c3.member)
-                                                                 ->  CTE Scan on keys keys_2
-                                                                 ->  Hash
-                                                                       ->  Seq Scan on _role_closure_recall__g2 c3
+                                               Join Filter: (c2_6.name = p_6.act)
+                                               ->  Hash Join
+                                                     Hash Cond: ((keys_2.k2)::text = c3_1.member)
+                                                     ->  CTE Scan on enforce_1_keys keys_2
+                                                     ->  Hash
+                                                           ->  Nested Loop
+                                                                 ->  Nested Loop
+                                                                       ->  Seq Scan on _role_closure_recall__g2 c3_1
                                                                              Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                           ->  Bitmap Heap Scan on rule_recall__p p_2
-                                                                 Recheck Cond: ((c3.role = obj) AND (tenant = ANY ('{t1,*}'::text[])))
-                                                                 Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                 ->  Bitmap Index Scan on rule_recall__p_casbin2
-                                                                       Index Cond: ((obj = c3.role) AND (tenant = ANY ('{t1,*}'::text[])))
-                                                     ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_2
-                                                           Index Cond: ((member = 'user:few'::text) AND (role = p_2.sub))
-                                                           Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                               ->  CTE Scan on enforce_1_act_names c2_2
+                                                                       ->  Bitmap Heap Scan on rule_recall__p p_6
+                                                                             Recheck Cond: ((c3_1.role = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                             Filter: (eft = ANY ('{allow,deny}'::text[]))
+                                                                             ->  Bitmap Index Scan on rule_recall__p_casbin2
+                                                                                   Index Cond: ((obj = c3_1.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                 ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_6
+                                                                       Index Cond: ((member = 'user:few'::text) AND (role = p_6.sub))
+                                                                       Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                               ->  CTE Scan on enforce_1_act_names c2_6
                                    ->  Subquery Scan on "*SELECT* 4_1"
                                          ->  Nested Loop
                                                ->  Nested Loop
-                                                     Join Filter: (c2_3.name = p_3.act)
+                                                     Join Filter: (c2_7.name = p_7.act)
                                                      ->  Nested Loop
                                                            ->  Nested Loop
-                                                                 ->  CTE Scan on enforce_1_obj_names c4
-                                                                 ->  Bitmap Heap Scan on rule_recall__p p_3
-                                                                       Recheck Cond: ((c4.name = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                 ->  CTE Scan on enforce_1_obj_names c4_1
+                                                                 ->  Bitmap Heap Scan on rule_recall__p p_7
+                                                                       Recheck Cond: ((c4_1.name = obj) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                        Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                        ->  Bitmap Index Scan on rule_recall__p_casbin2
-                                                                             Index Cond: ((obj = c4.name) AND (tenant = ANY ('{t1,*}'::text[])))
-                                                           ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_3
-                                                                 Index Cond: ((member = 'user:few'::text) AND (role = p_3.sub))
+                                                                             Index Cond: ((obj = c4_1.name) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                           ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_7
+                                                                 Index Cond: ((member = 'user:few'::text) AND (role = p_7.sub))
                                                                  Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                     ->  CTE Scan on enforce_1_act_names c2_3
-                                               ->  CTE Scan on keys keys_3
+                                                     ->  CTE Scan on enforce_1_act_names c2_7
+                                               ->  CTE Scan on enforce_1_keys keys_3
    CTE enforce_2_sub_names
      ->  Unique
            ->  Sort
@@ -362,111 +470,113 @@ DEBUG:  pgcasbin rewrote the query as:
            Filter: decided_1.allowed
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_4".k2 COLLATE "C", ((NULLIF("*SELECT* 1_4".priority, ''::text))::integer), "*SELECT* 1_4".id
+                       Sort Key: "*SELECT* 1_6".k2 COLLATE "C", ((NULLIF("*SELECT* 1_6".priority, ''::text))::integer), "*SELECT* 1_6".id
                        ->  Result
                              ->  Append
-                                   ->  Subquery Scan on "*SELECT* 1_4"
+                                   ->  Subquery Scan on "*SELECT* 1_6"
                                          ->  Hash Join
-                                               Hash Cond: (p_4.act = c2_4.name)
+                                               Hash Cond: (p_8.act = c2_8.name)
                                                ->  Hash Join
-                                                     Hash Cond: ((keys_4.k2)::text = p_4.obj)
+                                                     Hash Cond: ((keys_4.k2)::text = p_8.obj)
                                                      ->  CTE Scan on enforce_1_allowed keys_4
                                                      ->  Hash
                                                            ->  Hash Join
-                                                                 Hash Cond: (p_4.sub = c1_4.name)
-                                                                 ->  Seq Scan on rule_recall__p2 p_4
+                                                                 Hash Cond: (p_8.sub = c1_8.name)
+                                                                 ->  Seq Scan on rule_recall__p2 p_8
                                                                        Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
                                                                  ->  Hash
-                                                                       ->  CTE Scan on enforce_2_sub_names c1_4
+                                                                       ->  CTE Scan on enforce_2_sub_names c1_8
                                                ->  Hash
-                                                     ->  CTE Scan on enforce_1_act_names c2_4
-                                   ->  Subquery Scan on "*SELECT* 2_4"
+                                                     ->  CTE Scan on enforce_1_act_names c2_8
+                                   ->  Subquery Scan on "*SELECT* 2_5"
                                          ->  Nested Loop
-                                               Join Filter: (c2_5.name = p_5.act)
+                                               Join Filter: (c2_9.name = p_9.act)
                                                ->  Nested Loop
-                                                     Join Filter: starts_with(keys_5.k2, "left"(p_5.obj, (strpos(p_5.obj, '*'::text) - 1)))
+                                                     Join Filter: starts_with(keys_5.k2, "left"(p_9.obj, (strpos(p_9.obj, '*'::text) - 1)))
                                                      ->  Hash Join
-                                                           Hash Cond: (p_5.sub = c1_5.name)
-                                                           ->  Seq Scan on rule_recall__p2 p_5
+                                                           Hash Cond: (p_9.sub = c1_9.name)
+                                                           ->  Seq Scan on rule_recall__p2 p_9
                                                                  Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])) AND (strpos(obj, '*'::text) > 0))
                                                            ->  Hash
-                                                                 ->  CTE Scan on enforce_2_sub_names c1_5
+                                                                 ->  CTE Scan on enforce_2_sub_names c1_9
                                                      ->  CTE Scan on enforce_1_allowed keys_5
-                                               ->  CTE Scan on enforce_1_act_names c2_5
+                                               ->  CTE Scan on enforce_1_act_names c2_9
                                    ->  Subquery Scan on "*SELECT* 3_3"
                                          ->  Nested Loop
-                                               Join Filter: (c2_6.name = p_6.act)
+                                               Join Filter: (c2_10.name = p_10.act)
                                                ->  Nested Loop
-                                                     Join Filter: (c1_6.name = p_6.sub)
+                                                     Join Filter: (c1_10.name = p_10.sub)
                                                      ->  Hash Join
-                                                           Hash Cond: (p_6.obj = c3_1.role)
-                                                           ->  Seq Scan on rule_recall__p2 p_6
+                                                           Hash Cond: (p_10.obj = c3_2.role)
+                                                           ->  Seq Scan on rule_recall__p2 p_10
                                                                  Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
                                                            ->  Hash
                                                                  ->  Hash Join
-                                                                       Hash Cond: ((keys_6.k2)::text = c3_1.member)
+                                                                       Hash Cond: ((keys_6.k2)::text = c3_2.member)
                                                                        ->  CTE Scan on enforce_1_allowed keys_6
                                                                        ->  Hash
-                                                                             ->  Seq Scan on _role_closure_recall__g2 c3_1
+                                                                             ->  Seq Scan on _role_closure_recall__g2 c3_2
                                                                                    Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                     ->  CTE Scan on enforce_2_sub_names c1_6
-                                               ->  CTE Scan on enforce_1_act_names c2_6
+                                                     ->  CTE Scan on enforce_2_sub_names c1_10
+                                               ->  CTE Scan on enforce_1_act_names c2_10
                                    ->  Subquery Scan on "*SELECT* 4_2"
                                          ->  Nested Loop
                                                ->  Nested Loop
-                                                     Join Filter: (c2_7.name = p_7.act)
+                                                     Join Filter: (c2_11.name = p_11.act)
                                                      ->  Hash Join
-                                                           Hash Cond: (p_7.sub = c1_7.name)
+                                                           Hash Cond: (p_11.sub = c1_11.name)
                                                            ->  Hash Join
-                                                                 Hash Cond: (p_7.obj = c4_1.name)
-                                                                 ->  Seq Scan on rule_recall__p2 p_7
+                                                                 Hash Cond: (p_11.obj = c4_2.name)
+                                                                 ->  Seq Scan on rule_recall__p2 p_11
                                                                        Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
                                                                  ->  Hash
-                                                                       ->  CTE Scan on enforce_1_obj_names c4_1
+                                                                       ->  CTE Scan on enforce_1_obj_names c4_2
                                                            ->  Hash
-                                                                 ->  CTE Scan on enforce_2_sub_names c1_7
-                                                     ->  CTE Scan on enforce_1_act_names c2_7
+                                                                 ->  CTE Scan on enforce_2_sub_names c1_11
+                                                     ->  CTE Scan on enforce_1_act_names c2_11
                                                ->  CTE Scan on enforce_1_allowed keys_7
-   InitPlan 7
+   InitPlan 10
      ->  CTE Scan on enforce_2_allowed
    ->  Sort
          Sort Key: (('1'::double precision - chunk.score)) DESC
          ->  Result
-               One-Time Filter: (InitPlan 7).col1
+               One-Time Filter: (InitPlan 10).col1
                ->  Bitmap Heap Scan on chunk
                      Recheck Cond: (dataset = 'd1'::text)
-                     Filter: ((body IS NOT NULL) AND COALESCE((ANY (key = (hashed SubPlan 8).col1)), false))
+                     Filter: ((body IS NOT NULL) AND COALESCE((ANY (key = (hashed SubPlan 11).col1)), false))
                      ->  Bitmap Index Scan on chunk_dataset
                            Index Cond: (dataset = 'd1'::text)
-                     SubPlan 8
+                     SubPlan 11
                        ->  CTE Scan on enforce_2_allowed enforce_2_allowed_1
-(201 rows)
+(276 rows)
 
 reset client_min_messages;
 -- The chunks read for a user granted 20 documents, and for one granted all by a wildcard.
 select recall_chunk_scans(recall_query('user:few', '1 - score desc'));
-                   recall_chunk_scans                    
----------------------------------------------------------
- Seq Scan on chunk chunk_1 (rows=10000 loops=1)
+                          recall_chunk_scans                           
+-----------------------------------------------------------------------
+ Seq Scan on chunk chunk_1 (never executed)
+ Index Scan using chunk_dataset_key on chunk chunk_2 (rows=5 loops=20)
  Bitmap Heap Scan on chunk (rows=100 loops=1)
  Bitmap Index Scan on chunk_dataset (rows=10000 loops=1)
-(3 rows)
+(4 rows)
 
 select recall_chunk_scans(recall_query('user:owner', '1 - score desc'));
-                   recall_chunk_scans                    
----------------------------------------------------------
+                          recall_chunk_scans                          
+----------------------------------------------------------------------
  Seq Scan on chunk chunk_1 (rows=10000 loops=1)
+ Index Scan using chunk_dataset_key on chunk chunk_2 (never executed)
  Bitmap Heap Scan on chunk (rows=10000 loops=1)
  Bitmap Index Scan on chunk_dataset (rows=10000 loops=1)
-(3 rows)
+(4 rows)
 
 -- Ranked by a column that an index orders: the scan stops at the limit.
 select recall_query('user:few', 'id') as by_id \gset
 set client_min_messages = debug1;
 explain (costs off) :by_id;
 DEBUG:  pgcasbin rewrote the query as:
- WITH keys(k2) AS (
-         SELECT DISTINCT key_domain.k2
+ WITH keys(k2) AS NOT MATERIALIZED (
+         SELECT key_domain.k2
            FROM ( SELECT chunk_1.key COLLATE "C" AS k2
                    FROM chunk chunk_1
                   WHERE chunk_1.dataset = 'd1'::text AND chunk_1.body IS NOT NULL) key_domain
@@ -495,6 +605,33 @@ DEBUG:  pgcasbin rewrote the query as:
              JOIN pgcasbin._role_closure_recall__g c1 ON c1.member = 'user:few'::text AND c1.role = p.sub AND (c1.depth = 0 OR (c1.dom = ANY (ARRAY['t1'::text, '*'::text])))
              JOIN enforce_1_act_names c2 ON p.act = c2.name
           WHERE (p.tenant = ANY (ARRAY['t1'::text, '*'::text])) AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
+        ), enforce_1_keys AS (
+         WITH unnamed_key_rules AS MATERIALIZED (
+                 SELECT
+                   FROM enforce_1_rules p
+                  WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
+                UNION ALL
+                 SELECT
+                   FROM enforce_1_rules p
+                     JOIN enforce_1_obj_names c4 ON p.obj = c4.name
+                  WHERE 'project:t1:d1'::text <> ''::text AND p.eft = 'allow'::text
+                )
+         SELECT keys.k2
+           FROM keys
+          WHERE (EXISTS ( SELECT
+                   FROM unnamed_key_rules))
+        UNION
+         SELECT keys.k2
+           FROM keys
+          WHERE ((keys.k2 COLLATE "default") IN ( SELECT p.obj AS k2
+                   FROM enforce_1_rules p
+                  WHERE p.eft = 'allow'::text
+                UNION ALL
+                 SELECT c3.member AS k2
+                   FROM enforce_1_rules p
+                     JOIN pgcasbin._role_closure_recall__g2 c3 ON c3.role = p.obj AND (c3.depth = 0 OR (c3.dom = ANY (ARRAY['t1'::text, '*'::text])))
+                  WHERE p.eft = 'allow'::text)) AND NOT (EXISTS ( SELECT
+                   FROM unnamed_key_rules))
         ), enforce_1_allowed AS (
          SELECT decided.k2
            FROM ( SELECT DISTINCT ON (matched.k2) matched.k2,
@@ -503,21 +640,21 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN enforce_1_rules p ON (keys.k2 COLLATE "default") = p.obj
                         UNION ALL
                          SELECT keys.k2,
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k2, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
                         UNION ALL
                          SELECT keys.k2,
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN pgcasbin._role_closure_recall__g2 c3 ON c3.member = (keys.k2 COLLATE "default") AND (c3.depth = 0 OR (c3.dom = ANY (ARRAY['t1'::text, '*'::text])))
                              JOIN enforce_1_rules p ON c3.role = p.obj
                         UNION ALL
@@ -525,7 +662,7 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.id,
                             p.eft,
                             p.priority
-                           FROM keys
+                           FROM enforce_1_keys keys
                              JOIN enforce_1_rules p ON 'project:t1:d1'::text <> ''::text
                              JOIN enforce_1_obj_names c4 ON p.obj = c4.name) matched
                   ORDER BY matched.k2, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
@@ -593,11 +730,6 @@ DEBUG:  pgcasbin rewrote the query as:
                                                                                       QUERY PLAN                                                                                       
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   CTE keys
-     ->  HashAggregate
-           Group Key: (chunk_1.key)::text
-           ->  Seq Scan on chunk chunk_1
-                 Filter: ((body IS NOT NULL) AND (dataset = 'd1'::text))
    CTE enforce_1_act_names
      ->  HashAggregate
            Group Key: ('doc:read'::text)
@@ -615,89 +747,169 @@ DEBUG:  pgcasbin rewrote the query as:
                        ->  Result
                        ->  Seq Scan on _role_closure_recall__g2 c_1
                              Filter: ((member = 'project:t1:d1'::text) AND ((depth = 0) OR (dom = ANY ('{t1,*}'::text[]))))
+   CTE enforce_1_keys
+     ->  HashAggregate
+           Group Key: ((chunk_1.key)::text)
+           CTE unnamed_key_rules
+             ->  Append
+                   ->  Nested Loop
+                         Join Filter: (c2.name = p.act)
+                         ->  CTE Scan on enforce_1_act_names c2
+                         ->  Materialize
+                               ->  Nested Loop
+                                     ->  Bitmap Heap Scan on _role_closure_recall__g c1
+                                           Recheck Cond: (member = 'user:few'::text)
+                                           Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                           ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
+                                                 Index Cond: (member = 'user:few'::text)
+                                     ->  Bitmap Heap Scan on rule_recall__p p
+                                           Recheck Cond: ((c1.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                           Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                           ->  Bitmap Index Scan on rule_recall__p_casbin5
+                                                 Index Cond: ((sub = c1.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                   ->  Nested Loop
+                         Join Filter: (c2_1.name = p_1.act)
+                         ->  Nested Loop
+                               ->  Nested Loop
+                                     ->  CTE Scan on enforce_1_obj_names c4
+                                     ->  Bitmap Heap Scan on rule_recall__p p_1
+                                           Recheck Cond: ((c4.name = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                           Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                           ->  Bitmap Index Scan on rule_recall__p_casbin2
+                                                 Index Cond: ((obj = c4.name) AND (tenant = ANY ('{t1,*}'::text[])))
+                               ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_1
+                                     Index Cond: ((member = 'user:few'::text) AND (role = p_1.sub))
+                                     Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                         ->  CTE Scan on enforce_1_act_names c2_1
+           ->  Append
+                 ->  Result
+                       One-Time Filter: (InitPlan 4).col1
+                       InitPlan 4
+                         ->  CTE Scan on unnamed_key_rules
+                       ->  Seq Scan on chunk chunk_1
+                             Filter: ((body IS NOT NULL) AND (dataset = 'd1'::text))
+                 ->  Result
+                       One-Time Filter: (NOT (InitPlan 5).col1)
+                       InitPlan 5
+                         ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1
+                       ->  Nested Loop
+                             ->  HashAggregate
+                                   Group Key: p_2.obj
+                                   ->  Append
+                                         ->  Nested Loop
+                                               Join Filter: (c2_2.name = p_2.act)
+                                               ->  CTE Scan on enforce_1_act_names c2_2
+                                               ->  Materialize
+                                                     ->  Nested Loop
+                                                           ->  Bitmap Heap Scan on _role_closure_recall__g c1_2
+                                                                 Recheck Cond: (member = 'user:few'::text)
+                                                                 Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                                                 ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
+                                                                       Index Cond: (member = 'user:few'::text)
+                                                           ->  Index Scan using rule_recall__p_casbin1 on rule_recall__p p_2
+                                                                 Index Cond: ((tenant = ANY ('{t1,*}'::text[])) AND (sub = c1_2.role))
+                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                         ->  Nested Loop
+                                               Join Filter: (c2_3.name = p_3.act)
+                                               ->  Nested Loop
+                                                     ->  Nested Loop
+                                                           ->  Seq Scan on _role_closure_recall__g2 c3
+                                                                 Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                                           ->  Bitmap Heap Scan on rule_recall__p p_3
+                                                                 Recheck Cond: ((c3.role = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
+                                                                 ->  Bitmap Index Scan on rule_recall__p_casbin2
+                                                                       Index Cond: ((obj = c3.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                     ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_3
+                                                           Index Cond: ((member = 'user:few'::text) AND (role = p_3.sub))
+                                                           Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                               ->  CTE Scan on enforce_1_act_names c2_3
+                             ->  Index Scan using chunk_dataset_key on chunk chunk_2
+                                   Index Cond: ((dataset = 'd1'::text) AND (key = p_2.obj))
+                                   Filter: (body IS NOT NULL)
    CTE enforce_1_allowed
      ->  Subquery Scan on decided
            Filter: decided.allowed
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_2".k2 COLLATE "C", ((NULLIF("*SELECT* 1_2".priority, ''::text))::integer), "*SELECT* 1_2".id
+                       Sort Key: "*SELECT* 1_4".k2 COLLATE "C", ((NULLIF("*SELECT* 1_4".priority, ''::text))::integer), "*SELECT* 1_4".id
                        ->  Result
                              ->  Append
-                                   ->  Subquery Scan on "*SELECT* 1_2"
+                                   ->  Subquery Scan on "*SELECT* 1_4"
                                          ->  Hash Join
-                                               Hash Cond: (p.act = c2.name)
+                                               Hash Cond: (p_4.act = c2_4.name)
                                                ->  Hash Join
-                                                     Hash Cond: ((keys.k2)::text = p.obj)
-                                                     ->  CTE Scan on keys
+                                                     Hash Cond: ((keys.k2)::text = p_4.obj)
+                                                     ->  CTE Scan on enforce_1_keys keys
                                                      ->  Hash
                                                            ->  Nested Loop
-                                                                 ->  Bitmap Heap Scan on _role_closure_recall__g c1
+                                                                 ->  Bitmap Heap Scan on _role_closure_recall__g c1_4
                                                                        Recheck Cond: (member = 'user:few'::text)
                                                                        Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
                                                                        ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
                                                                              Index Cond: (member = 'user:few'::text)
-                                                                 ->  Index Scan using rule_recall__p_casbin1 on rule_recall__p p
-                                                                       Index Cond: ((tenant = ANY ('{t1,*}'::text[])) AND (sub = c1.role))
+                                                                 ->  Index Scan using rule_recall__p_casbin1 on rule_recall__p p_4
+                                                                       Index Cond: ((tenant = ANY ('{t1,*}'::text[])) AND (sub = c1_4.role))
                                                                        Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                ->  Hash
-                                                     ->  CTE Scan on enforce_1_act_names c2
-                                   ->  Subquery Scan on "*SELECT* 2_2"
+                                                     ->  CTE Scan on enforce_1_act_names c2_4
+                                   ->  Subquery Scan on "*SELECT* 2_3"
                                          ->  Nested Loop
-                                               Join Filter: starts_with(keys_1.k2, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
-                                               ->  CTE Scan on keys keys_1
+                                               Join Filter: starts_with(keys_1.k2, "left"(p_5.obj, (strpos(p_5.obj, '*'::text) - 1)))
+                                               ->  CTE Scan on enforce_1_keys keys_1
                                                ->  Materialize
                                                      ->  Nested Loop
-                                                           Join Filter: (c2_1.name = p_1.act)
-                                                           ->  CTE Scan on enforce_1_act_names c2_1
+                                                           Join Filter: (c2_5.name = p_5.act)
+                                                           ->  CTE Scan on enforce_1_act_names c2_5
                                                            ->  Materialize
                                                                  ->  Nested Loop
-                                                                       ->  Bitmap Heap Scan on _role_closure_recall__g c1_1
+                                                                       ->  Bitmap Heap Scan on _role_closure_recall__g c1_5
                                                                              Recheck Cond: (member = 'user:few'::text)
                                                                              Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
                                                                              ->  Bitmap Index Scan on _role_closure_recall__g_casbin3
                                                                                    Index Cond: (member = 'user:few'::text)
-                                                                       ->  Bitmap Heap Scan on rule_recall__p p_1
-                                                                             Recheck Cond: ((c1_1.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                       ->  Bitmap Heap Scan on rule_recall__p p_5
+                                                                             Recheck Cond: ((c1_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
                                                                              Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                              ->  Bitmap Index Scan on rule_recall__p_casbin5
-                                                                                   Index Cond: ((sub = c1_1.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                   Index Cond: ((sub = c1_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                    ->  Subquery Scan on "*SELECT* 3_1"
                                          ->  Nested Loop
-                                               Join Filter: (c2_2.name = p_2.act)
-                                               ->  Nested Loop
-                                                     ->  Nested Loop
-                                                           ->  Hash Join
-                                                                 Hash Cond: ((keys_2.k2)::text = c3.member)
-                                                                 ->  CTE Scan on keys keys_2
-                                                                 ->  Hash
-                                                                       ->  Seq Scan on _role_closure_recall__g2 c3
+                                               Join Filter: (c2_6.name = p_6.act)
+                                               ->  Hash Join
+                                                     Hash Cond: ((keys_2.k2)::text = c3_1.member)
+                                                     ->  CTE Scan on enforce_1_keys keys_2
+                                                     ->  Hash
+                                                           ->  Nested Loop
+                                                                 ->  Nested Loop
+                                                                       ->  Seq Scan on _role_closure_recall__g2 c3_1
                                                                              Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                           ->  Bitmap Heap Scan on rule_recall__p p_2
-                                                                 Recheck Cond: ((c3.role = obj) AND (tenant = ANY ('{t1,*}'::text[])))
-                                                                 Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                 ->  Bitmap Index Scan on rule_recall__p_casbin2
-                                                                       Index Cond: ((obj = c3.role) AND (tenant = ANY ('{t1,*}'::text[])))
-                                                     ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_2
-                                                           Index Cond: ((member = 'user:few'::text) AND (role = p_2.sub))
-                                                           Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                               ->  CTE Scan on enforce_1_act_names c2_2
+                                                                       ->  Bitmap Heap Scan on rule_recall__p p_6
+                                                                             Recheck Cond: ((c3_1.role = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                             Filter: (eft = ANY ('{allow,deny}'::text[]))
+                                                                             ->  Bitmap Index Scan on rule_recall__p_casbin2
+                                                                                   Index Cond: ((obj = c3_1.role) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                 ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_6
+                                                                       Index Cond: ((member = 'user:few'::text) AND (role = p_6.sub))
+                                                                       Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
+                                               ->  CTE Scan on enforce_1_act_names c2_6
                                    ->  Subquery Scan on "*SELECT* 4_1"
                                          ->  Nested Loop
                                                ->  Nested Loop
-                                                     Join Filter: (c2_3.name = p_3.act)
+                                                     Join Filter: (c2_7.name = p_7.act)
                                                      ->  Nested Loop
                                                            ->  Nested Loop
-                                                                 ->  CTE Scan on enforce_1_obj_names c4
-                                                                 ->  Bitmap Heap Scan on rule_recall__p p_3
-                                                                       Recheck Cond: ((c4.name = obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                 ->  CTE Scan on enforce_1_obj_names c4_1
+                                                                 ->  Bitmap Heap Scan on rule_recall__p p_7
+                                                                       Recheck Cond: ((c4_1.name = obj) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                        Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                        ->  Bitmap Index Scan on rule_recall__p_casbin2
-                                                                             Index Cond: ((obj = c4.name) AND (tenant = ANY ('{t1,*}'::text[])))
-                                                           ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_3
-                                                                 Index Cond: ((member = 'user:few'::text) AND (role = p_3.sub))
+                                                                             Index Cond: ((obj = c4_1.name) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                           ->  Index Scan using _role_closure_recall__g_casbin3 on _role_closure_recall__g c1_7
+                                                                 Index Cond: ((member = 'user:few'::text) AND (role = p_7.sub))
                                                                  Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                     ->  CTE Scan on enforce_1_act_names c2_3
-                                               ->  CTE Scan on keys keys_3
+                                                     ->  CTE Scan on enforce_1_act_names c2_7
+                                               ->  CTE Scan on enforce_1_keys keys_3
    CTE enforce_2_sub_names
      ->  Unique
            ->  Sort
@@ -715,117 +927,122 @@ DEBUG:  pgcasbin rewrote the query as:
            Filter: decided_1.allowed
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_4".k2 COLLATE "C", ((NULLIF("*SELECT* 1_4".priority, ''::text))::integer), "*SELECT* 1_4".id
+                       Sort Key: "*SELECT* 1_6".k2 COLLATE "C", ((NULLIF("*SELECT* 1_6".priority, ''::text))::integer), "*SELECT* 1_6".id
                        ->  Result
                              ->  Append
-                                   ->  Subquery Scan on "*SELECT* 1_4"
+                                   ->  Subquery Scan on "*SELECT* 1_6"
                                          ->  Hash Join
-                                               Hash Cond: (p_4.act = c2_4.name)
+                                               Hash Cond: (p_8.act = c2_8.name)
                                                ->  Hash Join
-                                                     Hash Cond: ((keys_4.k2)::text = p_4.obj)
+                                                     Hash Cond: ((keys_4.k2)::text = p_8.obj)
                                                      ->  CTE Scan on enforce_1_allowed keys_4
                                                      ->  Hash
                                                            ->  Hash Join
-                                                                 Hash Cond: (p_4.sub = c1_4.name)
-                                                                 ->  Seq Scan on rule_recall__p2 p_4
+                                                                 Hash Cond: (p_8.sub = c1_8.name)
+                                                                 ->  Seq Scan on rule_recall__p2 p_8
                                                                        Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
                                                                  ->  Hash
-                                                                       ->  CTE Scan on enforce_2_sub_names c1_4
+                                                                       ->  CTE Scan on enforce_2_sub_names c1_8
                                                ->  Hash
-                                                     ->  CTE Scan on enforce_1_act_names c2_4
-                                   ->  Subquery Scan on "*SELECT* 2_4"
+                                                     ->  CTE Scan on enforce_1_act_names c2_8
+                                   ->  Subquery Scan on "*SELECT* 2_5"
                                          ->  Nested Loop
-                                               Join Filter: (c2_5.name = p_5.act)
+                                               Join Filter: (c2_9.name = p_9.act)
                                                ->  Nested Loop
-                                                     Join Filter: starts_with(keys_5.k2, "left"(p_5.obj, (strpos(p_5.obj, '*'::text) - 1)))
+                                                     Join Filter: starts_with(keys_5.k2, "left"(p_9.obj, (strpos(p_9.obj, '*'::text) - 1)))
                                                      ->  Hash Join
-                                                           Hash Cond: (p_5.sub = c1_5.name)
-                                                           ->  Seq Scan on rule_recall__p2 p_5
+                                                           Hash Cond: (p_9.sub = c1_9.name)
+                                                           ->  Seq Scan on rule_recall__p2 p_9
                                                                  Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])) AND (strpos(obj, '*'::text) > 0))
                                                            ->  Hash
-                                                                 ->  CTE Scan on enforce_2_sub_names c1_5
+                                                                 ->  CTE Scan on enforce_2_sub_names c1_9
                                                      ->  CTE Scan on enforce_1_allowed keys_5
-                                               ->  CTE Scan on enforce_1_act_names c2_5
+                                               ->  CTE Scan on enforce_1_act_names c2_9
                                    ->  Subquery Scan on "*SELECT* 3_3"
                                          ->  Nested Loop
-                                               Join Filter: (c2_6.name = p_6.act)
+                                               Join Filter: (c2_10.name = p_10.act)
                                                ->  Nested Loop
-                                                     Join Filter: (c1_6.name = p_6.sub)
+                                                     Join Filter: (c1_10.name = p_10.sub)
                                                      ->  Hash Join
-                                                           Hash Cond: (p_6.obj = c3_1.role)
-                                                           ->  Seq Scan on rule_recall__p2 p_6
+                                                           Hash Cond: (p_10.obj = c3_2.role)
+                                                           ->  Seq Scan on rule_recall__p2 p_10
                                                                  Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
                                                            ->  Hash
                                                                  ->  Hash Join
-                                                                       Hash Cond: ((keys_6.k2)::text = c3_1.member)
+                                                                       Hash Cond: ((keys_6.k2)::text = c3_2.member)
                                                                        ->  CTE Scan on enforce_1_allowed keys_6
                                                                        ->  Hash
-                                                                             ->  Seq Scan on _role_closure_recall__g2 c3_1
+                                                                             ->  Seq Scan on _role_closure_recall__g2 c3_2
                                                                                    Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                     ->  CTE Scan on enforce_2_sub_names c1_6
-                                               ->  CTE Scan on enforce_1_act_names c2_6
+                                                     ->  CTE Scan on enforce_2_sub_names c1_10
+                                               ->  CTE Scan on enforce_1_act_names c2_10
                                    ->  Subquery Scan on "*SELECT* 4_2"
                                          ->  Nested Loop
                                                ->  Nested Loop
-                                                     Join Filter: (c2_7.name = p_7.act)
+                                                     Join Filter: (c2_11.name = p_11.act)
                                                      ->  Hash Join
-                                                           Hash Cond: (p_7.sub = c1_7.name)
+                                                           Hash Cond: (p_11.sub = c1_11.name)
                                                            ->  Hash Join
-                                                                 Hash Cond: (p_7.obj = c4_1.name)
-                                                                 ->  Seq Scan on rule_recall__p2 p_7
+                                                                 Hash Cond: (p_11.obj = c4_2.name)
+                                                                 ->  Seq Scan on rule_recall__p2 p_11
                                                                        Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
                                                                  ->  Hash
-                                                                       ->  CTE Scan on enforce_1_obj_names c4_1
+                                                                       ->  CTE Scan on enforce_1_obj_names c4_2
                                                            ->  Hash
-                                                                 ->  CTE Scan on enforce_2_sub_names c1_7
-                                                     ->  CTE Scan on enforce_1_act_names c2_7
+                                                                 ->  CTE Scan on enforce_2_sub_names c1_11
+                                                     ->  CTE Scan on enforce_1_act_names c2_11
                                                ->  CTE Scan on enforce_1_allowed keys_7
-   InitPlan 7
+   InitPlan 10
      ->  CTE Scan on enforce_2_allowed
    ->  Result
-         One-Time Filter: (InitPlan 7).col1
+         One-Time Filter: (InitPlan 10).col1
          ->  Index Scan using chunk_pkey on chunk
-               Filter: ((body IS NOT NULL) AND COALESCE((ANY (key = (hashed SubPlan 8).col1)), false) AND (dataset = 'd1'::text))
-               SubPlan 8
+               Filter: ((body IS NOT NULL) AND COALESCE((ANY (key = (hashed SubPlan 11).col1)), false) AND (dataset = 'd1'::text))
+               SubPlan 11
                  ->  CTE Scan on enforce_2_allowed enforce_2_allowed_1
-(196 rows)
+(271 rows)
 
 reset client_min_messages;
 select recall_chunk_scans(recall_query('user:few', 'id'));
-                  recall_chunk_scans                   
--------------------------------------------------------
- Seq Scan on chunk chunk_1 (rows=10000 loops=1)
+                          recall_chunk_scans                           
+-----------------------------------------------------------------------
+ Seq Scan on chunk chunk_1 (never executed)
+ Index Scan using chunk_dataset_key on chunk chunk_2 (rows=5 loops=20)
  Index Scan using chunk_pkey on chunk (rows=5 loops=1)
-(2 rows)
+(3 rows)
 
 select recall_chunk_scans(recall_query('user:owner', 'id'));
-                  recall_chunk_scans                   
--------------------------------------------------------
+                          recall_chunk_scans                          
+----------------------------------------------------------------------
  Seq Scan on chunk chunk_1 (rows=10000 loops=1)
+ Index Scan using chunk_dataset_key on chunk chunk_2 (never executed)
  Index Scan using chunk_pkey on chunk (rows=5 loops=1)
-(2 rows)
+(3 rows)
 
 -- The same chunks as the checks run per row return.
 set client_min_messages = warning;
 select sub, ranking, recall_ids(recall_query(sub, ranking)) as ids,
   recall_ids(recall_query(sub, ranking)) is not distinct from
     recall_ids(recall_query(sub, ranking, $$'rec' || 'all'$$)) as same_as_per_row
-from unnest(array['user:few', 'user:owner', 'user:project', 'user:boundary', 'user:nobody']) sub,
+from unnest(array['user:few', 'user:owner', 'user:project', 'user:boundary', 'user:nobody',
+    'user:mixed']) sub,
   unnest(array['1 - score desc', 'id']) ranking
 order by ranking, sub;
       sub      |    ranking     |            ids             | same_as_per_row 
 ---------------+----------------+----------------------------+-----------------
  user:boundary | 1 - score desc | {8967,7927,6887,5847,4807} | t
  user:few      | 1 - score desc | {7002,1016,5013,9010,1011} | t
+ user:mixed    | 1 - score desc | {7002,5008,9005,1006,5003} | t
  user:nobody   | 1 - score desc |                            | t
  user:owner    | 1 - score desc | {8967,7927,6887,5847,4807} | t
  user:project  | 1 - score desc | {8967,7927,6887,5847,4807} | t
  user:boundary | id             | {51,52,53,54,55}           | t
  user:few      | id             | {1001,1002,1003,1004,1005} | t
+ user:mixed    | id             | {1002,1003,1004,1005,1006} | t
  user:nobody   | id             |                            | t
  user:owner    | id             | {1,2,3,4,5}                | t
  user:project  | id             | {1,2,3,4,5}                | t
-(10 rows)
+(12 rows)
 
 reset client_min_messages;
 drop function recall_query, recall_ids, recall_chunk_scans;

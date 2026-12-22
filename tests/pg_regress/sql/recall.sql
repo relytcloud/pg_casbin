@@ -3,7 +3,8 @@
 -- document, every document (doc:*) or, through the request's parent, the dataset.
 --  * few is granted 20 documents one by one through a group, 100 of the 10000 chunks of d1;
 --  * owner every document by a wildcard, and boundary is an owner whose boundary denies 50;
---  * project the dataset; nobody nothing.
+--  * project the dataset; nobody nothing;
+--  * mixed 20 documents, but for one that a rule denies by name and ten by a pattern.
 -- The chunks are wide and the checked object is a column that an index has after the dataset.
 set max_parallel_workers_per_gather = 0;
 
@@ -32,6 +33,10 @@ insert into pgcasbin.rule_recall__p (sub, tenant, obj, act, eft, priority)
   select 'policy:group.few', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
   from generate_series(1001, 1020) i union all
   select 'policy:user.project', 't1', 'project:t1:d1', 'doc:read', 'allow', '201' union all
+  select 'policy:user.mixed', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  from generate_series(1001, 1020) i union all
+  select 'policy:user.mixed', 't1', o, 'doc:read', 'deny', '100'
+  from unnest(array['doc:t1:doc1001', 'doc:t1:doc101*']) o union all
   select 'policy:user.o' || u, 't1', 'doc:t1:doc' || (u * 7 + j * 13) % 2000, 'doc:read', 'allow', '201'
   from generate_series(1, 200) u, generate_series(1, 20) j union all
   select 'policy:user.x' || t, 'x' || t, 'doc:x' || t || ':doc1', 'doc:read', 'allow', '101'
@@ -53,7 +58,7 @@ insert into pgcasbin.rule_recall__g (member, role, dom)
   from generate_series(1, 300) t, lateral unnest(array['group:owner', 'policy:user.x' || t]) r
   union all
   select 'user:' || u, 'group:member', 't1'
-  from unnest(array['few', 'owner', 'project', 'boundary', 'nobody']) u
+  from unnest(array['few', 'owner', 'project', 'boundary', 'nobody', 'mixed']) u
   union all
   select 'user:o' || u, r, 't1'
   from generate_series(1, 200) u, lateral unnest(array['group:member', 'policy:user.o' || u]) r
@@ -61,6 +66,7 @@ insert into pgcasbin.rule_recall__g (member, role, dom)
   values ('user:few', 'group:few', 't1'),
     ('group:few', 'policy:group.few', 't1'),
     ('user:project', 'policy:user.project', 't1'),
+    ('user:mixed', 'policy:user.mixed', 't1'),
     ('user:owner', 'group:owner', 't1'),
     ('user:boundary', 'group:owner', 't1'),
     ('user:boundary', 'boundary:b50', 't1');
@@ -133,7 +139,8 @@ set client_min_messages = warning;
 select sub, ranking, recall_ids(recall_query(sub, ranking)) as ids,
   recall_ids(recall_query(sub, ranking)) is not distinct from
     recall_ids(recall_query(sub, ranking, $$'rec' || 'all'$$)) as same_as_per_row
-from unnest(array['user:few', 'user:owner', 'user:project', 'user:boundary', 'user:nobody']) sub,
+from unnest(array['user:few', 'user:owner', 'user:project', 'user:boundary', 'user:nobody',
+    'user:mixed']) sub,
   unnest(array['1 - score desc', 'id']) ranking
 order by ranking, sub;
 reset client_min_messages;

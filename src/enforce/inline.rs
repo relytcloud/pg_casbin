@@ -548,11 +548,13 @@ unsafe fn equality_collation(operand: *mut pg_sys::Node) -> String {
 /// The collation of `operand`, if equal under it is equal by bytes.
 unsafe fn deterministic_collation(operand: *mut pg_sys::Node) -> Option<String> {
     let collation = pg_sys::exprCollation(operand);
-    (collation != pg_sys::InvalidOid && pg_sys::get_collation_isdeterministic(collation)).then(|| {
-        CStr::from_ptr(pg_sys::generate_collation_name(collation))
-            .to_string_lossy()
-            .into_owned()
-    })
+    (collation != pg_sys::InvalidOid && pg_sys::get_collation_isdeterministic(collation)).then(
+        || {
+            CStr::from_ptr(pg_sys::generate_collation_name(collation))
+                .to_string_lossy()
+                .into_owned()
+        },
+    )
 }
 
 /// For the `keys` among request `fields` of the check at place `ordinal`,
@@ -564,6 +566,9 @@ unsafe fn deterministic_collation(operand: *mut pg_sys::Node) -> Option<String> 
 ///        enforce_<ordinal>_allowed AS (<allowed_query>)
 ///   SELECT key FROM enforce_<ordinal>_allowed)
 /// ```
+///
+/// `keys` is the key of each row, `SELECT key FROM <key_domain>`, for an allowed query that
+/// selects its keys from it.
 ///
 /// The allowed keys keep their name where more than this reads them (see
 /// `select_allowed_read_once`).
@@ -581,10 +586,16 @@ unsafe fn allowed_among_key_domain(
     let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
     let allowed_sublink_query = format!(
         "select ({key_params}) in (\
-           with keys({key_columns}) as (\
-             select distinct {key_columns} from (select {placeholders}) key_domain{not_null})\
+           with keys({key_columns}) as {keys_query_start}{key_columns} \
+             from (select {placeholders}) key_domain{not_null})\
            {ctes}, enforce_{ordinal}_allowed as ({allowed_query}) \
            select {key_columns} from enforce_{ordinal}_allowed)",
+        // A query that selects its keys joins the rows that have them, in place.
+        keys_query_start = if allowed_query.selects_keys {
+            "not materialized (select "
+        } else {
+            "(select distinct "
+        },
         ctes = allowed_query.ctes,
         allowed_query = allowed_query.sql,
         // Compared as the indexes on the key compare it, where that is by bytes as the keys are.
@@ -610,12 +621,7 @@ unsafe fn allowed_among_key_domain(
     );
     let types = vec![pg_sys::TEXTOID; fields.len()];
     let allowed = inline_expr(&allowed_sublink_query, &types, fields).cast::<pg_sys::SubLink>();
-    let keys_cte = keys_cte((*allowed).subselect.cast());
-    let placeholder = PgList::<pg_sys::RangeTblEntry>::from_pg(
-        (*(*keys_cte).ctequery.cast::<pg_sys::Query>()).rtable,
-    )
-    .get_ptr(0)
-    .expect("the key domain");
+    let placeholder = key_domain_from_item(keys_cte((*allowed).subselect.cast()));
     for (entry, i) in PgList::<pg_sys::TargetEntry>::from_pg((*key_domain).targetList)
         .iter_ptr()
         .zip(keys.iter())
@@ -625,6 +631,15 @@ unsafe fn allowed_among_key_domain(
     }
     (*placeholder).subquery = key_domain;
     allowed
+}
+
+/// FROM item `key_domain` of `keys_cte`, a `SELECT .. FROM (<key domain>) key_domain`.
+unsafe fn key_domain_from_item(
+    keys_cte: *mut pg_sys::CommonTableExpr,
+) -> *mut pg_sys::RangeTblEntry {
+    PgList::<pg_sys::RangeTblEntry>::from_pg((*(*keys_cte).ctequery.cast::<pg_sys::Query>()).rtable)
+        .get_ptr(0)
+        .expect("the key domain")
 }
 
 /// The quals of `check` before its `key IN (<allowed query>)`, and that, where the query reads
@@ -734,8 +749,8 @@ pub(super) unsafe fn chain_allowed(
         );
         pg_sys::equal((*a_allowed).testexpr.cast(), (*b_allowed).testexpr.cast())
             && pg_sys::equal(
-                (*keys).ctequery.cast(),
-                (*keys_cte(b_query)).ctequery.cast(),
+                (*key_domain_from_item(keys)).subquery.cast(),
+                (*key_domain_from_item(keys_cte(b_query))).subquery.cast(),
             )
             // The keys a check allows are read as the key domain is.
             && [a_allowed_cte, b_allowed_cte].iter().all(|&allowed| {
@@ -1038,8 +1053,8 @@ unsafe fn allowed_cte(allowed_among_keys: *mut pg_sys::Query) -> *mut pg_sys::Co
 
 /// The last of `queries`, which each are `WITH keys AS (..), <CTEs>, <allowed> AS (..) SELECT ..
 /// FROM <allowed>` with the same keys CTE, with the CTEs of all: those of each query read the
-/// keys that the query before it allows instead of `keys`. A CTE that an earlier one equals is
-/// that one.
+/// keys that the query before it allows instead of `keys`, or of a CTE selecting some of
+/// `keys`. A CTE that an earlier one equals is that one.
 unsafe fn chain_among_keys(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query {
     let cte_list = |query: *mut pg_sys::Query| {
         PgList::<pg_sys::CommonTableExpr>::from_pg((*query).cteList)
@@ -1050,8 +1065,24 @@ unsafe fn chain_among_keys(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query
     for (&decided_before, &query) in queries.iter().tuple_windows() {
         let candidates = allowed_cte(decided_before);
         (*candidates).cterefcount = 0;
-        let mut renamed = vec![((*keys_cte(query)).ctename, candidates)];
+        let keys = (*keys_cte(query)).ctename;
+        let mut renamed = vec![(keys, candidates)];
+        let allowed = allowed_cte(query);
         for cte in cte_list(query).into_iter().skip(1) {
+            // The keys that the check would decide among (see `Model::compile_allowed_query`)
+            // are those allowed before it too.
+            let mut selects_keys = false;
+            let mut references = CteReferences {
+                levels_up: 1,
+                visit: &mut |reference: *mut pg_sys::RangeTblEntry| {
+                    selects_keys |= CStr::from_ptr((*reference).ctename) == CStr::from_ptr(keys);
+                },
+            };
+            visit_cte_references((*cte).ctequery, (&raw mut references).cast());
+            if selects_keys && cte != allowed {
+                renamed.push(((*cte).ctename, candidates));
+                continue;
+            }
             let mut references = CteReferences {
                 levels_up: 1,
                 visit: &mut |reference: *mut pg_sys::RangeTblEntry| {

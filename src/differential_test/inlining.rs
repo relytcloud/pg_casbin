@@ -1161,17 +1161,18 @@ m = g(r.sub, p.sub) && {object} && r.act == p.act
                 "explain (costs off) select d.key from and_many d where {conjunction}"
             ))
         });
-        // The query, and each key domain.
+        // The query, and each key domain: a check that selects its keys reads it in one of two
+        // ways.
         let scans = plans.each_ref().map(|plan| {
             plan.iter()
                 .filter(|line| line.contains("Scan on and_many"))
                 .count()
         });
-        assert_eq!(scans[..6], [2, 2, 2, 2, 3, 2], "{plans:#?}");
+        assert_eq!(scans[..6], [3, 2, 3, 3, 5, 3], "{plans:#?}");
         for plan in &plans[..4] {
             let plan = plan.join("\n");
             assert!(
-                plan.matches("CTE keys").count() == 1
+                plan.matches("CTE keys").count() + plan.matches("CTE enforce_1_keys").count() == 1
                     && plan.contains("CTE Scan on enforce_1_allowed keys")
                     && !plan.contains("Materialize"),
                 "{plan}"
@@ -1591,7 +1592,7 @@ m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
             assert_eq!(texts(&query("")), texts(&query(" || ''")));
             let plan = texts(&format!("explain (costs off) {query}", query = query(""))).join("\n");
             assert!(
-                plan.contains("hashed SubPlan") && !plan.contains("One-Time Filter"),
+                plan.contains("hashed SubPlan") && !plan.contains("enforce_1_allowed"),
                 "{plan}"
             );
         }

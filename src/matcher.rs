@@ -434,6 +434,9 @@ pub struct AllowedQuery {
     /// Whether it reads the keys to decide as `keys(k<i>, ..)`, which then precedes it as
     /// `with keys(k<i>, ..) as (..) `. Otherwise it returns the keys allowed among all.
     pub reads_keys: bool,
+    /// Whether it selects the keys to decide from `keys` itself, which is then the key of each
+    /// row instead of each key once.
+    pub selects_keys: bool,
     /// Whether the keys it selects are those denied, every other key being allowed.
     pub selects_denied: bool,
 }
@@ -685,10 +688,18 @@ impl Bound<'_> {
                     .then(|| Arm::new_with_equality(exact, self.key_column(key, pattern)));
                 let no_wildcard =
                     matches!(self.known(pattern), Some(Known::Text(text)) if !text.contains('*'));
-                let by_pattern = (!(self.empty_rule && no_wildcard)).then(|| Arm {
-                    conditions: vec![has_wildcard, prefixed],
-                    needs_keys: true,
-                    ..Arm::default()
+                let by_pattern = (!(self.empty_rule && no_wildcard)).then(|| {
+                    let (rule_conditions, conditions) = if self.reads_key(pattern) {
+                        (vec![], vec![has_wildcard, prefixed])
+                    } else {
+                        (vec![has_wildcard], vec![prefixed])
+                    };
+                    Arm {
+                        rule_conditions,
+                        conditions,
+                        needs_keys: true,
+                        ..Arm::default()
+                    }
                 });
                 by_name.into_iter().chain(by_pattern).collect()
             }
@@ -1443,12 +1454,14 @@ impl Model {
         let key_columns = key_list(&|i| format!("keys.k{i}"));
         let eft = self.rule_column("p", rules, &Field::Eft);
         let by_priority = matches!(effect, Effect::Priority | Effect::SubjectPriority);
-        let needs_keys = arms.iter().any(|arm| {
-            arm.needs_keys
-                || !key_fields
+        // An arm names its keys where columns of the rules or of a closure give every key field.
+        let names_keys = |arm: &Arm| {
+            !arm.needs_keys
+                && key_fields
                     .iter()
                     .all(|i| arm.key_columns.iter().any(|(field, _)| field == i))
-        });
+        };
+        let needs_keys = !arms.iter().all(names_keys);
         // Deny-override allows the keys that no rule denies: read from the rules, the keys are
         // the denied ones.
         let selects_denied = effect == Effect::DenyOverride && eft.is_some() && !needs_keys;
@@ -1510,115 +1523,191 @@ impl Model {
             };
             SharedRules::new(&arms, ordinal, eft_value)
         });
-        // `select <keys>[, <rule>] from [keys join] <rules> ..` per rule source and arm: the keys
-        // with the rules of effect `eft_value`, if given, matching them, but for the keys that
-        // `denied` selects, if given. The empty rule allows, and is read where no rule denies.
+        let unshared_rule_joins = |arm: &Arm, shared_rules: Option<&SharedRules>| {
+            arm.rule_joins
+                .iter()
+                .filter(|&join| !shared_rules.is_some_and(|shared| shared.joins.contains(join)))
+                .map(|join| match shared_rules {
+                    Some(shared) => shared.to_join_clause(join),
+                    None => join.to_join_clause(None),
+                })
+                .join("")
+        };
+        // `select from ..` per arm that does not name its keys: the rules that may allow a key
+        // through it. Unless there is one, the rules that name their keys give every key
+        // allowed, and the other rows are not read.
+        let unnamed_key_rules = shared_rules
+            .as_ref()
+            .filter(|_| effect != Effect::DenyOverride && arms.iter().any(names_keys))
+            .map(|shared| {
+                let allows = (shared.eft_value != Some("allow"))
+                    .then(|| eft_condition("allow"))
+                    .flatten();
+                arms.iter()
+                    .filter(|&arm| !names_keys(arm))
+                    .map(|arm| {
+                        let conditions = arm
+                            .rule_conditions
+                            .iter()
+                            .filter(|&condition| !shared.conditions.contains(condition))
+                            .cloned()
+                            .chain(allows.clone())
+                            .join(" and ");
+                        format!(
+                            "select from {cte_name} p{rule_joins}{where_clause}",
+                            cte_name = shared.cte_name,
+                            rule_joins = unshared_rule_joins(arm, Some(shared)),
+                            where_clause = where_clause(&conditions),
+                        )
+                    })
+                    .chain(
+                        no_rules
+                            .iter()
+                            .filter(|_| !empty_rule_arms.is_empty())
+                            .map(|no_rules| format!("select from {no_rules}")),
+                    )
+                    .unique()
+                    .join(" union all ")
+            });
+        let keys_cte_name = format!("enforce_{ordinal}_keys");
+        let keys_from_item = match unnamed_key_rules {
+            Some(_) => format!("{keys_cte_name} keys"),
+            None => "keys".to_owned(),
+        };
+        // `select <keys>[, <rule>] from [keys join] <rules> ..`: the keys that `arm` matches
+        // with the rules of a rule source, read from the keys if `among_keys`, or else from the
+        // columns naming them.
+        let arm_query = |arm: &Arm,
+                         (rules_from_item, rule_columns, is_empty_rule): (
+            &String,
+            &String,
+            bool,
+        ),
+                         with_rule: bool,
+                         eft_value: Option<&str>,
+                         denied: Option<&str>,
+                         among_keys: bool| {
+            let shared_rules = shared_rules.as_ref().filter(|_| !is_empty_rule);
+            let is_shared =
+                |shares: &dyn Fn(&SharedRules) -> bool| shared_rules.is_some_and(shares);
+            // What the empty rule's effect decides is the same for all its arms.
+            let of_rule = |condition: Option<String>| condition.filter(|_| !is_empty_rule);
+            let rule_conditions = arm
+                .rule_conditions
+                .iter()
+                .filter(|&condition| !is_shared(&|shared| shared.conditions.contains(condition)))
+                .cloned()
+                .chain(of_rule(decides.clone()).filter(|_| shared_rules.is_none()));
+            let eft_condition = of_rule(
+                eft_value
+                    .filter(|&value| !is_shared(&|shared| shared.eft_value == Some(value)))
+                    .and_then(eft_condition),
+            );
+            let rule_joins = unshared_rule_joins(arm, shared_rules);
+            let rules_from_item = shared_rules.map_or_else(
+                || rules_from_item.clone(),
+                |shared| format!("{cte_name} p", cte_name = shared.cte_name),
+            );
+            let rule = if with_rule {
+                format!(", {rule_columns}")
+            } else {
+                String::new()
+            };
+            let rule_closure_joins = arm.rule_closure_joins.join("");
+            if among_keys {
+                let on_clause = rule_conditions
+                    .chain(arm.conditions.iter().cloned())
+                    .chain(eft_condition)
+                    .join(" and ");
+                return format!(
+                    "select {key_columns}{rule} from {keys_from_item}{key_closure_joins} join {rules_from_item} \
+                     on {on_clause}{rule_joins}{rule_closure_joins}{where_clause}",
+                    key_closure_joins = arm.key_closure_joins.join(""),
+                    on_clause = if on_clause.is_empty() {
+                        "true"
+                    } else {
+                        &on_clause
+                    },
+                    where_clause = where_clause(&arm.filters.join(" and ")),
+                );
+            }
+            let columns_of = |i: usize| {
+                arm.key_columns
+                    .iter()
+                    .filter(move |(field, _)| *field == i)
+                    .map(|(_, column)| column)
+            };
+            // The columns equal to one key field are equal.
+            let same_key = key_fields.iter().flat_map(|&i| {
+                columns_of(i)
+                    .tuple_windows()
+                    .map(|(a, b)| format!("{a} = {b}"))
+            });
+            let not_denied = denied.filter(|_| !is_empty_rule).map(|denied| {
+                format!(
+                    "({keys}) not in ({denied})",
+                    keys = key_list(&|i| columns_of(i)
+                        .next()
+                        .expect("a column per key field")
+                        .clone())
+                )
+            });
+            let conditions = rule_conditions
+                .chain(same_key)
+                .chain(eft_condition)
+                .chain(arm.filters.iter().cloned())
+                .chain(not_denied)
+                .join(" and ");
+            format!(
+                "select {key_columns}{rule} from {rules_from_item}{rule_joins}\
+                 {keyless_closure_joins}{rule_closure_joins}{where_clause}",
+                key_columns = key_list(&|i| format!(
+                    "{column} as k{i}",
+                    column = columns_of(i).next().expect("a column per key field")
+                )),
+                keyless_closure_joins = arm.keyless_closure_joins.join(""),
+                where_clause = where_clause(&conditions),
+            )
+        };
+        // The arms of every rule source: the keys with the rules of effect `eft_value`, if
+        // given, matching them, but for the keys that `denied` selects, if given. The empty
+        // rule allows, and is read where no rule denies.
         let matched = |with_rule: bool, eft_value: Option<&str>, denied: Option<&str>| {
             rule_sources
                 .iter()
                 .filter(|&&(.., is_empty_rule)| !(is_empty_rule && eft_value == Some("deny")))
                 .flat_map(|&(arms, rules_from_item, rule_columns, is_empty_rule)| {
                     arms.iter()
-                        .map(move |arm| (arm, rules_from_item, rule_columns, is_empty_rule))
+                        .map(move |arm| (arm, (rules_from_item, rule_columns, is_empty_rule)))
                 })
-                .map(|(arm, rules_from_item, rule_columns, is_empty_rule)| {
-                    let shared_rules = shared_rules.as_ref().filter(|_| !is_empty_rule);
-                    let is_shared = |shares: &dyn Fn(&SharedRules) -> bool| {
-                        shared_rules.is_some_and(shares)
-                    };
-                    // What the empty rule's effect decides is the same for all its arms.
-                    let of_rule =
-                        |condition: Option<String>| condition.filter(|_| !is_empty_rule);
-                    let rule_conditions = arm
-                        .rule_conditions
-                        .iter()
-                        .filter(|&condition| {
-                            !is_shared(&|shared| shared.conditions.contains(condition))
-                        })
-                        .cloned()
-                        .chain(of_rule(decides.clone()).filter(|_| shared_rules.is_none()));
-                    let eft_condition = of_rule(
-                        eft_value
-                            .filter(|&value| !is_shared(&|shared| shared.eft_value == Some(value)))
-                            .and_then(eft_condition),
-                    );
-                    let rule_joins = arm
-                        .rule_joins
-                        .iter()
-                        .filter(|&join| !is_shared(&|shared| shared.joins.contains(join)))
-                        .map(|join| match shared_rules {
-                            Some(shared) => shared.to_join_clause(join),
-                            None => join.to_join_clause(None),
-                        })
-                        .join("");
-                    let rules_from_item = shared_rules.map_or_else(
-                        || rules_from_item.clone(),
-                        |shared| format!("{cte_name} p", cte_name = shared.cte_name),
-                    );
-                    let rule = if with_rule {
-                        format!(", {rule_columns}")
-                    } else {
-                        String::new()
-                    };
-                    let rule_closure_joins = arm.rule_closure_joins.join("");
-                    if reads_keys {
-                        let on_clause = rule_conditions
-                            .chain(arm.conditions.iter().cloned())
-                            .chain(eft_condition)
-                            .join(" and ");
-                        return format!(
-                            "select {key_columns}{rule} from keys{key_closure_joins} join {rules_from_item} \
-                             on {on_clause}{rule_joins}{rule_closure_joins}{where_clause}",
-                            key_closure_joins = arm.key_closure_joins.join(""),
-                            on_clause = if on_clause.is_empty() {
-                                "true"
-                            } else {
-                                &on_clause
-                            },
-                            where_clause = where_clause(&arm.filters.join(" and ")),
-                        );
-                    }
-                    let columns_of = |i: usize| {
-                        arm.key_columns
-                            .iter()
-                            .filter(move |(field, _)| *field == i)
-                            .map(|(_, column)| column)
-                    };
-                    // The columns equal to one key field are equal.
-                    let same_key = key_fields.iter().flat_map(|&i| {
-                        columns_of(i)
-                            .tuple_windows()
-                            .map(|(a, b)| format!("{a} = {b}"))
-                    });
-                    let not_denied = denied.filter(|_| !is_empty_rule).map(|denied| {
-                        format!(
-                            "({keys}) not in ({denied})",
-                            keys = key_list(&|i| columns_of(i)
-                                .next()
-                                .expect("a column per key field")
-                                .clone())
-                        )
-                    });
-                    let conditions = rule_conditions
-                        .chain(same_key)
-                        .chain(eft_condition)
-                        .chain(arm.filters.iter().cloned())
-                        .chain(not_denied)
-                        .join(" and ");
-                    format!(
-                        "select {key_columns}{rule} from {rules_from_item}{rule_joins}\
-                         {keyless_closure_joins}{rule_closure_joins}{where_clause}",
-                        key_columns = key_list(&|i| format!(
-                            "{column} as k{i}",
-                            column = columns_of(i).next().expect("a column per key field")
-                        )),
-                        keyless_closure_joins = arm.keyless_closure_joins.join(""),
-                        where_clause = where_clause(&conditions),
-                    )
+                .map(|(arm, rule_source)| {
+                    arm_query(arm, rule_source, with_rule, eft_value, denied, reads_keys)
                 })
                 .unique()
                 .join(" union all ")
         };
+        // `, <keys> as (..)`: the keys of the rows if a rule may allow one it does not name, or
+        // else those of them that the rules name, a join that either side may lead. One of the
+        // two is read.
+        let keys_cte = unnamed_key_rules.as_ref().map(|unnamed_key_rules| {
+            let named = arms
+                .iter()
+                .filter(|&arm| names_keys(arm))
+                .map(|arm| {
+                    let rule_source = (&rules_from_item, &rule_columns, false);
+                    arm_query(arm, rule_source, false, Some("allow"), None, false)
+                })
+                .unique()
+                .join(" union all ");
+            format!(
+                ", {keys_cte_name} as (\
+                   with unnamed_key_rules as materialized ({unnamed_key_rules}) \
+                   select {key_columns} from keys where exists (select from unnamed_key_rules) \
+                   union select {key_columns} from keys where ({row_keys}) in ({named}) \
+                   and not exists (select from unnamed_key_rules))",
+                row_keys = key_list(&|i| format!("keys.k{i} collate \"default\""))
+            )
+        });
         let allowed = match (effect, &eft) {
             (Effect::DenyOverride, Some(_)) if selects_denied => matched(false, Some("deny"), None),
             (Effect::DenyOverride, Some(_)) => format!(
@@ -1668,7 +1757,12 @@ impl Model {
                         self.field_columns(rules)
                             .iter()
                             .map(|column| format!("p.{column}"))
-                            .filter(|column| allowed.contains(column.as_str())),
+                            .filter(|column| {
+                                [Some(&allowed), keys_cte.as_ref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|sql| sql.contains(column.as_str()))
+                            }),
                     )
                     .join(", ");
                 let conditions = shared
@@ -1680,7 +1774,8 @@ impl Model {
                     .join(" and ");
                 format!(
                     "{name_lists}, {cte_name} as not materialized \
-                 (select {columns} from {rules_from_item}{joins}{where_clause})",
+                 (select {columns} from {rules_from_item}{joins}{where_clause}){keys_cte}",
+                    keys_cte = keys_cte.as_deref().unwrap_or_default(),
                     name_lists = shared
                         .name_lists
                         .iter()
@@ -1701,6 +1796,7 @@ impl Model {
             sql: allowed.into(),
             ctes: ctes.into(),
             reads_keys,
+            selects_keys: keys_cte.is_some(),
             selects_denied,
         })
     }
