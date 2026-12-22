@@ -539,13 +539,20 @@ unsafe fn equality_collation(operand: *mut pg_sys::Node) -> String {
     if !pg_sys::type_is_collatable(pg_sys::exprType(operand)) {
         return String::new();
     }
+    format!(
+        " collate {collation}",
+        collation = deterministic_collation(operand).unwrap_or_else(|| "\"default\"".to_owned())
+    )
+}
+
+/// The collation of `operand`, if equal under it is equal by bytes.
+unsafe fn deterministic_collation(operand: *mut pg_sys::Node) -> Option<String> {
     let collation = pg_sys::exprCollation(operand);
-    if collation != pg_sys::InvalidOid && pg_sys::get_collation_isdeterministic(collation) {
-        let name = CStr::from_ptr(pg_sys::generate_collation_name(collation));
-        format!(" collate {name}", name = name.to_string_lossy())
-    } else {
-        " collate \"default\"".to_owned()
-    }
+    (collation != pg_sys::InvalidOid && pg_sys::get_collation_isdeterministic(collation)).then(|| {
+        CStr::from_ptr(pg_sys::generate_collation_name(collation))
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 /// For the `keys` among request `fields` of the check at place `ordinal`,
@@ -580,7 +587,12 @@ unsafe fn allowed_among_key_domain(
            select {key_columns} from enforce_{ordinal}_allowed)",
         ctes = allowed_query.ctes,
         allowed_query = allowed_query.sql,
-        key_params = key_list(&|i| format!("${param} collate \"C\"", param = i + 1)),
+        // Compared as the indexes on the key compare it, where that is by bytes as the keys are.
+        key_params = key_list(&|i| format!(
+            "${param} collate {collation}",
+            param = i + 1,
+            collation = deterministic_collation(fields[i]).unwrap_or_else(|| "\"C\"".to_owned())
+        )),
         key_columns = key_list(&|i| format!("k{i}")),
         placeholders = key_list(&|i| format!("null::text collate \"C\" as k{i}")),
         // A NULL key allowed would make IN NULL for the keys that are not.

@@ -507,7 +507,7 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM docs d
   WHERE (EXISTS ( SELECT
-           FROM enforce_1_allowed)) AND COALESCE(((id COLLATE "C") IN ( SELECT enforce_1_allowed.k1
+           FROM enforce_1_allowed)) AND COALESCE(((id COLLATE "default") IN ( SELECT enforce_1_allowed.k1
            FROM enforce_1_allowed)), false)
   ORDER BY id
  LIMIT 10
@@ -556,7 +556,7 @@ DEBUG:  pgcasbin rewrote the query as:
    ->  Result
          One-Time Filter: (InitPlan 3).col1
          ->  Index Only Scan using docs_pkey on docs d
-               Filter: COALESCE((ANY ((id)::text = (hashed SubPlan 4).col1)), false)
+               Filter: COALESCE((ANY (id = (hashed SubPlan 4).col1)), false)
                SubPlan 4
                  ->  CTE Scan on enforce_1_allowed enforce_1_allowed_1
 (46 rows)

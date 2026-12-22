@@ -233,7 +233,7 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM chunk
   WHERE dataset = 'd1'::text AND body IS NOT NULL AND (EXISTS ( SELECT
-           FROM enforce_2_allowed)) AND COALESCE(((key COLLATE "C") IN ( SELECT enforce_2_allowed.k2
+           FROM enforce_2_allowed)) AND COALESCE(((key COLLATE "default") IN ( SELECT enforce_2_allowed.k2
            FROM enforce_2_allowed)), false)
   ORDER BY (1::double precision - score) DESC
  LIMIT 5
@@ -435,7 +435,7 @@ DEBUG:  pgcasbin rewrote the query as:
                One-Time Filter: (InitPlan 7).col1
                ->  Bitmap Heap Scan on chunk
                      Recheck Cond: (dataset = 'd1'::text)
-                     Filter: ((body IS NOT NULL) AND COALESCE((ANY ((key)::text = (hashed SubPlan 8).col1)), false))
+                     Filter: ((body IS NOT NULL) AND COALESCE((ANY (key = (hashed SubPlan 8).col1)), false))
                      ->  Bitmap Index Scan on chunk_dataset
                            Index Cond: (dataset = 'd1'::text)
                      SubPlan 8
@@ -586,7 +586,7 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM chunk
   WHERE dataset = 'd1'::text AND body IS NOT NULL AND (EXISTS ( SELECT
-           FROM enforce_2_allowed)) AND COALESCE(((key COLLATE "C") IN ( SELECT enforce_2_allowed.k2
+           FROM enforce_2_allowed)) AND COALESCE(((key COLLATE "default") IN ( SELECT enforce_2_allowed.k2
            FROM enforce_2_allowed)), false)
   ORDER BY id
  LIMIT 5
@@ -785,7 +785,7 @@ DEBUG:  pgcasbin rewrote the query as:
    ->  Result
          One-Time Filter: (InitPlan 7).col1
          ->  Index Scan using chunk_pkey on chunk
-               Filter: ((body IS NOT NULL) AND COALESCE((ANY ((key)::text = (hashed SubPlan 8).col1)), false) AND (dataset = 'd1'::text))
+               Filter: ((body IS NOT NULL) AND COALESCE((ANY (key = (hashed SubPlan 8).col1)), false) AND (dataset = 'd1'::text))
                SubPlan 8
                  ->  CTE Scan on enforce_2_allowed enforce_2_allowed_1
 (196 rows)

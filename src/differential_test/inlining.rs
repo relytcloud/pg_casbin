@@ -1248,7 +1248,7 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
             !plan.contains("Scan on enforce_1_rules")
                 && !plan.contains("enforce_1_allowed")
                 && plan.matches("CTE enforce_1_act_names").count() == 1
-                && plan.contains("Index Cond: ((sub = c1.role) AND (obj = (keys.k1)::text)"),
+                && plan.contains("Index Cond: ((sub = c1.role) AND (obj = 'doc7000'::text)"),
             "{plan}"
         );
         // Two checks of one key read the names that both ask for once.
