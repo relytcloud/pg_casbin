@@ -11,7 +11,7 @@ use itertools::Itertools;
 use pgrx::pg_sys::{self, NodeTag, Oid};
 use pgrx::prelude::*;
 use pgrx::{PgBox, PgList};
-use std::ffi::{CStr, CString, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
@@ -806,8 +806,87 @@ unsafe fn is_top_k(query: *mut pg_sys::Query) -> bool {
         && (*query).distinctClause.is_null()
 }
 
+/// Whether a scan may return the rows of `query`, a top-k, in its order: its first ORDER BY
+/// expression is a column that an ordered index has, the result of an operator that indexes
+/// order by, ascending, or of a function that is not built in, as the scan of an extension may
+/// order by its own.
+unsafe fn may_scan_in_order(query: *mut pg_sys::Query) -> bool {
+    let sort = PgList::<pg_sys::SortGroupClause>::from_pg((*query).sortClause)
+        .get_ptr(0)
+        .expect("the ORDER BY of a top-k");
+    let ranking = pg_sys::get_sortgroupclause_expr(sort, (*query).targetList);
+    let ranking = pg_sys::flatten_join_alias_vars(null_mut(), query, ranking);
+    let ranking = pg_sys::strip_implicit_coercions(ranking);
+    match (*ranking).type_ {
+        NodeTag::T_Var => ordered_index_has(query, ranking.cast()),
+        NodeTag::T_OpExpr => {
+            let ascending = pg_sys::lookup_type_cache(
+                pg_sys::exprType(ranking),
+                pg_sys::TYPECACHE_LT_OPR as c_int,
+            );
+            (*sort).sortop == (*ascending).lt_opr
+                && orders_an_index((*ranking.cast::<pg_sys::OpExpr>()).opno)
+        }
+        NodeTag::T_FuncExpr => {
+            (*ranking.cast::<pg_sys::FuncExpr>()).funcid.to_u32() >= pg_sys::FirstNormalObjectId
+        }
+        _ => false,
+    }
+}
+
+/// Whether an ordered index of its table has `column`, a column of `query`, among its keys.
+unsafe fn ordered_index_has(query: *mut pg_sys::Query, column: *mut pg_sys::Var) -> bool {
+    if (*column).varlevelsup != 0 {
+        return false;
+    }
+    let table = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable)
+        .get_ptr((*column).varno as usize - 1)
+        .expect("the range table entry of a column");
+    if (*table).rtekind != pg_sys::RTEKind::RTE_RELATION {
+        return false;
+    }
+    // The query holds a lock on its tables.
+    let relation = pg_sys::table_open((*table).relid, pg_sys::NoLock as c_int);
+    let has = PgList::<Oid>::from_pg(pg_sys::RelationGetIndexList(relation))
+        .iter_oid()
+        .any(|index| {
+            let index = pg_sys::index_open(index, pg_sys::AccessShareLock as c_int);
+            let keys = (*(*index).rd_index)
+                .indkey
+                .values
+                .as_slice((*(*index).rd_index).indnkeyatts as usize);
+            let has = (*(*index).rd_indam).amcanorder && keys.contains(&(*column).varattno);
+            pg_sys::index_close(index, pg_sys::NoLock as c_int);
+            has
+        });
+    pg_sys::table_close(relation, pg_sys::NoLock as c_int);
+    has
+}
+
+/// Whether some index returns rows in the order of `operator`'s result, e.g. a distance.
+unsafe fn orders_an_index(operator: Oid) -> bool {
+    let strategies = pg_sys::SearchSysCacheList(
+        pg_sys::SysCacheIdentifier::AMOPOPID as c_int,
+        1,
+        operator.into(),
+        pg_sys::Datum::from(0),
+        pg_sys::Datum::from(0),
+    );
+    let orders = (*strategies)
+        .members
+        .as_slice((*strategies).n_members as usize)
+        .iter()
+        .any(|&member| {
+            let strategy =
+                pg_sys::GETSTRUCT(&raw mut (*member).tuple).cast::<pg_sys::FormData_pg_amop>();
+            (*strategy).amoppurpose == pg_sys::AMOP_ORDER as c_char
+        });
+    pg_sys::ReleaseCatCacheList(strategies);
+    orders
+}
+
 /// Turns each `<tests> AND key IN (WITH .. SELECT key FROM <allowed>)` of `checks` among the
-/// conjuncts of the WHERE of `query`, if a top-k, into
+/// conjuncts of the WHERE of `query`, if a top-k that a scan may return in order, into
 ///
 /// ```sql
 /// COALESCE(<tests> AND key IN (WITH .. SELECT key FROM <allowed>), false)
@@ -815,7 +894,8 @@ unsafe fn is_top_k(query: *mut pg_sys::Query) -> bool {
 ///
 /// which the planner keeps a filter that probes the hashed keys, so that the rows may come in
 /// the order of an index and stop at the LIMIT. As a join, they come in that order only where
-/// each is compared with every allowed key.
+/// each is compared with every allowed key. A top-k that sorts its rows stays the join, which
+/// may look the rows of the allowed keys up in an index.
 ///
 /// With no key allowed, such a scan would read every row to return none. The CTEs become those
 /// of `query` where they can (see `raise_ctes`), for the keys to be read once by the filter
@@ -843,7 +923,7 @@ pub(super) unsafe fn filter_top_k_by_allowed_among_keys(
         .map(|&(_, allowed)| allowed)
         .filter(|&allowed| quals.contains(&allowed.cast()))
         .collect_vec();
-    if filters.is_empty() || !is_top_k(query) {
+    if filters.is_empty() || !is_top_k(query) || !may_scan_in_order(query) {
         return;
     }
     let of_one_key = |a: *mut pg_sys::SubLink, b: *mut pg_sys::SubLink| {

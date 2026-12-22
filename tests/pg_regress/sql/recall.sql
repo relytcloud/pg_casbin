@@ -104,14 +104,17 @@ begin
   return ids;
 end $$;
 
--- How often `query` scans chunk, and the rows each scan returns.
+-- How often `query` scans chunk, and the rows a scan returns each time.
 create function recall_chunk_scans(query text) returns setof text language plpgsql as $$
-declare line text;
+declare
+  line text;
+  actual text[];
 begin
   for line in execute 'explain (analyze, costs off, timing off, summary off, buffers off) ' || query loop
     if line ~ ' on chunk' then
-      return next regexp_replace(regexp_replace(line, '^[ >-]*', ''),
-        'actual rows=(\d+)(\.\d+)? loops=(\d+)', 'rows=\1 loops=\3');
+      actual := regexp_match(line, 'actual rows=([0-9.]+) loops=(\d+)');
+      return next regexp_replace(regexp_replace(line, '^[ >-]*', ''), 'actual .*\)$',
+        format('rows=%s loops=%s)', round(actual[1]::numeric), actual[2]));
     end if;
   end loop;
 end $$;
