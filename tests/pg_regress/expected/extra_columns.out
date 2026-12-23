@@ -105,25 +105,25 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM doc d
-  WHERE ((id COLLATE "default") IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT g2_closure.member AS r_obj
            FROM pgcasbin.rule_meta__p p
-             JOIN pgcasbin._role_closure_meta__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_meta__g2 c2 ON c2.role = p.obj
+             JOIN pgcasbin._role_closure_meta__g g_closure ON g_closure.member = 'alice'::text AND g_closure.role = p.sub
+             JOIN pgcasbin._role_closure_meta__g2 g2_closure ON g2_closure.role = p.obj
           WHERE 'write'::text = p.act))
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
  Nested Loop Semi Join
-   Join Filter: (d.id = c2.member)
+   Join Filter: (d.id = g2_closure.member)
    ->  Seq Scan on doc d
    ->  Materialize
          ->  Nested Loop
-               Join Filter: (p.obj = c2.role)
+               Join Filter: (p.obj = g2_closure.role)
                ->  Nested Loop
-                     ->  Seq Scan on _role_closure_meta__g c1
+                     ->  Seq Scan on _role_closure_meta__g g_closure
                            Filter: (member = 'alice'::text)
                      ->  Index Only Scan using rule_meta__p_casbin2 on rule_meta__p p
-                           Index Cond: ((act = 'write'::text) AND (sub = c1.role))
-               ->  Seq Scan on _role_closure_meta__g2 c2
+                           Index Cond: ((act = 'write'::text) AND (sub = g_closure.role))
+               ->  Seq Scan on _role_closure_meta__g2 g2_closure
 (12 rows)
 
 reset client_min_messages;
@@ -132,25 +132,25 @@ explain (costs off) select d.id from doc d where pgcasbin.enforce(array['alice',
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM doc d
-  WHERE ((id COLLATE "default") IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT g2_closure.member AS r_obj
            FROM pgcasbin.rule_plain2__p p
-             JOIN pgcasbin._role_closure_plain2__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_plain2__g2 c2 ON c2.role = p.obj
+             JOIN pgcasbin._role_closure_plain2__g g_closure ON g_closure.member = 'alice'::text AND g_closure.role = p.sub
+             JOIN pgcasbin._role_closure_plain2__g2 g2_closure ON g2_closure.role = p.obj
           WHERE 'write'::text = p.act))
                                         QUERY PLAN                                        
 ------------------------------------------------------------------------------------------
  Nested Loop Semi Join
-   Join Filter: (d.id = c2.member)
+   Join Filter: (d.id = g2_closure.member)
    ->  Seq Scan on doc d
    ->  Materialize
          ->  Nested Loop
-               Join Filter: (p.obj = c2.role)
+               Join Filter: (p.obj = g2_closure.role)
                ->  Nested Loop
-                     ->  Seq Scan on _role_closure_plain2__g c1
+                     ->  Seq Scan on _role_closure_plain2__g g_closure
                            Filter: (member = 'alice'::text)
                      ->  Index Only Scan using rule_plain2__p_casbin2 on rule_plain2__p p
-                           Index Cond: ((act = 'write'::text) AND (sub = c1.role))
-               ->  Seq Scan on _role_closure_plain2__g2 c2
+                           Index Cond: ((act = 'write'::text) AND (sub = g_closure.role))
+               ->  Seq Scan on _role_closure_plain2__g2 g2_closure
 (12 rows)
 
 reset client_min_messages;

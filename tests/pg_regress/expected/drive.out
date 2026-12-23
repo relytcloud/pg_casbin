@@ -117,23 +117,23 @@ DEBUG:  pgcasbin rewrote the query as:
    FROM inode i
   WHERE parent = 'homes'::text AND (EXISTS ( SELECT 1
            FROM unnest(ARRAY['u1'::text, 'tenant'::text]) s(s),
-            ( SELECT p.sub AS k0,
-                    c1.member AS k2
+            ( SELECT p.sub AS r_sub,
+                    g2_closure.member AS r_obj
                    FROM pgcasbin.rule_drive__p p
-                     JOIN pgcasbin._role_closure_drive__g c2 ON c2.member = p.act AND c2.role = 'read'::text
-                     JOIN pgcasbin._role_closure_drive__g2 c1 ON c1.role = p.obj
+                     JOIN pgcasbin._role_closure_drive__g g_closure ON g_closure.member = p.act AND g_closure.role = 'read'::text
+                     JOIN pgcasbin._role_closure_drive__g2 g2_closure ON g2_closure.role = p.obj
                   WHERE 'd'::text = p.dom AND (p.exp = ''::text OR ('2026-06-01T00:00:00Z'::text COLLATE "C") < p.exp)) allowed
-          WHERE (s.s COLLATE "default") = allowed.k0 AND (i.id COLLATE "default") = allowed.k2))
+          WHERE (s.s COLLATE "default") = allowed.r_sub AND (i.id COLLATE "default") = allowed.r_obj))
   ORDER BY id
  LIMIT 100
-                                                         QUERY PLAN                                                         
-----------------------------------------------------------------------------------------------------------------------------
+                                                           QUERY PLAN                                                            
+---------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Sort
          Sort Key: i.id
          ->  Nested Loop
                ->  HashAggregate
-                     Group Key: c1.member
+                     Group Key: g2_closure.member
                      ->  Nested Loop
                            ->  Nested Loop
                                  ->  Nested Loop
@@ -141,12 +141,12 @@ DEBUG:  pgcasbin rewrote the query as:
                                        ->  Index Scan using rule_drive__p_casbin1 on rule_drive__p p
                                              Index Cond: ((dom = 'd'::text) AND (sub = s.s))
                                              Filter: ((exp = ''::text) OR ('2026-06-01T00:00:00Z'::text COLLATE "C" < exp))
-                                 ->  Index Only Scan using _role_closure_drive__g2_casbin1 on _role_closure_drive__g2 c1
+                                 ->  Index Only Scan using _role_closure_drive__g2_casbin1 on _role_closure_drive__g2 g2_closure
                                        Index Cond: (role = p.obj)
-                           ->  Index Only Scan using _role_closure_drive__g_casbin1 on _role_closure_drive__g c2
+                           ->  Index Only Scan using _role_closure_drive__g_casbin1 on _role_closure_drive__g g_closure
                                  Index Cond: ((role = 'read'::text) AND (member = p.act))
                ->  Index Scan using inode_pkey on inode i
-                     Index Cond: (id = c1.member)
+                     Index Cond: (id = g2_closure.member)
                      Filter: (parent = 'homes'::text)
 (20 rows)
 

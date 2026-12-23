@@ -325,10 +325,12 @@ pub(super) unsafe fn check(
         (1..=enclosing_reads).any(|level| pg_sys::contain_vars_of_level(field, level as c_int))
     };
     let selects_denied = allowed_query.selects_denied;
+    let key_name = |i: usize| model.key_name(allowed_query.r, i);
+    let key_column = |i: usize| key_name(i).quote_ident();
     let allowed: *mut pg_sys::Node = if allowed_query.reads_keys {
         allowed_among_key_domain(
             &allowed_query,
-            ordinal,
+            key_name,
             key_domain(query, &key_fields, site, enclosing_reads)?,
             keys,
             &fields,
@@ -350,7 +352,7 @@ pub(super) unsafe fn check(
             .enumerate()
             .map(|(i, &field)| {
                 (equal_by_bytes && keys.contains(i))
-                    .then(|| inverse(field, i))
+                    .then(|| inverse(field, i, &key_column(i)))
                     .flatten()
             })
             .collect_vec();
@@ -380,7 +382,7 @@ pub(super) unsafe fn check(
                 "select {columns} from ({allowed_query}) allowed",
                 columns = key_list(&|i| match steps(i).nth(n) {
                     Some(step) => step.clone(),
-                    None => format!("allowed.k{i}"),
+                    None => format!("allowed.{key}", key = key_column(i)),
                 }),
             )
         });
@@ -390,11 +392,11 @@ pub(super) unsafe fn check(
         } else {
             format!(
                 "select {columns} from ({allowed_query}) allowed where {not_null}",
-                columns = key_list(&|i| format!("allowed.k{i}")),
+                columns = key_list(&|i| format!("allowed.{key}", key = key_column(i))),
                 not_null = keys
                     .iter()
                     .filter(|&i| inverses[i].is_some())
-                    .map(|i| format!("allowed.k{i} is not null"))
+                    .map(|i| format!("allowed.{key} is not null", key = key_column(i)))
                     .join(" and "),
             )
         };
@@ -406,7 +408,11 @@ pub(super) unsafe fn check(
                 "select from ({allowed_query}) allowed where {key_quals}",
                 key_quals = keys
                     .iter()
-                    .map(|i| format!("{key_param} = allowed.k{i}", key_param = key_param(i)))
+                    .map(|i| format!(
+                        "{key_param} = allowed.{key}",
+                        key_param = key_param(i),
+                        key = key_column(i)
+                    ))
                     .join(" and "),
             );
             let allowed_join = parse_query(&allowed_join_query, &types);
@@ -468,15 +474,15 @@ unsafe fn false_if_null(qual: *mut pg_sys::Node) -> *mut pg_sys::Node {
 struct Inverse {
     operand: *mut pg_sys::Node,
     /// Select list items over `allowed`, each step reading the one before and the first a text
-    /// `k<i>`: as `k<i>` they give the operand's value that the expression is the text for, or
-    /// NULL if it is that for none. They raise for no text.
+    /// key column: as that column they give the operand's value that the expression is the text
+    /// for, or NULL if it is that for none. They raise for no text.
     steps: Vec<String>,
 }
 
 /// The inverse of request field `i`, `field`, where it is an integer, bigint or uuid cast to
 /// text, or an operand under a constant prefix or suffix, itself maybe such an expression. A
 /// text gives the value it is written as and no other: '01' reads as 1, which is written '1'.
-unsafe fn inverse(field: *mut pg_sys::Node, i: usize) -> Option<Inverse> {
+unsafe fn inverse(field: *mut pg_sys::Node, i: usize, key: &str) -> Option<Inverse> {
     match (*field).type_ {
         NodeTag::T_CoerceViaIO => {
             let cast = field.cast::<pg_sys::CoerceViaIO>();
@@ -492,11 +498,11 @@ unsafe fn inverse(field: *mut pg_sys::Node, i: usize) -> Option<Inverse> {
                 steps: vec![
                     // Cast outside of CASE, the planner casts no constant text that is not valid.
                     format!(
-                        "(case when pg_catalog.pg_input_is_valid(allowed.k{i}, '{type_name}') \
-                         then allowed.k{i} end)::{type_name} as k{i}, allowed.k{i} as text{i}"
+                        "(case when pg_catalog.pg_input_is_valid(allowed.{key}, '{type_name}') \
+                         then allowed.{key} end)::{type_name} as {key}, allowed.{key} as text{i}"
                     ),
                     format!(
-                        "case when allowed.k{i}::text = allowed.text{i} then allowed.k{i} end as k{i}"
+                        "case when allowed.{key}::text = allowed.text{i} then allowed.{key} end as {key}"
                     ),
                 ],
             })
@@ -513,13 +519,13 @@ unsafe fn inverse(field: *mut pg_sys::Node, i: usize) -> Option<Inverse> {
             };
             let length = constant.chars().count();
             let operand_text = format!(
-                "case when pg_catalog.{taken}(allowed.k{i}, {length}) = {constant} \
-                 then pg_catalog.{rest}(allowed.k{i}, -{length}) end as k{i}",
+                "case when pg_catalog.{taken}(allowed.{key}, {length}) = {constant} \
+                 then pg_catalog.{rest}(allowed.{key}, -{length}) end as {key}",
                 constant = constant.quote_literal()
             );
             // right(text, -0) is ''.
             (length > 0).then(|| {
-                let Inverse { operand, steps } = inverse(operand, i).unwrap_or(Inverse {
+                let Inverse { operand, steps } = inverse(operand, i, key).unwrap_or(Inverse {
                     operand,
                     steps: vec![],
                 });
@@ -563,8 +569,8 @@ unsafe fn deterministic_collation(operand: *mut pg_sys::Node) -> Option<String> 
 /// key IN (
 ///   WITH keys AS (SELECT DISTINCT key FROM <key_domain>),
 ///        <CTEs of allowed_query>,
-///        enforce_<ordinal>_allowed AS (<allowed_query>)
-///   SELECT key FROM enforce_<ordinal>_allowed)
+///        enforce<ordinal>_<p>_allowed AS (<allowed_query>)
+///   SELECT key FROM enforce<ordinal>_<p>_allowed)
 /// ```
 ///
 /// `keys` is the key of each row, `SELECT key FROM <key_domain>`, for an allowed query that
@@ -574,7 +580,7 @@ unsafe fn deterministic_collation(operand: *mut pg_sys::Node) -> Option<String> 
 /// `select_allowed_read_once`).
 unsafe fn allowed_among_key_domain(
     allowed_query: &AllowedQuery,
-    ordinal: usize,
+    key_name: impl Fn(usize) -> String,
     key_domain: *mut pg_sys::Query,
     keys: FieldSet,
     fields: &[*mut pg_sys::Node],
@@ -588,8 +594,9 @@ unsafe fn allowed_among_key_domain(
         "select ({key_params}) in (\
            with keys({key_columns}) as {keys_query_start}{key_columns} \
              from (select {placeholders}) key_domain{not_null})\
-           {ctes}, enforce_{ordinal}_allowed as ({allowed_query}) \
-           select {key_columns} from enforce_{ordinal}_allowed)",
+           {ctes}, {allowed_cte_name}({key_columns}) as ({allowed_query}) \
+           select {key_columns} from {allowed_cte_name})",
+        allowed_cte_name = allowed_query.allowed_cte_name,
         // A query that selects its keys joins the rows that have them, in place.
         keys_query_start = if allowed_query.selects_keys {
             "not materialized (select "
@@ -604,8 +611,11 @@ unsafe fn allowed_among_key_domain(
             param = i + 1,
             collation = deterministic_collation(fields[i]).unwrap_or_else(|| "\"C\"".to_owned())
         )),
-        key_columns = key_list(&|i| format!("k{i}")),
-        placeholders = key_list(&|i| format!("null::text collate \"C\" as k{i}")),
+        key_columns = key_list(&|i| key_name(i).quote_ident()),
+        placeholders = key_list(&|i| format!(
+            "null::text collate \"C\" as {key}",
+            key = key_name(i).quote_ident()
+        )),
         // A NULL key allowed would make IN NULL for the keys that are not.
         not_null = if filters_rows {
             String::new()
@@ -614,7 +624,7 @@ unsafe fn allowed_among_key_domain(
                 " where {not_null}",
                 not_null = keys
                     .iter()
-                    .map(|i| format!("k{i} is not null"))
+                    .map(|i| format!("{key} is not null", key = key_name(i).quote_ident()))
                     .join(" and ")
             )
         },
@@ -626,7 +636,7 @@ unsafe fn allowed_among_key_domain(
         .iter_ptr()
         .zip(keys.iter())
     {
-        let name = CString::new(format!("k{i}")).expect("no NUL in a name");
+        let name = CString::new(key_name(i)).expect("no NUL in a name");
         (*entry).resname = pg_sys::pstrdup(name.as_ptr());
     }
     (*placeholder).subquery = key_domain;
@@ -727,9 +737,9 @@ pub(super) unsafe fn union_allowed(
 /// ```sql
 /// key IN (
 ///   WITH keys AS (..),
-///        enforce_1_allowed AS (<allowed query among keys>),
-///        enforce_2_allowed AS (<allowed query among enforce_1_allowed>)
-///   SELECT key FROM enforce_2_allowed)
+///        enforce1_p_allowed AS (<allowed query among keys>),
+///        enforce2_p_allowed AS (<allowed query among enforce1_p_allowed>)
+///   SELECT key FROM enforce2_p_allowed)
 /// ```
 pub(super) unsafe fn chain_allowed(
     conjuncts: impl IntoIterator<Item = *mut pg_sys::Node>,

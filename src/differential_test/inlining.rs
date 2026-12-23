@@ -1172,8 +1172,8 @@ m = g(r.sub, p.sub) && {object} && r.act == p.act
         for plan in &plans[..4] {
             let plan = plan.join("\n");
             assert!(
-                plan.matches("CTE keys").count() + plan.matches("CTE enforce_1_keys").count() == 1
-                    && plan.contains("CTE Scan on enforce_1_allowed keys")
+                plan.matches("CTE keys").count() + plan.matches("CTE enforce1_p_keys").count() == 1
+                    && plan.contains("CTE Scan on enforce1_p_allowed keys")
                     && !plan.contains("Materialize"),
                 "{plan}"
             );
@@ -1246,10 +1246,10 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
         )
         .join("\n");
         assert!(
-            !plan.contains("Scan on enforce_1_rules")
-                && !plan.contains("enforce_1_allowed")
-                && plan.matches("CTE enforce_1_act_names").count() == 1
-                && plan.contains("Index Cond: ((sub = c1.role) AND (obj = 'doc7000'::text)"),
+            !plan.contains("Scan on enforce1_p_rules")
+                && !plan.contains("enforce1_p_allowed")
+                && plan.matches("CTE enforce1_act_names").count() == 1
+                && plan.contains("Index Cond: ((sub = g_closure.role) AND (obj = 'doc7000'::text)"),
             "{plan}"
         );
         // Two checks of one key read the names that both ask for once.
@@ -1264,10 +1264,10 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
         assert_eq!(texts(&both("")), texts(&both(" || ''")));
         let plan = texts(&format!("explain (costs off) {both}", both = both(""))).join("\n");
         assert!(
-            plan.matches("CTE enforce_1_act_names").count() == 1
-                && plan.contains("CTE Scan on enforce_1_allowed keys")
-                && !plan.contains("enforce_2_allowed")
-                && !plan.contains("enforce_2_act_names"),
+            plan.matches("CTE enforce1_act_names").count() == 1
+                && plan.contains("CTE Scan on enforce1_p_allowed keys")
+                && !plan.contains("enforce2_p_allowed")
+                && !plan.contains("enforce2_act_names"),
             "{plan}"
         );
     }
@@ -1542,8 +1542,8 @@ m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
         // The scan in the order of the index, under a test that some key is allowed, filters
         // by the allowed keys, which both read from one CTE.
         for (condition, allowed) in [
-            (&alice[0], "enforce_1_allowed"),
-            (&alice[2], "enforce_2_allowed"),
+            (&alice[0], "enforce1_p_allowed"),
+            (&alice[2], "enforce2_p_allowed"),
         ] {
             let plan = plan(condition, tails[0]);
             let scan = plan
@@ -1592,7 +1592,7 @@ m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
             assert_eq!(texts(&query("")), texts(&query(" || ''")));
             let plan = texts(&format!("explain (costs off) {query}", query = query(""))).join("\n");
             assert!(
-                plan.contains("hashed SubPlan") && !plan.contains("enforce_1_allowed"),
+                plan.contains("hashed SubPlan") && !plan.contains("enforce1_p_allowed"),
                 "{plan}"
             );
         }

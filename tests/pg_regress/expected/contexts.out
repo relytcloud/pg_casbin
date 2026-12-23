@@ -69,81 +69,81 @@ select path from ctx_docs d where pgcasbin.enforce(array['alice', d.path], 'ctx'
 DEBUG:  pgcasbin rewrote the query as:
  SELECT path
    FROM ctx_docs d
-  WHERE ((path COLLATE "default") IN ( WITH keys(k1) AS NOT MATERIALIZED (
-                 SELECT key_domain.k1
-                   FROM ( SELECT d_1.path COLLATE "C" AS k1
+  WHERE ((path COLLATE "default") IN ( WITH keys(r_obj) AS NOT MATERIALIZED (
+                 SELECT key_domain.r_obj
+                   FROM ( SELECT d_1.path COLLATE "C" AS r_obj
                            FROM ctx_docs d_1) key_domain
-                ), enforce_1_rules AS NOT MATERIALIZED (
-                 SELECT p.id,
-                    p.obj,
-                    p.eft
-                   FROM pgcasbin.rule_ctx__p2 p
-                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-                ), enforce_1_keys AS (
+                ), enforce1_p2_rules(id, obj, eft) AS NOT MATERIALIZED (
+                 SELECT p2.id,
+                    p2.obj,
+                    p2.eft
+                   FROM pgcasbin.rule_ctx__p2 p2
+                     JOIN pgcasbin._role_closure_ctx__g g_closure ON g_closure.member = 'alice'::text AND g_closure.role = p2.sub
+                ), enforce1_p2_keys(r_obj) AS (
                  WITH unnamed_key_rules AS MATERIALIZED (
                          SELECT
-                           FROM enforce_1_rules p
-                          WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
+                           FROM enforce1_p2_rules p2
+                          WHERE strpos(p2.obj, '*'::text) > 0 AND p2.eft = 'allow'::text
                         UNION ALL
                          SELECT
                            FROM ( SELECT
                                   WHERE NOT (EXISTS ( SELECT 1
    FROM pgcasbin.rule_ctx__p2))) no_rules
                         )
-                 SELECT keys.k1
+                 SELECT keys.r_obj
                    FROM keys
                   WHERE (EXISTS ( SELECT
                            FROM unnamed_key_rules))
                 UNION
-                 SELECT keys.k1
+                 SELECT keys.r_obj
                    FROM keys
-                  WHERE ((keys.k1 COLLATE "default") IN ( SELECT p.obj AS k1
-                           FROM enforce_1_rules p
-                          WHERE p.eft = 'allow'::text)) AND NOT (EXISTS ( SELECT
+                  WHERE ((keys.r_obj COLLATE "default") IN ( SELECT p2.obj AS r_obj
+                           FROM enforce1_p2_rules p2
+                          WHERE p2.eft = 'allow'::text)) AND NOT (EXISTS ( SELECT
                            FROM unnamed_key_rules))
                 )
         (
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
-                     JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'allow'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
+                     JOIN enforce1_p2_rules p2 ON (keys.r_obj COLLATE "default") = p2.obj AND p2.eft = 'allow'::text
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
-                     JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'allow'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
+                     JOIN enforce1_p2_rules p2 ON strpos(p2.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p2.obj, strpos(p2.obj, '*'::text) - 1)) AND p2.eft = 'allow'::text
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
                      JOIN ( SELECT
                           WHERE NOT (EXISTS ( SELECT 1
-                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
-                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = ''::text
+                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.r_obj COLLATE "default") = ''::text
+                     JOIN pgcasbin._role_closure_ctx__g g_closure ON g_closure.member = 'alice'::text AND g_closure.role = ''::text
         ) EXCEPT (
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
-                     JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'deny'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
+                     JOIN enforce1_p2_rules p2 ON (keys.r_obj COLLATE "default") = p2.obj AND p2.eft = 'deny'::text
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
-                     JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
+                     JOIN enforce1_p2_rules p2 ON strpos(p2.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p2.obj, strpos(p2.obj, '*'::text) - 1)) AND p2.eft = 'deny'::text
         )))
-                                                             QUERY PLAN                                                             
-------------------------------------------------------------------------------------------------------------------------------------
+                                                               QUERY PLAN                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------
  Hash Join
-   Hash Cond: (d.path = ("ANY_subquery".k1)::text)
+   Hash Cond: (d.path = ("ANY_subquery".r_obj)::text)
    ->  Seq Scan on ctx_docs d
    ->  Hash
          ->  Subquery Scan on "ANY_subquery"
                ->  HashSetOp Except
-                     CTE enforce_1_keys
+                     CTE enforce1_p2_keys
                        ->  HashAggregate
                              Group Key: ((d_1.path)::text)
                              CTE unnamed_key_rules
                                ->  Append
                                      ->  Nested Loop
-                                           ->  Seq Scan on _role_closure_ctx__g c1_5
+                                           ->  Seq Scan on _role_closure_ctx__g g_closure_5
                                                  Filter: (member = 'alice'::text)
-                                           ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_4
-                                                 Index Cond: (sub = c1_5.role)
+                                           ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p2_4
+                                                 Index Cond: (sub = g_closure_5.role)
                                                  Filter: (eft = 'allow'::text)
                                      ->  Result
                                            One-Time Filter: (NOT (InitPlan 1).col1)
@@ -161,64 +161,64 @@ DEBUG:  pgcasbin rewrote the query as:
                                            ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1
                                          ->  Nested Loop
                                                ->  HashAggregate
-                                                     Group Key: p_5.obj
+                                                     Group Key: p2_5.obj
                                                      ->  Nested Loop
-                                                           ->  Seq Scan on _role_closure_ctx__g c1_6
+                                                           ->  Seq Scan on _role_closure_ctx__g g_closure_6
                                                                  Filter: (member = 'alice'::text)
-                                                           ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p_5
-                                                                 Index Cond: ((sub = c1_6.role) AND (eft = 'allow'::text))
+                                                           ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p2_5
+                                                                 Index Cond: ((sub = g_closure_6.role) AND (eft = 'allow'::text))
                                                ->  Index Only Scan using ctx_docs_pkey on ctx_docs d_2
-                                                     Index Cond: (path = p_5.obj)
+                                                     Index Cond: (path = p2_5.obj)
                      ->  Append
                            ->  Result
                                  ->  Append
                                        ->  Hash Join
-                                             Hash Cond: ((keys.k1)::text = p.obj)
-                                             ->  CTE Scan on enforce_1_keys keys
+                                             Hash Cond: ((keys.r_obj)::text = p2.obj)
+                                             ->  CTE Scan on enforce1_p2_keys keys
                                              ->  Hash
                                                    ->  Nested Loop
-                                                         ->  Seq Scan on _role_closure_ctx__g c1
+                                                         ->  Seq Scan on _role_closure_ctx__g g_closure
                                                                Filter: (member = 'alice'::text)
-                                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p
-                                                               Index Cond: ((sub = c1.role) AND (eft = 'allow'::text))
+                                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p2
+                                                               Index Cond: ((sub = g_closure.role) AND (eft = 'allow'::text))
                                        ->  Nested Loop
-                                             Join Filter: starts_with(keys_1.k1, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
+                                             Join Filter: starts_with(keys_1.r_obj, "left"(p2_1.obj, (strpos(p2_1.obj, '*'::text) - 1)))
                                              ->  Nested Loop
-                                                   ->  Seq Scan on _role_closure_ctx__g c1_1
+                                                   ->  Seq Scan on _role_closure_ctx__g g_closure_1
                                                          Filter: (member = 'alice'::text)
-                                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_1
-                                                         Index Cond: (sub = c1_1.role)
+                                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p2_1
+                                                         Index Cond: (sub = g_closure_1.role)
                                                          Filter: (eft = 'allow'::text)
-                                             ->  CTE Scan on enforce_1_keys keys_1
+                                             ->  CTE Scan on enforce1_p2_keys keys_1
                                        ->  Result
                                              One-Time Filter: (NOT (InitPlan 6).col1)
                                              InitPlan 6
                                                ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_1
                                              ->  Nested Loop
-                                                   ->  Seq Scan on _role_closure_ctx__g c1_2
+                                                   ->  Seq Scan on _role_closure_ctx__g g_closure_2
                                                          Filter: ((role = ''::text) AND (member = 'alice'::text))
-                                                   ->  CTE Scan on enforce_1_keys keys_2
-                                                         Filter: ((k1)::text = ''::text)
+                                                   ->  CTE Scan on enforce1_p2_keys keys_2
+                                                         Filter: ((r_obj)::text = ''::text)
                            ->  Result
                                  ->  Append
                                        ->  Hash Join
-                                             Hash Cond: ((keys_3.k1)::text = p_2.obj)
-                                             ->  CTE Scan on enforce_1_keys keys_3
+                                             Hash Cond: ((keys_3.r_obj)::text = p2_2.obj)
+                                             ->  CTE Scan on enforce1_p2_keys keys_3
                                              ->  Hash
                                                    ->  Nested Loop
-                                                         ->  Seq Scan on _role_closure_ctx__g c1_3
+                                                         ->  Seq Scan on _role_closure_ctx__g g_closure_3
                                                                Filter: (member = 'alice'::text)
-                                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p_2
-                                                               Index Cond: ((sub = c1_3.role) AND (eft = 'deny'::text))
+                                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p2_2
+                                                               Index Cond: ((sub = g_closure_3.role) AND (eft = 'deny'::text))
                                        ->  Nested Loop
-                                             Join Filter: starts_with(keys_4.k1, "left"(p_3.obj, (strpos(p_3.obj, '*'::text) - 1)))
+                                             Join Filter: starts_with(keys_4.r_obj, "left"(p2_3.obj, (strpos(p2_3.obj, '*'::text) - 1)))
                                              ->  Nested Loop
-                                                   ->  Seq Scan on _role_closure_ctx__g c1_4
+                                                   ->  Seq Scan on _role_closure_ctx__g g_closure_4
                                                          Filter: (member = 'alice'::text)
-                                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_3
-                                                         Index Cond: (sub = c1_4.role)
+                                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p2_3
+                                                         Index Cond: (sub = g_closure_4.role)
                                                          Filter: (eft = 'deny'::text)
-                                             ->  CTE Scan on enforce_1_keys keys_4
+                                             ->  CTE Scan on enforce1_p2_keys keys_4
 (91 rows)
 
 reset client_min_messages;
@@ -238,99 +238,99 @@ where path <> '/x' and pgcasbin.enforce(array['alice', d.path], 'ctx', '2', e =>
 DEBUG:  pgcasbin rewrote the query as:
  SELECT path
    FROM ctx_docs d
-  WHERE path <> '/x'::text AND ((path COLLATE "default") IN ( WITH keys(k1) AS NOT MATERIALIZED (
-                 SELECT key_domain.k1
-                   FROM ( SELECT d_1.path COLLATE "C" AS k1
+  WHERE path <> '/x'::text AND ((path COLLATE "default") IN ( WITH keys(r_obj) AS NOT MATERIALIZED (
+                 SELECT key_domain.r_obj
+                   FROM ( SELECT d_1.path COLLATE "C" AS r_obj
                            FROM ctx_docs d_1
                           WHERE d_1.path <> '/x'::text) key_domain
-                ), enforce_1_rules AS NOT MATERIALIZED (
-                 SELECT p.id,
-                    p.obj
-                   FROM pgcasbin.rule_ctx__p2 p
-                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
-                  WHERE p.eft = 'allow'::text
-                ), enforce_1_keys AS (
+                ), enforce1_p2_rules(id, obj) AS NOT MATERIALIZED (
+                 SELECT p2.id,
+                    p2.obj
+                   FROM pgcasbin.rule_ctx__p2 p2
+                     JOIN pgcasbin._role_closure_ctx__g g_closure ON g_closure.member = 'alice'::text AND g_closure.role = p2.sub
+                  WHERE p2.eft = 'allow'::text
+                ), enforce1_p2_keys(r_obj) AS (
                  WITH unnamed_key_rules AS MATERIALIZED (
                          SELECT
-                           FROM enforce_1_rules p
-                          WHERE strpos(p.obj, '*'::text) > 0
+                           FROM enforce1_p2_rules p2
+                          WHERE strpos(p2.obj, '*'::text) > 0
                         UNION ALL
                          SELECT
                            FROM ( SELECT
                                   WHERE NOT (EXISTS ( SELECT 1
    FROM pgcasbin.rule_ctx__p2))) no_rules
                         )
-                 SELECT keys.k1
+                 SELECT keys.r_obj
                    FROM keys
                   WHERE (EXISTS ( SELECT
                            FROM unnamed_key_rules))
                 UNION
-                 SELECT keys.k1
+                 SELECT keys.r_obj
                    FROM keys
-                  WHERE ((keys.k1 COLLATE "default") IN ( SELECT p.obj AS k1
-                           FROM enforce_1_rules p)) AND NOT (EXISTS ( SELECT
+                  WHERE ((keys.r_obj COLLATE "default") IN ( SELECT p2.obj AS r_obj
+                           FROM enforce1_p2_rules p2)) AND NOT (EXISTS ( SELECT
                            FROM unnamed_key_rules))
-                ), enforce_1_allowed AS (
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
-                     JOIN enforce_1_rules p ON (keys.k1 COLLATE "default") = p.obj
+                ), enforce1_p2_allowed(r_obj) AS (
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
+                     JOIN enforce1_p2_rules p2 ON (keys.r_obj COLLATE "default") = p2.obj
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
-                     JOIN enforce_1_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
+                     JOIN enforce1_p2_rules p2 ON strpos(p2.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p2.obj, strpos(p2.obj, '*'::text) - 1))
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_keys keys
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_keys keys
                      JOIN ( SELECT
                           WHERE NOT (EXISTS ( SELECT 1
-                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
-                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'alice'::text AND c1.role = ''::text
-                ), enforce_2_rules AS NOT MATERIALIZED (
-                 SELECT p.id,
-                    p.obj,
-                    p.eft
-                   FROM pgcasbin.rule_ctx__p2 p
-                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'bob'::text AND c1.role = p.sub
+                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.r_obj COLLATE "default") = ''::text
+                     JOIN pgcasbin._role_closure_ctx__g g_closure ON g_closure.member = 'alice'::text AND g_closure.role = ''::text
+                ), enforce2_p2_rules(id, obj, eft) AS NOT MATERIALIZED (
+                 SELECT p2.id,
+                    p2.obj,
+                    p2.eft
+                   FROM pgcasbin.rule_ctx__p2 p2
+                     JOIN pgcasbin._role_closure_ctx__g g_closure ON g_closure.member = 'bob'::text AND g_closure.role = p2.sub
                 )
         (
-                 SELECT keys.k1
-                   FROM enforce_1_allowed keys
-                     JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'allow'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_allowed keys
+                     JOIN enforce2_p2_rules p2 ON (keys.r_obj COLLATE "default") = p2.obj AND p2.eft = 'allow'::text
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_allowed keys
-                     JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'allow'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_allowed keys
+                     JOIN enforce2_p2_rules p2 ON strpos(p2.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p2.obj, strpos(p2.obj, '*'::text) - 1)) AND p2.eft = 'allow'::text
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_allowed keys
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_allowed keys
                      JOIN ( SELECT
                           WHERE NOT (EXISTS ( SELECT 1
-                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.k1 COLLATE "default") = ''::text
-                     JOIN pgcasbin._role_closure_ctx__g c1 ON c1.member = 'bob'::text AND c1.role = ''::text
+                                   FROM pgcasbin.rule_ctx__p2))) no_rules ON (keys.r_obj COLLATE "default") = ''::text
+                     JOIN pgcasbin._role_closure_ctx__g g_closure ON g_closure.member = 'bob'::text AND g_closure.role = ''::text
         ) EXCEPT (
-                 SELECT keys.k1
-                   FROM enforce_1_allowed keys
-                     JOIN enforce_2_rules p ON (keys.k1 COLLATE "default") = p.obj AND p.eft = 'deny'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_allowed keys
+                     JOIN enforce2_p2_rules p2 ON (keys.r_obj COLLATE "default") = p2.obj AND p2.eft = 'deny'::text
                 UNION ALL
-                 SELECT keys.k1
-                   FROM enforce_1_allowed keys
-                     JOIN enforce_2_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.k1, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
+                 SELECT keys.r_obj
+                   FROM enforce1_p2_allowed keys
+                     JOIN enforce2_p2_rules p2 ON strpos(p2.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p2.obj, strpos(p2.obj, '*'::text) - 1)) AND p2.eft = 'deny'::text
         )))
-                                                          QUERY PLAN                                                          
-------------------------------------------------------------------------------------------------------------------------------
+                                                            QUERY PLAN                                                             
+-----------------------------------------------------------------------------------------------------------------------------------
  Nested Loop
    ->  Subquery Scan on "ANY_subquery"
          ->  HashSetOp Except
-               CTE enforce_1_keys
+               CTE enforce1_p2_keys
                  ->  HashAggregate
                        Group Key: ((d_1.path)::text)
                        CTE unnamed_key_rules
                          ->  Append
                                ->  Nested Loop
-                                     ->  Seq Scan on _role_closure_ctx__g c1_5
+                                     ->  Seq Scan on _role_closure_ctx__g g_closure_5
                                            Filter: (member = 'alice'::text)
-                                     ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_4
-                                           Index Cond: (sub = c1_5.role)
+                                     ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p2_4
+                                           Index Cond: (sub = g_closure_5.role)
                                            Filter: (eft = 'allow'::text)
                                ->  Result
                                      One-Time Filter: (NOT (InitPlan 1).col1)
@@ -349,94 +349,94 @@ DEBUG:  pgcasbin rewrote the query as:
                                      ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1
                                    ->  Nested Loop
                                          ->  HashAggregate
-                                               Group Key: p_5.obj
+                                               Group Key: p2_5.obj
                                                ->  Nested Loop
-                                                     ->  Seq Scan on _role_closure_ctx__g c1_6
+                                                     ->  Seq Scan on _role_closure_ctx__g g_closure_6
                                                            Filter: (member = 'alice'::text)
-                                                     ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p_5
-                                                           Index Cond: ((sub = c1_6.role) AND (eft = 'allow'::text))
+                                                     ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p2_5
+                                                           Index Cond: ((sub = g_closure_6.role) AND (eft = 'allow'::text))
                                          ->  Index Only Scan using ctx_docs_pkey on ctx_docs d_2
-                                               Index Cond: (path = p_5.obj)
+                                               Index Cond: (path = p2_5.obj)
                                                Filter: (path <> '/x'::text)
-               CTE enforce_1_allowed
+               CTE enforce1_p2_allowed
                  ->  Append
                        ->  Hash Join
-                             Hash Cond: ((keys_5.k1)::text = p_6.obj)
-                             ->  CTE Scan on enforce_1_keys keys_5
+                             Hash Cond: ((keys_5.r_obj)::text = p2_6.obj)
+                             ->  CTE Scan on enforce1_p2_keys keys_5
                              ->  Hash
                                    ->  Nested Loop
-                                         ->  Seq Scan on _role_closure_ctx__g c1_7
+                                         ->  Seq Scan on _role_closure_ctx__g g_closure_7
                                                Filter: (member = 'alice'::text)
-                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p_6
-                                               Index Cond: ((sub = c1_7.role) AND (eft = 'allow'::text))
+                                         ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p2_6
+                                               Index Cond: ((sub = g_closure_7.role) AND (eft = 'allow'::text))
                        ->  Nested Loop
-                             Join Filter: starts_with(keys_6.k1, "left"(p_7.obj, (strpos(p_7.obj, '*'::text) - 1)))
+                             Join Filter: starts_with(keys_6.r_obj, "left"(p2_7.obj, (strpos(p2_7.obj, '*'::text) - 1)))
                              ->  Nested Loop
-                                   ->  Seq Scan on _role_closure_ctx__g c1_8
+                                   ->  Seq Scan on _role_closure_ctx__g g_closure_8
                                          Filter: (member = 'alice'::text)
-                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_7
-                                         Index Cond: (sub = c1_8.role)
+                                   ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p2_7
+                                         Index Cond: (sub = g_closure_8.role)
                                          Filter: (eft = 'allow'::text)
-                             ->  CTE Scan on enforce_1_keys keys_6
+                             ->  CTE Scan on enforce1_p2_keys keys_6
                        ->  Result
                              One-Time Filter: (NOT (InitPlan 6).col1)
                              InitPlan 6
                                ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_1
                              ->  Nested Loop
-                                   ->  Seq Scan on _role_closure_ctx__g c1_9
+                                   ->  Seq Scan on _role_closure_ctx__g g_closure_9
                                          Filter: ((role = ''::text) AND (member = 'alice'::text))
-                                   ->  CTE Scan on enforce_1_keys keys_7
-                                         Filter: ((k1)::text = ''::text)
+                                   ->  CTE Scan on enforce1_p2_keys keys_7
+                                         Filter: ((r_obj)::text = ''::text)
                ->  Append
                      ->  Result
                            ->  Append
                                  ->  Nested Loop
-                                       Join Filter: ((keys.k1)::text = p.obj)
+                                       Join Filter: ((keys.r_obj)::text = p2.obj)
                                        ->  Nested Loop
-                                             ->  Seq Scan on _role_closure_ctx__g c1
+                                             ->  Seq Scan on _role_closure_ctx__g g_closure
                                                    Filter: (member = 'bob'::text)
-                                             ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p
-                                                   Index Cond: ((sub = c1.role) AND (eft = 'allow'::text))
-                                       ->  CTE Scan on enforce_1_allowed keys
+                                             ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p2
+                                                   Index Cond: ((sub = g_closure.role) AND (eft = 'allow'::text))
+                                       ->  CTE Scan on enforce1_p2_allowed keys
                                  ->  Nested Loop
-                                       Join Filter: starts_with(keys_1.k1, "left"(p_1.obj, (strpos(p_1.obj, '*'::text) - 1)))
+                                       Join Filter: starts_with(keys_1.r_obj, "left"(p2_1.obj, (strpos(p2_1.obj, '*'::text) - 1)))
                                        ->  Nested Loop
-                                             ->  Seq Scan on _role_closure_ctx__g c1_1
+                                             ->  Seq Scan on _role_closure_ctx__g g_closure_1
                                                    Filter: (member = 'bob'::text)
-                                             ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_1
-                                                   Index Cond: (sub = c1_1.role)
+                                             ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p2_1
+                                                   Index Cond: (sub = g_closure_1.role)
                                                    Filter: (eft = 'allow'::text)
-                                       ->  CTE Scan on enforce_1_allowed keys_1
+                                       ->  CTE Scan on enforce1_p2_allowed keys_1
                                  ->  Result
                                        One-Time Filter: (NOT (InitPlan 8).col1)
                                        InitPlan 8
                                          ->  Seq Scan on rule_ctx__p2 rule_ctx__p2_2
                                        ->  Nested Loop
-                                             ->  CTE Scan on enforce_1_allowed keys_2
-                                                   Filter: ((k1)::text = ''::text)
-                                             ->  Seq Scan on _role_closure_ctx__g c1_2
+                                             ->  CTE Scan on enforce1_p2_allowed keys_2
+                                                   Filter: ((r_obj)::text = ''::text)
+                                             ->  Seq Scan on _role_closure_ctx__g g_closure_2
                                                    Filter: ((role = ''::text) AND (member = 'bob'::text))
                      ->  Result
                            ->  Append
                                  ->  Nested Loop
-                                       Join Filter: ((keys_3.k1)::text = p_2.obj)
+                                       Join Filter: ((keys_3.r_obj)::text = p2_2.obj)
                                        ->  Nested Loop
-                                             ->  Seq Scan on _role_closure_ctx__g c1_3
+                                             ->  Seq Scan on _role_closure_ctx__g g_closure_3
                                                    Filter: (member = 'bob'::text)
-                                             ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p_2
-                                                   Index Cond: ((sub = c1_3.role) AND (eft = 'deny'::text))
-                                       ->  CTE Scan on enforce_1_allowed keys_3
+                                             ->  Index Only Scan using rule_ctx__p2_pkey on rule_ctx__p2 p2_2
+                                                   Index Cond: ((sub = g_closure_3.role) AND (eft = 'deny'::text))
+                                       ->  CTE Scan on enforce1_p2_allowed keys_3
                                  ->  Nested Loop
-                                       Join Filter: starts_with(keys_4.k1, "left"(p_3.obj, (strpos(p_3.obj, '*'::text) - 1)))
+                                       Join Filter: starts_with(keys_4.r_obj, "left"(p2_3.obj, (strpos(p2_3.obj, '*'::text) - 1)))
                                        ->  Nested Loop
-                                             ->  Seq Scan on _role_closure_ctx__g c1_4
+                                             ->  Seq Scan on _role_closure_ctx__g g_closure_4
                                                    Filter: (member = 'bob'::text)
-                                             ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p_3
-                                                   Index Cond: (sub = c1_4.role)
+                                             ->  Index Scan using rule_ctx__p2_casbin1 on rule_ctx__p2 p2_3
+                                                   Index Cond: (sub = g_closure_4.role)
                                                    Filter: (eft = 'deny'::text)
-                                       ->  CTE Scan on enforce_1_allowed keys_4
+                                       ->  CTE Scan on enforce1_p2_allowed keys_4
    ->  Index Only Scan using ctx_docs_pkey on ctx_docs d
-         Index Cond: (path = ("ANY_subquery".k1)::text)
+         Index Cond: (path = ("ANY_subquery".r_obj)::text)
          Filter: (path <> '/x'::text)
 (120 rows)
 

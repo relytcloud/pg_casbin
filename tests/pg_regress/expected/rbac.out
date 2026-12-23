@@ -136,8 +136,8 @@ where pgcasbin.enforce(array['alice', vec.datasource_id, 'write'], 'rbac')
   and vec.dataset_id = any(array['ds1', 'ds2'])
 order by abs(vec.v - 0.15)
 limit 50;
-                                         QUERY PLAN                                         
---------------------------------------------------------------------------------------------
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
  Limit
    ->  Sort
          Sort Key: (abs((vec.v - '0.15'::double precision)))
@@ -147,10 +147,10 @@ limit 50;
                      Filter: (dataset_id = ANY ('{ds1,ds2}'::text[]))
                ->  Materialize
                      ->  Nested Loop
-                           ->  Seq Scan on _role_closure_rbac__g c1
+                           ->  Seq Scan on _role_closure_rbac__g g_closure
                                  Filter: (member = 'alice'::text)
                            ->  Index Only Scan using rule_rbac__p_casbin2 on rule_rbac__p p
-                                 Index Cond: ((act = 'write'::text) AND (sub = c1.role))
+                                 Index Cond: ((act = 'write'::text) AND (sub = g_closure.role))
 (13 rows)
 
 set client_min_messages = debug1;
@@ -163,9 +163,9 @@ DEBUG:  pgcasbin rewrote the query as:
  SELECT datasource_id,
     dataset_id
    FROM vec
-  WHERE ((datasource_id COLLATE "default") IN ( SELECT p.obj AS k1
+  WHERE ((datasource_id COLLATE "default") IN ( SELECT p.obj AS r_obj
            FROM pgcasbin.rule_rbac__p p
-             JOIN pgcasbin._role_closure_rbac__g c1 ON c1.member = 'alice'::text AND c1.role = p.sub
+             JOIN pgcasbin._role_closure_rbac__g g_closure ON g_closure.member = 'alice'::text AND g_closure.role = p.sub
           WHERE 'write'::text = p.act)) AND (dataset_id = ANY (ARRAY['ds1'::text, 'ds2'::text]))
   ORDER BY (abs(v - 0.15::double precision))
  LIMIT 50
