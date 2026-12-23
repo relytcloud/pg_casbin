@@ -1,7 +1,8 @@
-//! `#[pg_casbin.*]` comment lines of a model config: extra columns of rule tables, and the
-//! constraints and hints of role definitions.
+//! `#[pg_casbin.*]` comment lines of a model config: extra columns of rule tables, the constraints
+//! and hints of role definitions, and the query shapes hinted of request definitions.
 
 use super::{Error, Key, PType, RoleFlags};
+use crate::matcher::FieldSet;
 use itertools::Itertools;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use strum::IntoEnumIterator;
@@ -48,7 +49,8 @@ pub(crate) enum Directive {
     /// Constraints of a role definition.
     #[strum(serialize = "#[pg_casbin.constraints]")]
     Constraints,
-    /// Hints on the shape of a role definition's links.
+    /// Hints on the shape of a role definition's links, or of the queries checking a request
+    /// definition.
     #[strum(serialize = "#[pg_casbin.hints]")]
     Hints,
 }
@@ -65,7 +67,8 @@ impl Directive {
     pub(super) const fn follows(self) -> &'static str {
         match self {
             Self::ExtraColumns => "a policy or role definition",
-            Self::Constraints | Self::Hints => "a role definition",
+            Self::Constraints => "a role definition",
+            Self::Hints => "a request or role definition",
         }
     }
 
@@ -104,6 +107,31 @@ pub(super) struct Directives {
     pub(super) extra_columns: HashMap<PType, String>,
     /// Constraints and hints by the role definition they follow.
     pub(super) role_flags: BTreeMap<Key<'g'>, RoleFlags>,
+    /// The fields varying per row in each query shape hinted, by the request definition they
+    /// follow.
+    pub(super) request_shapes: BTreeMap<Key<'r'>, Vec<FieldSet>>,
+}
+
+/// The fields that vary in each shape of `hints`, `req(const, var), req(var, const)`, None unless
+/// each has `field_count` fields.
+fn parse_request_shapes(hints: &str, field_count: usize) -> Option<Vec<FieldSet>> {
+    let compact: String = hints.split_whitespace().collect::<String>().to_lowercase();
+    compact
+        .strip_suffix(')')?
+        .split("),")
+        .map(|shape| {
+            let varies = shape
+                .strip_prefix("req(")?
+                .split(',')
+                .map(|field| match field {
+                    "const" => Some(false),
+                    "var" => Some(true),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (varies.len() == field_count).then(|| varies.iter().positions(|&v| v).collect())
+        })
+        .collect()
 }
 
 /// The directives of a model config, each on the line after the definition it is about:
@@ -116,12 +144,17 @@ pub(super) struct Directives {
 /// g2 = _, _, _
 /// #[pg_casbin.constraints] tree
 /// #[pg_casbin.hints] leafy
+/// [request_definition]
+/// r = sub, obj, act
+/// #[pg_casbin.hints] req(const, var, const)
 /// ```
 ///
 /// gives extra columns `{p: "product text not null, created_at timestamptz default now()"}` and
-/// role flags `{g2: TREE | LEAFY}`. `loaded` tells whether Casbin loads a definition.
+/// role flags `{g2: TREE | LEAFY}` and request shapes `{r: [{obj}]}`. `loaded` tells whether Casbin
+/// loads a definition; `requests` are the fields of those it loads.
 pub(super) fn parse_directives(
     conf: &str,
+    requests: &[Vec<String>],
     loaded: impl Fn(PType) -> bool,
 ) -> Result<Directives, Error> {
     let mut directives = Directives::default();
@@ -138,6 +171,20 @@ pub(super) fn parse_directives(
             let unloaded = || Error::DirectiveOfUnloadedDefinition(directive, key.to_owned());
             let duplicate = || Error::DuplicateDirective(directive, key.to_owned());
             match (directive.role_flags(), section) {
+                (_, Some(Section::RequestDefinition)) if directive == Directive::Hints => {
+                    let r: Key<'r'> = key.parse().map_err(|()| unloaded())?;
+                    let fields = requests.get(r.offset()).ok_or_else(unloaded)?;
+                    let shapes = parse_request_shapes(value, fields.len()).ok_or_else(|| {
+                        Error::InvalidRequestHint {
+                            request: key.to_owned(),
+                            field_count: fields.len(),
+                            hint: value.trim().to_owned(),
+                        }
+                    })?;
+                    if directives.request_shapes.insert(r, shapes).is_some() {
+                        return Err(duplicate());
+                    }
+                }
                 (Some(names), Some(Section::RoleDefinition)) => {
                     let gtype: Key<'g'> = key.parse().map_err(|()| unloaded())?;
                     loaded(gtype.into()).ok_or_else(unloaded)?;
@@ -349,7 +396,52 @@ mod tests {
                 "p = sub, dom, obj, act, eft\n",
                 "p = sub, dom, obj, act, eft\n#[pg_casbin.hints] leafy\n"
             ))
-            .contains("must follow a role definition")
+            .contains("must follow a request or role definition")
+        );
+    }
+
+    #[test]
+    fn reads_query_shapes_of_request_definitions() {
+        let hinted = |hints: &str| {
+            RBAC.replace(
+                "r = sub, obj, act\n",
+                &format!("r = sub, obj, act\n#[pg_casbin.hints] {hints}\n"),
+            )
+        };
+        let conf = hinted("req(const, const, var), req( VAR,const , const )");
+        let m = compile(&conf, 10, None).unwrap();
+        let varying = |fields: &[usize]| fields.iter().copied().collect::<FieldSet>();
+        assert_eq!(
+            m.request_shapes,
+            BTreeMap::from([(Key::default(), vec![varying(&[2]), varying(&[0])])])
+        );
+        assert_eq!(assertions(&conf), assertions(RBAC));
+        let err = |conf: String| compile(&conf, 10, None).err().unwrap();
+        for malformed in [
+            "req(const, var)",
+            "req(const, const, any)",
+            "leafy",
+            "req(const, const, var), ",
+            "req(const, const, var) req(var, const, const)",
+            "",
+        ] {
+            assert!(
+                err(hinted(malformed)).contains("hint of r must be req(..)"),
+                "{malformed}"
+            );
+        }
+        assert!(
+            err(hinted(
+                "req(var, const, const)\n#[pg_casbin.hints] req(const, var, const)"
+            ))
+            .contains("given twice for r")
+        );
+        assert!(
+            err(RBAC.replace(
+                "r = sub, obj, act\n",
+                "r = sub, obj, act\nr3 = sub\n#[pg_casbin.hints] req(var)\n"
+            ))
+            .contains("follows r3, which Casbin does not load")
         );
     }
 }

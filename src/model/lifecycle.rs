@@ -1,8 +1,11 @@
 //! pgcasbin.create_model, drop_model and refresh_model, and the tables of a replicated model.
+//! alter_model is in `alter`.
 
+use super::alter::alter_model_relations;
 use super::cache::invalidate_model_relcache;
 use super::{DEFAULT_MAX_HIERARCHY_LEVEL, Model};
 use crate::EXTSCHEMA;
+use itertools::Itertools;
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiTupleTable};
 
@@ -17,7 +20,7 @@ pub(super) fn stored_model_query(locking_clause: &str) -> String {
 
 /// Model names: at most 32 lowercase letters, digits and single underscores, starting with a
 /// letter, so they can be part of table names.
-fn check_name(name: &str) -> Result<(), crate::Error> {
+pub(super) fn check_name(name: &str) -> Result<(), crate::Error> {
     let bytes = name.as_bytes();
     let valid = name.len() <= 32
         && bytes.first().is_some_and(u8::is_ascii_lowercase)
@@ -48,18 +51,7 @@ fn create_model(
     role_domain_wildcard: default!(Option<&str>, "NULL"),
 ) -> Result<(), crate::Error> {
     check_name(model)?;
-    let compiled = Model::try_new(model, conf, max_hierarchy_level, role_domain_wildcard).map_err(
-        |source| crate::Error::Config {
-            name: model.to_owned(),
-            source,
-        },
-    )?;
-    for (ptype, columns) in &compiled.extra_columns {
-        crate::pg::is_column_list(columns).ok_or_else(|| crate::Error::InvalidExtraColumns {
-            ptype: ptype.to_string(),
-            columns: columns.clone(),
-        })?;
-    }
+    let compiled = compile(model, conf, max_hierarchy_level, role_domain_wildcard)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         lock_model_table(client)?;
         let inserted = client
@@ -87,6 +79,28 @@ fn create_model(
     Ok(())
 }
 
+/// Model `name` compiled from a conf and options a user gives.
+pub(super) fn compile(
+    name: &str,
+    conf: &str,
+    max_hierarchy_level: i32,
+    role_domain_wildcard: Option<&str>,
+) -> Result<Model, crate::Error> {
+    let compiled = Model::try_new(name, conf, max_hierarchy_level, role_domain_wildcard).map_err(
+        |source| crate::Error::Config {
+            name: name.to_owned(),
+            source,
+        },
+    )?;
+    for (ptype, columns) in &compiled.extra_columns {
+        crate::pg::is_column_list(columns).ok_or_else(|| crate::Error::InvalidExtraColumns {
+            ptype: ptype.to_string(),
+            columns: columns.clone(),
+        })?;
+    }
+    Ok(compiled)
+}
+
 /// Creates `model`'s tables, views and suggested indexes, with the rows a new model starts with
 /// if `seed`.
 fn create_model_relations(
@@ -106,6 +120,65 @@ fn create_model_relations(
     create_rule_view(client)?;
     grant_model_relations(client, &model.name)?;
     record_dependencies_on_model(client, &model.name)
+}
+
+/// Brings the relations of `model` in line with it, keeping their rows: creates the rule and
+/// derived tables it lacks, and re-creates its suggested indexes and statistics, its view and its
+/// grants.
+pub(super) fn update_model_relations(
+    client: &mut SpiClient,
+    model: &Model,
+) -> Result<(), crate::Error> {
+    let drop_stmt = client
+        .select(model.drop_suggested_indexes_query().as_str(), Some(1), &[])?
+        .first()
+        .get_one::<&str>()?;
+    let rule_tables = model.ptypes().map(|ptype| {
+        (
+            model.rule_table(ptype).to_string(),
+            model.create_rule_table_stmt_iter(ptype).join("; "),
+        )
+    });
+    let derived_tables = model
+        .derived_table_iter()
+        .map(|table| (table.to_string(), table.create_stmt()));
+    let (tables, create_stmts): (Vec<_>, Vec<_>) = rule_tables.chain(derived_tables).unzip();
+    // A model's tables are its own, not members of the extension, also when an upgrade script
+    // refreshes it.
+    // SAFETY: Postgres globals, used by this backend's thread only.
+    unsafe {
+        crate::pg::scope(
+            (
+                &raw mut pg_sys::creating_extension,
+                &raw mut pg_sys::CurrentExtensionObject,
+            ),
+            (false, pg_sys::InvalidOid),
+            || {
+                let create_stmt = client
+                    .select(
+                        "SELECT pg_catalog.string_agg(s, '; ' ORDER BY n)
+                        FROM ROWS FROM (pg_catalog.unnest($1::text[]), pg_catalog.unnest($2::text[]))
+                            WITH ORDINALITY u(t, s, n)
+                        WHERE pg_catalog.to_regclass(t) IS NULL",
+                        Some(1),
+                        &[tables.into(), create_stmts.into()],
+                    )?
+                    .first()
+                    .get_one::<&str>()?;
+                [create_stmt, drop_stmt]
+                    .into_iter()
+                    .flatten()
+                    .try_for_each(|stmt| client.update(stmt, None, &[]).map(drop))?;
+                model
+                    .create_suggested_index_stmt_iter()
+                    .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
+                client.update(&model.create_view_stmt(), None, &[])?;
+                create_rule_view(client)?;
+                grant_model_relations(client, &model.name)?;
+                record_dependencies_on_model(client, &model.name)
+            },
+        )
+    }
 }
 
 /// Grants the tables and views of model `name` to roles pgcasbin_reader and pgcasbin_writer.
@@ -145,60 +218,86 @@ fn drop_model_relations(client: &mut SpiClient, name: &str) -> Result<(), crate:
     Ok(())
 }
 
-/// Model `name` compiled from its row of pgcasbin.model, read with `locking_clause`.
-fn stored_model(
+/// Model `name` compiled from its row of pgcasbin.model, read with `locking_clause`, and its
+/// conf.
+pub(super) fn stored_model(
     client: &mut SpiClient,
     name: &str,
     locking_clause: &str,
-) -> Result<Option<Model>, crate::Error> {
+) -> Result<Option<(Model, String)>, crate::Error> {
     let stored = client.update(&stored_model_query(locking_clause), Some(1), &[name.into()])?;
     compile_stored(name, stored)
 }
 
-/// Model `name` compiled from the row `stored_model_query` selected, if any.
+/// Model `name` compiled from the row `stored_model_query` selected, if any, and its conf.
 pub(super) fn compile_stored(
     name: &str,
     stored: SpiTupleTable,
-) -> Result<Option<Model>, crate::Error> {
+) -> Result<Option<(Model, String)>, crate::Error> {
     if stored.is_empty() {
         return Ok(None);
     }
     let (conf, level, wildcard) = stored.first().get_three::<String, i32, String>()?;
-    let model = Model::try_new(
+    let conf = conf.unwrap_or_default();
+    let model = compile_row(name, &conf, level, wildcard.as_deref())?;
+    Ok(Some((model, conf)))
+}
+
+/// Model `name` compiled from the conf and options of a row of pgcasbin.model.
+fn compile_row(
+    name: &str,
+    conf: &str,
+    max_hierarchy_level: Option<i32>,
+    role_domain_wildcard: Option<&str>,
+) -> Result<Model, crate::Error> {
+    Model::try_new(
         name,
-        &conf.unwrap_or_default(),
-        level.unwrap_or(DEFAULT_MAX_HIERARCHY_LEVEL),
-        wildcard.as_deref(),
+        conf,
+        max_hierarchy_level.unwrap_or(DEFAULT_MAX_HIERARCHY_LEVEL),
+        role_domain_wildcard,
     )
     .map_err(|source| crate::Error::Config {
         name: name.to_owned(),
         source,
-    })?;
-    Ok(Some(model))
+    })
+}
+
+/// The model of a row of pgcasbin.model a trigger is fired for.
+fn compile_trigger_row(row: &PgHeapTuple<'_, AllocatedByPostgres>) -> Result<Model, crate::Error> {
+    let name = row.get_by_name::<String>("name").ok().flatten();
+    let conf = row.get_by_name::<String>("conf").ok().flatten();
+    let options = row.get_by_name::<pgrx::JsonB>("options").ok().flatten();
+    let option = |key: &str| options.as_ref().and_then(|options| options.0.get(key));
+    compile_row(
+        &name.expect("model rows have a name"),
+        &conf.unwrap_or_default(),
+        option("max_hierarchy_level").and_then(|level| i32::try_from(level.as_i64()?).ok()),
+        option("role_domain_wildcard").and_then(|wildcard| wildcard.as_str()),
+    )
 }
 
 /// On a logical replication subscriber, creates the tables of a model whose row of pgcasbin.model
-/// is replicated, or drops them with it; the subscription copies their rows once refreshed. Its
-/// trigger is enabled for replicas only, as create_model and drop_model do this on the primary.
+/// is replicated, adds those it lacks when the row changes, or drops them with it; the
+/// subscription copies their rows once refreshed. Its trigger is enabled for replicas only, as
+/// create_model, alter_model and drop_model do this on the primary.
 #[pg_trigger(
     sql = "CREATE FUNCTION \"_model_changed\"() RETURNS TRIGGER LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';"
 )]
 fn model_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, crate::Error> {
-    let name = |row: PgHeapTuple<'_, AllocatedByPostgres>| {
-        let name = row.get_by_name::<String>("name").ok().flatten();
-        name.expect("model rows have a name")
-    };
+    let (old, new) = (trigger.old(), trigger.new());
+    let old = old.as_ref().map(compile_trigger_row).transpose()?;
+    let new = new.as_ref().map(compile_trigger_row).transpose()?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        if let Some(new) = trigger.new() {
-            let compiled =
-                stored_model(client, &name(new), "")?.expect("the inserted model is stored");
-            create_model_relations(client, &compiled, false)
-        } else if let Some(old) = trigger.old() {
-            drop_model_relations(client, &name(old))
-        } else {
-            Ok(())
+        match (old, new) {
+            (None, Some(new)) => create_model_relations(client, &new, false),
+            (Some(old), Some(new)) => {
+                Model::forget_cached(&new.name);
+                alter_model_relations(client, &old, &new)
+            }
+            (Some(old), None) => drop_model_relations(client, &old.name),
+            (None, None) => Ok(()),
         }
     })?;
     invalidate_model_relcache();
@@ -248,7 +347,7 @@ fn record_dependencies_on_model(client: &mut SpiClient, name: &str) -> Result<()
 
 /// Makes transactions that change pgcasbin.model run in turn until commit: each rebuilds view
 /// pgcasbin.rule from the models it sees, so it must see the ones before it.
-fn lock_model_table(client: &mut SpiClient) -> Result<(), crate::Error> {
+pub(super) fn lock_model_table(client: &mut SpiClient) -> Result<(), crate::Error> {
     client.update(
         &format!("LOCK TABLE {EXTSCHEMA}.model IN SHARE ROW EXCLUSIVE MODE"),
         None,
@@ -317,57 +416,10 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         lock_model_table(client)?;
-        let compiled = stored_model(client, model, "FOR UPDATE")?
+        let (compiled, _) = stored_model(client, model, "FOR UPDATE")?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         Model::forget_cached(model);
-        let drop_stmt = client
-            .select(
-                compiled.drop_suggested_indexes_query().as_str(),
-                Some(1),
-                &[],
-            )?
-            .first()
-            .get_one::<&str>()?;
-        // A model's tables are its own, not members of the extension, also when an upgrade script
-        // refreshes it.
-        // SAFETY: Postgres globals, used by this backend's thread only.
-        unsafe {
-            crate::pg::scope(
-                (
-                    &raw mut pg_sys::creating_extension,
-                    &raw mut pg_sys::CurrentExtensionObject,
-                ),
-                (false, pg_sys::InvalidOid),
-                || {
-                    // Adds those an older pg_casbin did not create.
-                    let (tables, create_stmts): (Vec<_>, Vec<_>) = compiled
-                        .derived_table_iter()
-                        .map(|table| (table.to_string(), table.create_stmt()))
-                        .unzip();
-                    let create_stmt = client
-                        .select(
-                            "SELECT pg_catalog.string_agg(s, '; ')
-                            FROM ROWS FROM (pg_catalog.unnest($1::text[]), pg_catalog.unnest($2::text[])) u(t, s)
-                            WHERE pg_catalog.to_regclass(t) IS NULL",
-                            Some(1),
-                            &[tables.into(), create_stmts.into()],
-                        )?
-                        .first()
-                        .get_one::<&str>()?;
-                    [create_stmt, drop_stmt]
-                        .into_iter()
-                        .flatten()
-                        .try_for_each(|stmt| client.update(stmt, None, &[]).map(drop))?;
-                    compiled
-                        .create_suggested_index_stmt_iter()
-                        .try_for_each(|stmt| client.update(&stmt, None, &[]).map(drop))?;
-                    client.update(&compiled.create_view_stmt(), None, &[])?;
-                    create_rule_view(client)?;
-                    grant_model_relations(client, model)?;
-                    record_dependencies_on_model(client, model)
-                },
-            )
-        }?;
+        update_model_relations(client, &compiled)?;
         crate::roles::refresh(client, &compiled, crate::roles::Changed::Model)
     })?;
     invalidate_model_relcache();

@@ -63,41 +63,49 @@ impl Model {
     /// Creates the model's rule tables, their change triggers, its adapter view and materialized
     /// tables. The rule tables are pgcasbin_admin's; the others stay with their creator.
     pub fn create_stmt_iter(&self) -> impl Iterator<Item = String> {
+        self.ptypes()
+            .flat_map(|ptype| self.create_rule_table_stmt_iter(ptype))
+            .chain(std::iter::once_with(|| self.create_view_stmt()))
+            .chain(self.derived_table_iter().map(DerivedTable::create_stmt))
+    }
+
+    /// Creates the rule table of rule type `ptype` and its change triggers, as pgcasbin_admin's.
+    pub fn create_rule_table_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + '_ {
         gen move {
-            for ptype in self.ptypes() {
-                let rule_table = self.rule_table(ptype);
-                let field_columns = self.field_columns(ptype);
-                // Fields default to '', as Casbin's adapters store missing ones.
-                let field_defs = field_columns
+            let rule_table = self.rule_table(ptype);
+            let field_columns = self.field_columns(ptype);
+            // Fields default to '', as Casbin's adapters store missing ones.
+            let field_defs = field_columns
+                .iter()
+                .map(|c| format!("{c} text NOT NULL DEFAULT ''"))
+                .join(", ");
+            let extra_column_defs = self
+                .extra_columns
+                .get(&ptype)
+                .map_or_else(String::new, |c| format!("{c},"));
+            let link_constraints = match ptype {
+                PType::G(gtype) => self
+                    .link_constraints(gtype)
                     .iter()
-                    .map(|c| format!("{c} text NOT NULL DEFAULT ''"))
-                    .join(", ");
-                let extra_column_defs = self
-                    .extra_columns
-                    .get(&ptype)
-                    .map_or_else(String::new, |c| format!("{c},"));
-                let tree_constraints = match ptype {
-                    PType::G(gtype) if self.is_tree(gtype) => self.tree_constraint_defs(gtype),
-                    _ => String::new(),
-                };
-                yield format!(
-                    "CREATE TABLE {rule_table} (
-                        id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}._rule_id_seq'),
-                        {field_defs},
-                        {extra_column_defs}
-                        {tree_constraints}
-                        PRIMARY KEY ({primary_key})
-                    )",
-                    primary_key = self.primary_key_columns(ptype)
-                );
-                for stmt in self.create_trigger_stmt_iter(ptype) {
-                    yield stmt;
-                }
-                yield format!("ALTER TABLE {rule_table} OWNER TO pgcasbin_admin");
+                    .map(|(name, definition)| format!("CONSTRAINT {name} {definition},"))
+                    .join(" "),
+                PType::P(_) => String::new(),
+            };
+            yield format!(
+                "CREATE TABLE {rule_table} (
+                    id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}._rule_id_seq'),
+                    {field_defs},
+                    {extra_column_defs}
+                    {link_constraints}
+                    PRIMARY KEY ({primary_key})
+                )",
+                primary_key = self.primary_key_columns(ptype)
+            );
+            for stmt in self.create_trigger_stmt_iter(ptype) {
+                yield stmt;
             }
-            yield self.create_view_stmt();
+            yield format!("ALTER TABLE {rule_table} OWNER TO pgcasbin_admin");
         }
-        .chain(self.derived_table_iter().map(DerivedTable::create_stmt))
     }
 
     /// Adds the reflexive closure rows of value '' to a new model's materialized tables.
@@ -108,27 +116,37 @@ impl Model {
         })
     }
 
-    /// The table constraints of role definition `gtype`'s links as a tree, each followed by a
-    /// comma: one role per member in each domain, no self link, and no link in the wildcard
-    /// domain; longer cycles are rejected by the closure.
-    fn tree_constraint_defs(&self, gtype: Key<'g'>) -> String {
+    /// The table constraints of role definition `gtype`'s links, by name. Those of a tree: one role
+    /// per member in each domain, no self link, and no link in the wildcard domain; longer cycles
+    /// are rejected by the closure.
+    pub fn link_constraints(&self, gtype: Key<'g'>) -> Vec<(String, String)> {
+        if !self.is_tree(gtype) {
+            return Vec::new();
+        }
         let one_role = if self.has_domain(gtype) {
             "dom, member"
         } else {
             "member"
         };
-        let mut defs = format!(
-            "CONSTRAINT rule_{name}__{gtype}_unique_parent UNIQUE ({one_role}),
-            CONSTRAINT acyclic CHECK (member <> role),",
-            name = self.name
-        );
-        if let Some(wildcard) = self.wildcard(gtype) {
-            defs += &format!(
-                " CONSTRAINT no_wildcard CHECK (dom <> {wildcard}),",
-                wildcard = wildcard.quote_literal()
-            );
-        }
-        defs
+        let no_wildcard = self.wildcard(gtype).map(|wildcard| {
+            (
+                "no_wildcard".to_owned(),
+                format!(
+                    "CHECK (dom <> {wildcard})",
+                    wildcard = wildcard.quote_literal()
+                ),
+            )
+        });
+        [
+            (
+                format!("rule_{name}__{gtype}_unique_parent", name = self.name),
+                format!("UNIQUE ({one_role})"),
+            ),
+            ("acyclic".to_owned(), "CHECK (member <> role)".to_owned()),
+        ]
+        .into_iter()
+        .chain(no_wildcard)
+        .collect()
     }
 
     /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables
@@ -221,17 +239,37 @@ impl Model {
                 return;
             };
             let bound = self.bound(m);
-            let columns = bound.bound_columns(&m.root);
-            // One index led by each bound column: whichever request field varies per row of the
-            // enclosing query, the others narrow the rules, and either side of the join can drive.
-            // The primary key, on the fields in order, serves the one led by the first field if
-            // the columns are the first fields.
-            let primary_key_prefix = columns.iter().eq(0..columns.iter().count());
-            for lead in columns
-                .iter()
-                .filter(move |&lead| !(lead == 0 && primary_key_prefix))
+            let comparisons = bound.request_comparisons(&m.root).collect_vec();
+            let columns: FieldSet = comparisons.iter().map(|&(column, _)| column).collect();
+            // An index serves a query shape whose constant columns lead it: they narrow the rules
+            // whichever side of the join drives. One per shape hinted, or else one led by each
+            // column, as any request field may be the one that varies.
+            let leading_columns: Vec<FieldSet> = match m.r.and_then(|r| self.request_shapes.get(&r))
             {
-                yield Suggested::Bound(p, columns, BoundKind::Index { lead });
+                Some(shapes) => shapes
+                    .iter()
+                    .map(|varying_fields| {
+                        let varying = comparisons
+                            .iter()
+                            .filter(|(_, field)| field.is_some_and(|f| varying_fields.contains(f)))
+                            .map(|&(column, _)| column)
+                            .collect();
+                        columns - varying
+                    })
+                    .collect(),
+                None => columns
+                    .iter()
+                    .map(|lead| std::iter::once(lead).collect())
+                    .collect(),
+            };
+            // The primary key, on the fields in order, serves the index over the first fields in
+            // order.
+            let primary_key_prefix = columns.iter().eq(0..columns.iter().count());
+            for leading in leading_columns {
+                let index = BoundKind::index(columns, leading);
+                if !(primary_key_prefix && index == BoundKind::index(columns, columns)) {
+                    yield Suggested::Bound(p, columns, index);
+                }
             }
             if columns.iter().count() > 1 {
                 yield Suggested::Bound(p, columns, BoundKind::Statistics);
@@ -340,21 +378,27 @@ impl Bound<'_> {
             .collect()
     }
 
-    /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
-    /// the rule side of a role call whose other side is a request field or literal.
-    fn bound_columns(&self, root: &Expr) -> FieldSet {
-        let is_request = |o: Option<Operand>| matches!(o, Some(Operand::R(_)));
-        let fixed = |o: Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Literal(_)));
+    /// Rule columns compared with request fields, each with the field, None for a literal: by
+    /// `==`, as `p.x == r.x || p.x == "*"`, or as the rule side of a role call whose other side is
+    /// a request field or literal.
+    fn request_comparisons(&self, root: &Expr) -> impl Iterator<Item = (usize, Option<usize>)> {
+        fn both_ways<'e>(
+            pair: Option<(Operand<'e>, Operand<'e>)>,
+        ) -> impl Iterator<Item = (Operand<'e>, Operand<'e>)> {
+            pair.into_iter()
+                .flat_map(|(left, right)| [(left, right), (right, left)])
+        }
+        let with_request = |&(_, other): &(Operand, Operand)| matches!(other, Operand::R(_));
         matcher::walk(root)
-            .flat_map(|e| {
-                let compared =
-                    equality(e).map(|(left, right)| (self.resolve(left), self.resolve(right)));
+            .flat_map(move |e| {
+                let compared = equality(e)
+                    .and_then(|(left, right)| Some((self.resolve(left)?, self.resolve(right)?)));
                 let any_of = match e {
-                    Expr::Or(terms, _) => self.any_of(terms).and_then(|(column, mut values)| {
-                        values.any(|v| matches!(v, Operand::R(_))).then_some(column)
-                    }),
+                    Expr::Or(terms, _) => self.any_of(terms),
                     _ => None,
-                };
+                }
+                .into_iter()
+                .flat_map(|(column, values)| values.map(move |value| (column, value)));
                 let role_args = match e {
                     Expr::FnCall(call, _)
                         if call.op_token.is_none()
@@ -366,32 +410,23 @@ impl Bound<'_> {
                         call.args
                             .iter()
                             .take(2)
-                            .map(|a| self.resolve(a))
                             .collect_tuple()
+                            .and_then(|(member, role)| {
+                                Some((self.resolve(member)?, self.resolve(role)?))
+                            })
                     }
                     _ => None,
                 };
-                [
-                    compared
-                        .filter(|&(_, right)| is_request(right))
-                        .and_then(|(left, _)| left),
-                    compared
-                        .filter(|&(left, _)| is_request(left))
-                        .and_then(|(_, right)| right),
-                    any_of,
-                    role_args
-                        .filter(|&(member, _)| fixed(member))
-                        .and_then(|(_, role)| role),
-                    role_args
-                        .filter(|&(_, role)| fixed(role))
-                        .and_then(|(member, _)| member),
-                ]
+                both_ways(compared)
+                    .chain(any_of)
+                    .filter(with_request)
+                    .chain(both_ways(role_args))
             })
-            .filter_map(|o| match o {
-                Some(Operand::P(i)) => Some(i),
+            .filter_map(|comparison| match comparison {
+                (Operand::P(column), Operand::R(field)) => Some((column, Some(field))),
+                (Operand::P(column), Operand::Literal(_)) => Some((column, None)),
                 _ => None,
             })
-            .collect()
     }
 }
 
@@ -410,9 +445,9 @@ enum Suggested {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum BoundKind {
-    /// Led by field `lead`, then the others in field order.
+    /// Led by fields `leading`, then the others, each in field order.
     Index {
-        lead: usize,
+        leading: FieldSet,
     },
     Statistics,
     /// The rules whose field `pattern` has a `*`, by the other fields.
@@ -429,6 +464,17 @@ enum ClosureKind {
     Statistics,
     /// By member and role, whatever the domain, which the key has between them.
     MemberRole,
+}
+
+impl BoundKind {
+    /// The index on `columns` led by `leading`, which is all of them where that gives the same
+    /// order, so that equal indexes compare equal.
+    fn index(columns: FieldSet, leading: FieldSet) -> Self {
+        let in_field_order = leading.iter().last() < (columns - leading).iter().next();
+        Self::Index {
+            leading: if in_field_order { columns } else { leading },
+        }
+    }
 }
 
 impl Suggested {
@@ -461,10 +507,11 @@ impl Suggested {
                 let fields = model.field_columns(p);
                 let column = |i: usize| &fields[i];
                 match kind {
-                    BoundKind::Index { lead } => format!(
+                    BoundKind::Index { leading } => format!(
                         "CREATE INDEX {name} ON {table} ({columns})",
-                        columns = std::iter::once(lead)
-                            .chain(columns.remove(lead).iter())
+                        columns = leading
+                            .iter()
+                            .chain((columns - leading).iter())
                             .map(column)
                             .format(", ")
                     ),
