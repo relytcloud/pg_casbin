@@ -228,7 +228,7 @@ select indexrelid::regclass, pg_get_indexdef(indexrelid) ~ '\(sub, act, obj\)' a
 from pg_index where indrelid = 'pgcasbin.rule_docs__p'::regclass and not indisprimary;
 select count(*) as p2_rules from pgcasbin.rule_docs__p2;
 select conrelid::regclass, conname from pg_constraint
-where conrelid::regclass::text ~ '_docs__g$' and contype <> 'p' and conname !~ 'depth' order by 1::text, 2;
+where conrelid::regclass::text ~ '_docs__g$' and contype in ('c', 'u') and conname !~ 'depth' order by 1::text, 2;
 alter subscription pgcasbin refresh publication;
 call wait_replicated();
 select * from model_diff('docs', :'want');

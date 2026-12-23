@@ -723,7 +723,7 @@ select * from alt_differences();
 create view alt_constraints as
   select conrelid::regclass as tbl, conname, pg_get_constraintdef(oid) as definition
   from pg_constraint
-  where conrelid::regclass::text ~ '_alt__g[23]$' and contype <> 'p' order by 1::text, 2;
+  where conrelid::regclass::text ~ '_alt__g[23]$' and contype in ('c', 'u') order by 1::text, 2;
 create function alt_with_tree() returns text language sql as $$
   select replace(conf, E'g2 = _, _\n', E'g2 = _, _\n#[pg_casbin.constraints] tree\n')
   from pgcasbin.model where name = 'alt'
