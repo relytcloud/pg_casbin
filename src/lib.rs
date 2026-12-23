@@ -54,6 +54,11 @@ enum Error {
     #[error("model \"{0}\" does not exist")]
     ModelNotFound(String),
     #[error(
+        "cannot alter model \"{name}\": {what} would change; alter_model adds definitions and \
+         changes the hints of request definitions"
+    )]
+    UnsupportedAlteration { name: String, what: String },
+    #[error(
         "could not serialize access: a concurrent transaction is changing role links of model \"{0}\""
     )]
     ConcurrentRoleChange(String),

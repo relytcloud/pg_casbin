@@ -3,6 +3,7 @@
 //! [`crate::roles`] and [`crate::matcher`]), and managed by pgcasbin.create_model/drop_model, which
 //! run as role pgcasbin_owner for role pgcasbin_admin.
 
+mod alter;
 mod cache;
 mod directives;
 mod lifecycle;

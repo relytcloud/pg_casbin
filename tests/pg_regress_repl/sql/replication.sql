@@ -208,10 +208,36 @@ select name from pgcasbin.model;
 select count(*) as prio_tables from pgcasbin.model_tables('prio');
 select srrelid::regclass from pg_subscription_rel order by srrelid::regclass::text;
 
+-- An altered model: subscribers create the table of its new rule type and re-create the suggested
+-- indexes when its row arrives, and have the table's rows once it is published and the
+-- subscription refreshed. The paths of g2, rebuilt for the new matcher, replicate as rows.
+\c :primary_db
+select pgcasbin.alter_model(replace(replace(replace(conf,
+  E'r = sub, obj, act\n', E'r = sub, obj, act\n#[pg_casbin.hints] req(const, var, const)\n'),
+  E'p = sub, obj, act\n', E'p = sub, obj, act\np2 = sub, obj\n'),
+  E'r.act == p.act\n', E'r.act == p.act\nm2 = r.sub == p2.sub && g2(r.obj, p2.obj)\n'), 'docs')
+from conf where model = 'docs';
+insert into pgcasbin.rule_docs__p2 (sub, obj) values ('frank', 'team'), ('grace', 'file7');
+alter publication pgcasbin_docs add table pgcasbin.rule_docs__p2;
+select json_agg(d) as want from model_digest('docs') d \gset
+\c replica
+call wait_replicated();
+select indexrelid::regclass, pg_get_indexdef(indexrelid) ~ '\(sub, act, obj\)' as constant_columns_lead
+from pg_index where indrelid = 'pgcasbin.rule_docs__p'::regclass and not indisprimary;
+select count(*) as p2_rules from pgcasbin.rule_docs__p2;
+alter subscription pgcasbin refresh publication;
+call wait_replicated();
+select * from model_diff('docs', :'want');
+select pgcasbin.enforce(array['frank', 'file8', ''], 'docs', p => 'p2', m => 'm2') as frank_file8,
+  pgcasbin.enforce(array['grace', 'file7', ''], 'docs', p => 'p2', m => 'm2') as grace_file7,
+  pgcasbin.enforce(array['grace', 'file8', ''], 'docs', p => 'p2', m => 'm2') as grace_file8;
+
 -- partial has model docs only, as on the primary.
 \c :primary_db
 select json_agg(d) as want from model_digest('docs') d \gset
 \c partial
+call wait_replicated('partial');
+alter subscription partial refresh publication;
 call wait_replicated('partial');
 select name from pgcasbin.model;
 select * from model_diff('docs', :'want');
