@@ -99,6 +99,7 @@ Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbi
 - **Trees.** A `#[pg_casbin.constraints] tree` comment line after a role definition declares its links a tree, such as folders: each member has at most one role per domain, no link is in the wildcard domain, and no link closes a cycle. Writes that break this fail with a unique or check violation. Changes of one link at a time then update the closure as a whole subtree, without walking paths. The constraint is set when the model is created.
 - **Leafy roles.** A `#[pg_casbin.hints] leafy` comment line after a role definition says most of its nodes are members only, never roles: users in groups, files in folders. Its closure then keeps the ancestors of roles only, and members reach them through their own links, so adding or removing such a member writes no closure rows, the closure is smaller by about the number of members per role, and moving a folder rewrites the rows of its subfolders only. Checks join one more table. The hint is set when the model is created; it changes no decision.
 - **Deep trees.** On a role definition declared a tree, `#[pg_casbin.hints] deep` keeps each node's path to the root, one row per node, in place of a closure row per ancestor: storage shrinks by about the depth, and moving a folder rewrites one row per folder below it. With `leafy` too (`#[pg_casbin.hints] leafy, deep`), only folders with children have a path. Checks look roles up in the paths through a GIN index. Without `#[pg_casbin.constraints] tree`, `deep` is an error.
+- **Query shapes.** `create_model` indexes each rule table for checks in which any request field may be the one that varies per row of the query: one index led by each column that checks compare with the request. A `#[pg_casbin.hints] req(const, var, const)` comment line after a request definition names the shapes of the queries that check it instead, one `req(..)` per shape, separated by commas, with `const` for a field that is constant in a statement (a literal or a parameter) and `var` for one that varies per row (a column). Each rule table then gets one index per shape, its constant columns first, which suits the shape better and leaves fewer indexes to write. The hint only chooses indexes: checks of other shapes return the same results, possibly slower. Without it nothing changes.
 - **Indexes, constraints and row-level security** on rule tables, extra columns included, are for members of role `pgcasbin_admin` to add, with plain `create index`, `alter table` and `create policy`. Checks read the tables as role `pgcasbin_owner`, a member of their owner, so row-level security limits who writes rules, not what checks see. `refresh_model` re-creates only the indexes and statistics it names `<table>_casbin<n>`. Among them, a model matching objects with `keyMatch` gets a partial index of the rules whose pattern has a `*`, which every check reads; a model created before 0.5.1 gets it from `refresh_model`.
 - `has_link(member, role, dom, gtype, model)`: whether a member reaches a role directly or through other roles. Requires `SELECT` on `pgcasbin._role_closure_<model>__<gtype>`; for a deep tree on `pgcasbin._role_path_<model>__<gtype>` instead; and for a leafy role definition on `pgcasbin.rule_<model>__<gtype>` too. Role `pgcasbin_reader` has them.
 
@@ -128,6 +129,11 @@ grant pgcasbin_writer to app;
 [policy_definition]
 p = sub, obj, act
 #[pg_casbin.extra_columns] product text not null, created_at timestamptz not null default now()
+
+# Checks of one subject and action over the objects of a table, and of one object and action over users:
+[request_definition]
+r = sub, obj, act
+#[pg_casbin.hints] req(const, var, const), req(var, const, const)
 
 # Folder links as a deep tree, most of whose nodes are files:
 [role_definition]

@@ -66,6 +66,14 @@ pub(crate) enum Error {
         role: String,
         name: String,
     },
+    #[error(
+        "hint of {request} must be req(..) per query shape, separated by commas, each with const or var for every one of its {field_count} fields: {hint}"
+    )]
+    InvalidRequestHint {
+        request: String,
+        field_count: usize,
+        hint: String,
+    },
     #[error("hint deep of {0} needs {constraints} tree", constraints = Directive::Constraints)]
     DeepWithoutTree(String),
     #[error("role definition {name} \"{value}\" is not supported")]
@@ -144,6 +152,12 @@ pub struct Model {
     pub extra_columns: HashMap<PType, String>,
     /// The constraints and hints of role definitions that have any (see [`parse_directives`]).
     role_flags: BTreeMap<Key<'g'>, RoleFlags>,
+    /// The shapes of the queries checking a request definition, where hinted (see
+    /// [`parse_directives`]): the request fields that vary per row of each, the others being
+    /// constant in a statement.
+    ///
+    /// `req(const, var, const)` after `r = sub, obj, act` gives `{r: [{obj}]}`.
+    pub(crate) request_shapes: BTreeMap<Key<'r'>, Vec<FieldSet>>,
 
     // Per-backend state, not stored in pgcasbin.model.
     /// The statements kept prepared, each on first use.
@@ -555,7 +569,8 @@ impl Model {
         let Directives {
             extra_columns,
             role_flags,
-        } = parse_directives(conf, |ptype| match ptype {
+            request_shapes,
+        } = parse_directives(conf, &requests, |ptype| match ptype {
             PType::P(p) => p.offset() < policies.len(),
             PType::G(g) => g.offset() < roles.len(),
         })?;
@@ -570,6 +585,7 @@ impl Model {
             role_domain_wildcard: role_domain_wildcard.map(str::to_owned),
             extra_columns,
             role_flags,
+            request_shapes,
             prepared: Memo::default(),
             ivm_plans: Memo::default(),
             reflexive_columns: OnceCell::new(),
@@ -971,6 +987,48 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             ["p", "g", "g2"]
         );
         assert!(c.decision_query(Context::default()).contains("not exists"));
+    }
+
+    #[test]
+    fn suggests_an_index_per_hinted_query_shape() {
+        let rule_indexes = |conf: &str, hints: &str| -> Vec<String> {
+            let request = conf.lines().find(|l| l.starts_with("r = ")).unwrap();
+            let hinted = format!("{request}\n#[pg_casbin.hints] {hints}");
+            compile(&conf.replace(request, &hinted), 10, None)
+                .unwrap()
+                .create_suggested_index_stmt_iter()
+                .filter_map(|stmt| {
+                    let columns = stmt.strip_prefix("CREATE INDEX ")?.split_once(" ON ")?.1;
+                    Some(columns.strip_prefix("pgcasbin.rule_test__p ")?.to_owned())
+                })
+                .collect()
+        };
+        // Constant columns lead; the primary key serves the shape whose order is the fields'.
+        assert_eq!(
+            rule_indexes(RBAC, "req(const, const, var), req(var, const, const)"),
+            [r#"("obj", "act", "sub")"#]
+        );
+        assert_eq!(
+            rule_indexes(RBAC, "req(const, var, const)"),
+            [r#"("sub", "act", "obj")"#]
+        );
+        // Shapes giving the same order share an index.
+        assert_eq!(
+            rule_indexes(RBAC, "req(var, const, var), req(var, const, const)"),
+            [r#"("obj", "sub", "act")"#, r#"("obj", "act", "sub")"#]
+        );
+        assert_eq!(
+            rule_indexes(RBAC, "req(var, var, var), req(const, const, const)"),
+            [] as [&str; 0]
+        );
+        // The field a pattern matches is in no index but the one of patterns.
+        assert_eq!(
+            rule_indexes(TENANT, "req(const, const, var, const)"),
+            [
+                r#"("sub", "tenant", "act")"#,
+                r#"("sub", "tenant", "act", "obj") WHERE strpos("obj", '*') > 0"#
+            ]
+        );
     }
 
     #[test]

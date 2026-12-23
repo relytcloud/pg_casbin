@@ -226,6 +226,15 @@ impl FieldSet {
     }
 }
 
+/// The fields of one set that are not in the other.
+impl ops::Sub for FieldSet {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
 impl FromIterator<usize> for FieldSet {
     fn from_iter<I: IntoIterator<Item = usize>>(fields: I) -> Self {
         Self(fields.into_iter().fold(0, |bits, i| bits | Self::bit(i)))

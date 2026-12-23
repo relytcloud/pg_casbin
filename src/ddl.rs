@@ -221,17 +221,37 @@ impl Model {
                 return;
             };
             let bound = self.bound(m);
-            let columns = bound.bound_columns(&m.root);
-            // One index led by each bound column: whichever request field varies per row of the
-            // enclosing query, the others narrow the rules, and either side of the join can drive.
-            // The primary key, on the fields in order, serves the one led by the first field if
-            // the columns are the first fields.
-            let primary_key_prefix = columns.iter().eq(0..columns.iter().count());
-            for lead in columns
-                .iter()
-                .filter(move |&lead| !(lead == 0 && primary_key_prefix))
+            let comparisons = bound.request_comparisons(&m.root).collect_vec();
+            let columns: FieldSet = comparisons.iter().map(|&(column, _)| column).collect();
+            // An index serves a query shape whose constant columns lead it: they narrow the rules
+            // whichever side of the join drives. One per shape hinted, or else one led by each
+            // column, as any request field may be the one that varies.
+            let leading_columns: Vec<FieldSet> = match m.r.and_then(|r| self.request_shapes.get(&r))
             {
-                yield Suggested::Bound(p, columns, BoundKind::Index { lead });
+                Some(shapes) => shapes
+                    .iter()
+                    .map(|varying_fields| {
+                        let varying = comparisons
+                            .iter()
+                            .filter(|(_, field)| field.is_some_and(|f| varying_fields.contains(f)))
+                            .map(|&(column, _)| column)
+                            .collect();
+                        columns - varying
+                    })
+                    .collect(),
+                None => columns
+                    .iter()
+                    .map(|lead| std::iter::once(lead).collect())
+                    .collect(),
+            };
+            // The primary key, on the fields in order, serves the index over the first fields in
+            // order.
+            let primary_key_prefix = columns.iter().eq(0..columns.iter().count());
+            for leading in leading_columns {
+                let index = BoundKind::index(columns, leading);
+                if !(primary_key_prefix && index == BoundKind::index(columns, columns)) {
+                    yield Suggested::Bound(p, columns, index);
+                }
             }
             if columns.iter().count() > 1 {
                 yield Suggested::Bound(p, columns, BoundKind::Statistics);
@@ -340,21 +360,27 @@ impl Bound<'_> {
             .collect()
     }
 
-    /// Rule columns compared with request fields: by `==`, as `p.x == r.x || p.x == "*"`, or as
-    /// the rule side of a role call whose other side is a request field or literal.
-    fn bound_columns(&self, root: &Expr) -> FieldSet {
-        let is_request = |o: Option<Operand>| matches!(o, Some(Operand::R(_)));
-        let fixed = |o: Option<Operand>| matches!(o, Some(Operand::R(_) | Operand::Literal(_)));
+    /// Rule columns compared with request fields, each with the field, None for a literal: by
+    /// `==`, as `p.x == r.x || p.x == "*"`, or as the rule side of a role call whose other side is
+    /// a request field or literal.
+    fn request_comparisons(&self, root: &Expr) -> impl Iterator<Item = (usize, Option<usize>)> {
+        fn both_ways<'e>(
+            pair: Option<(Operand<'e>, Operand<'e>)>,
+        ) -> impl Iterator<Item = (Operand<'e>, Operand<'e>)> {
+            pair.into_iter()
+                .flat_map(|(left, right)| [(left, right), (right, left)])
+        }
+        let with_request = |&(_, other): &(Operand, Operand)| matches!(other, Operand::R(_));
         matcher::walk(root)
-            .flat_map(|e| {
-                let compared =
-                    equality(e).map(|(left, right)| (self.resolve(left), self.resolve(right)));
+            .flat_map(move |e| {
+                let compared = equality(e)
+                    .and_then(|(left, right)| Some((self.resolve(left)?, self.resolve(right)?)));
                 let any_of = match e {
-                    Expr::Or(terms, _) => self.any_of(terms).and_then(|(column, mut values)| {
-                        values.any(|v| matches!(v, Operand::R(_))).then_some(column)
-                    }),
+                    Expr::Or(terms, _) => self.any_of(terms),
                     _ => None,
-                };
+                }
+                .into_iter()
+                .flat_map(|(column, values)| values.map(move |value| (column, value)));
                 let role_args = match e {
                     Expr::FnCall(call, _)
                         if call.op_token.is_none()
@@ -366,32 +392,23 @@ impl Bound<'_> {
                         call.args
                             .iter()
                             .take(2)
-                            .map(|a| self.resolve(a))
                             .collect_tuple()
+                            .and_then(|(member, role)| {
+                                Some((self.resolve(member)?, self.resolve(role)?))
+                            })
                     }
                     _ => None,
                 };
-                [
-                    compared
-                        .filter(|&(_, right)| is_request(right))
-                        .and_then(|(left, _)| left),
-                    compared
-                        .filter(|&(left, _)| is_request(left))
-                        .and_then(|(_, right)| right),
-                    any_of,
-                    role_args
-                        .filter(|&(member, _)| fixed(member))
-                        .and_then(|(_, role)| role),
-                    role_args
-                        .filter(|&(_, role)| fixed(role))
-                        .and_then(|(member, _)| member),
-                ]
+                both_ways(compared)
+                    .chain(any_of)
+                    .filter(with_request)
+                    .chain(both_ways(role_args))
             })
-            .filter_map(|o| match o {
-                Some(Operand::P(i)) => Some(i),
+            .filter_map(|comparison| match comparison {
+                (Operand::P(column), Operand::R(field)) => Some((column, Some(field))),
+                (Operand::P(column), Operand::Literal(_)) => Some((column, None)),
                 _ => None,
             })
-            .collect()
     }
 }
 
@@ -410,9 +427,9 @@ enum Suggested {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum BoundKind {
-    /// Led by field `lead`, then the others in field order.
+    /// Led by fields `leading`, then the others, each in field order.
     Index {
-        lead: usize,
+        leading: FieldSet,
     },
     Statistics,
     /// The rules whose field `pattern` has a `*`, by the other fields.
@@ -429,6 +446,17 @@ enum ClosureKind {
     Statistics,
     /// By member and role, whatever the domain, which the key has between them.
     MemberRole,
+}
+
+impl BoundKind {
+    /// The index on `columns` led by `leading`, which is all of them where that gives the same
+    /// order, so that equal indexes compare equal.
+    fn index(columns: FieldSet, leading: FieldSet) -> Self {
+        let in_field_order = leading.iter().last() < (columns - leading).iter().next();
+        Self::Index {
+            leading: if in_field_order { columns } else { leading },
+        }
+    }
 }
 
 impl Suggested {
@@ -461,10 +489,11 @@ impl Suggested {
                 let fields = model.field_columns(p);
                 let column = |i: usize| &fields[i];
                 match kind {
-                    BoundKind::Index { lead } => format!(
+                    BoundKind::Index { leading } => format!(
                         "CREATE INDEX {name} ON {table} ({columns})",
-                        columns = std::iter::once(lead)
-                            .chain(columns.remove(lead).iter())
+                        columns = leading
+                            .iter()
+                            .chain((columns - leading).iter())
                             .map(column)
                             .format(", ")
                     ),
