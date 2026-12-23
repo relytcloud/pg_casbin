@@ -23,7 +23,7 @@ impl Model {
                 client.select(&lifecycle::stored_model_query(""), Some(1), &[name.into()])?;
             compile_stored(name, stored)
         })?;
-        let Some(model) = model else {
+        let Some((model, _)) = model else {
             return Ok(None);
         };
         let model = Rc::new(model);

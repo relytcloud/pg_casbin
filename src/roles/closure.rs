@@ -31,7 +31,7 @@ impl Model {
                 role text NOT NULL,
                 {dom_def}
                 depth int NOT NULL CHECK (depth >= 0),
-                {acyclic_constraint}
+                {constraints}
                 PRIMARY KEY ({closure_key})
             )",
             closure_table = self.closure_table(gtype),
@@ -41,12 +41,26 @@ impl Model {
             } else {
                 ""
             },
-            acyclic_constraint = if self.is_tree(gtype) {
-                "CONSTRAINT acyclic CHECK (member <> role OR depth = 0),"
-            } else {
-                ""
-            }
+            constraints = self
+                .closure_constraints(gtype)
+                .iter()
+                .map(|(name, definition)| format!("CONSTRAINT {name} {definition},"))
+                .join(" ")
         )
+    }
+
+    /// The table constraints of the closure of role definition `gtype`, by name: in a tree no
+    /// member reaches itself through a link.
+    pub(crate) fn closure_constraints(&self, gtype: Key<'g'>) -> Vec<(String, String)> {
+        self.is_tree(gtype)
+            .then(|| {
+                (
+                    "acyclic".to_owned(),
+                    "CHECK (member <> role OR depth = 0)".to_owned(),
+                )
+            })
+            .into_iter()
+            .collect()
     }
 
     /// Adds reflexive closure rows (member = role, depth 0) of role definition `gtype` for the
@@ -354,13 +368,19 @@ impl Model {
             let paths = self.closure_paths_cte(gtype);
             let (insert_columns, insert_values) =
                 self.closure_insert_row(gtype, "member, role, min(depth)", "dom");
+            // A tree keeps a member reaching itself, which its closure's check rejects as a cycle.
+            let not_self = if self.is_tree(gtype) {
+                ""
+            } else {
+                "WHERE member <> role"
+            };
             yield format!("DELETE FROM {closure_table}");
             yield format!(
                 "INSERT INTO {closure_table} ({insert_columns})
                 WITH RECURSIVE {paths}
                 SELECT {insert_values}
                 FROM paths
-                WHERE member <> role
+                {not_self}
                 GROUP BY dom, member, role"
             );
             if let Some(values_query) = self.self_values_query(gtype) {

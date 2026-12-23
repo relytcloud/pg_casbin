@@ -83,16 +83,20 @@ impl Model {
                 .extra_columns
                 .get(&ptype)
                 .map_or_else(String::new, |c| format!("{c},"));
-            let tree_constraints = match ptype {
-                PType::G(gtype) if self.is_tree(gtype) => self.tree_constraint_defs(gtype),
-                _ => String::new(),
+            let link_constraints = match ptype {
+                PType::G(gtype) => self
+                    .link_constraints(gtype)
+                    .iter()
+                    .map(|(name, definition)| format!("CONSTRAINT {name} {definition},"))
+                    .join(" "),
+                PType::P(_) => String::new(),
             };
             yield format!(
                 "CREATE TABLE {rule_table} (
                     id bigint NOT NULL DEFAULT pg_catalog.nextval('{EXTSCHEMA}._rule_id_seq'),
                     {field_defs},
                     {extra_column_defs}
-                    {tree_constraints}
+                    {link_constraints}
                     PRIMARY KEY ({primary_key})
                 )",
                 primary_key = self.primary_key_columns(ptype)
@@ -112,27 +116,37 @@ impl Model {
         })
     }
 
-    /// The table constraints of role definition `gtype`'s links as a tree, each followed by a
-    /// comma: one role per member in each domain, no self link, and no link in the wildcard
-    /// domain; longer cycles are rejected by the closure.
-    fn tree_constraint_defs(&self, gtype: Key<'g'>) -> String {
+    /// The table constraints of role definition `gtype`'s links, by name. Those of a tree: one role
+    /// per member in each domain, no self link, and no link in the wildcard domain; longer cycles
+    /// are rejected by the closure.
+    pub fn link_constraints(&self, gtype: Key<'g'>) -> Vec<(String, String)> {
+        if !self.is_tree(gtype) {
+            return Vec::new();
+        }
         let one_role = if self.has_domain(gtype) {
             "dom, member"
         } else {
             "member"
         };
-        let mut defs = format!(
-            "CONSTRAINT rule_{name}__{gtype}_unique_parent UNIQUE ({one_role}),
-            CONSTRAINT acyclic CHECK (member <> role),",
-            name = self.name
-        );
-        if let Some(wildcard) = self.wildcard(gtype) {
-            defs += &format!(
-                " CONSTRAINT no_wildcard CHECK (dom <> {wildcard}),",
-                wildcard = wildcard.quote_literal()
-            );
-        }
-        defs
+        let no_wildcard = self.wildcard(gtype).map(|wildcard| {
+            (
+                "no_wildcard".to_owned(),
+                format!(
+                    "CHECK (dom <> {wildcard})",
+                    wildcard = wildcard.quote_literal()
+                ),
+            )
+        });
+        [
+            (
+                format!("rule_{name}__{gtype}_unique_parent", name = self.name),
+                format!("UNIQUE ({one_role})"),
+            ),
+            ("acyclic".to_owned(), "CHECK (member <> role)".to_owned()),
+        ]
+        .into_iter()
+        .chain(no_wildcard)
+        .collect()
     }
 
     /// Creates the change triggers of rule type `ptype`'s table, which keep the derived tables

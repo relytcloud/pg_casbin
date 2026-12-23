@@ -1,5 +1,5 @@
--- alter_model changes a model's config where its rules are kept: it adds definitions, with the
--- tables of new rule types, and adds, changes or drops the hints of request definitions.
+-- alter_model changes a model's config and options where its rules are kept: what its rule tables
+-- are made for stays, and the rest may change.
 set max_parallel_workers_per_gather = 0;
 
 create table alter_conf (step text primary key, conf text not null);
@@ -145,34 +145,208 @@ from (values ('alice'), ('bob'), ('carol')) s(sub);
 select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'alt') as alice_reads,
   pgcasbin.enforce(array['bob', 'doc3'], 'alt', r => 'r2', m => 'm2') as bob;
 
--- The same config again changes nothing.
+-- The same config again changes nothing, nor does keeping everything.
 select pgcasbin.alter_model(conf, 'alt') from alter_conf where step = 'rule_types';
+select pgcasbin.alter_model(null, 'alt');
 select * from alt_closure_rewritten();
 
--- What is there stays: an error names the first definition, extra columns or role flags that
--- would change, and nothing is altered.
+-- What differs between the model and one created with its config and options and loaded with its
+-- rules: tables derived, their rows, constraints and indexes. Nothing, if alter_model leaves a
+-- model as create_model makes it. Node tables hold the nodes that writes have locked so far.
+create function alt_differences() returns setof text language plpgsql as $$
+declare
+  alt_table text;
+  differs bool;
+begin
+  perform pgcasbin.create_model(conf, 'altfresh', coalesce((options->>'max_hierarchy_level')::int, 10),
+    options->>'role_domain_wildcard')
+  from pgcasbin.model where name = 'alt';
+  for alt_table in select relname from pg_class
+    where relnamespace = 'pgcasbin'::regnamespace and relname ~ '^rule_alt__' and relkind = 'r' order by 1
+  loop
+    execute format('insert into pgcasbin.%I select * from pgcasbin.%I',
+      replace(alt_table, '_alt_', '_altfresh_'), alt_table);
+  end loop;
+  return query
+    select format('%s: %s', coalesce(a.name, f.name), case when a.name is null then 'missing' else 'left over' end)
+    from (select t::text as name from pgcasbin.model_tables('alt') t) a
+    full join (select replace(t::text, '_altfresh', '_alt') as name from pgcasbin.model_tables('altfresh') t) f
+      using (name)
+    where a.name is null or f.name is null order by 1;
+  for alt_table in select t::text from pgcasbin.model_tables('alt') t
+    where to_regclass(replace(t::text, '_alt', '_altfresh')) is not null order by 1
+  loop
+    if alt_table ~ '\._' and alt_table !~ '_role_node_' then
+      execute format('select exists ((table %1$s except table %2$s) union all (table %2$s except table %1$s))',
+        alt_table, replace(alt_table, '_alt', '_altfresh')) into differs;
+      if differs then
+        return next alt_table || ': rows';
+      end if;
+    end if;
+    return query
+      with defined(model, definition) as (
+        select m, replace(pg_get_constraintdef(c.oid) || ' ' || c.conname, '_altfresh', '_alt')
+        from (values ('alt', alt_table), ('altfresh', replace(alt_table, '_alt', '_altfresh'))) t(m, name)
+        join pg_constraint c on c.conrelid = t.name::regclass
+        union all
+        select m, replace(pg_get_indexdef(i.indexrelid), '_altfresh', '_alt')
+        from (values ('alt', alt_table), ('altfresh', replace(alt_table, '_alt', '_altfresh'))) t(m, name)
+        join pg_index i on i.indrelid = t.name::regclass
+        where i.indexrelid::regclass::text !~ '_note$'
+      )
+      select format('%s: %s only has %s', alt_table, min(model), definition)
+      from defined group by definition having count(*) = 1 order by 1;
+  end loop;
+  perform pgcasbin.drop_model('altfresh');
+end
+$$;
+select * from alt_differences();
+
+-- Changing a matcher and an effect in place: m reads objects through g2 now, so both closures
+-- hold the rows as before, and e2 allows by default no more.
+select pgcasbin.alter_model(replace(replace(conf,
+  'm = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act', 'm = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act'),
+  'e2 = !some(where (p.eft == deny))', 'e2 = some(where (p.eft == allow))'), 'alt')
+from pgcasbin.model where name = 'alt';
+select * from alt_closure_rewritten();
+select obj,
+  pgcasbin.enforce(array['bob', obj, 'write'], 'alt') as bob_writes,
+  pgcasbin.enforce(array['carol', obj], 'alt', r => 'r2', e => 'e2', m => 'm2') as carol
+from (values ('doc1'), ('doc3'), ('folder1')) o(obj);
+select * from alt_differences();
+
+-- Changing a request definition's fields, with the matcher that reads them and its hint.
+select pgcasbin.alter_model(replace(replace(conf,
+  E'r2 = sub, obj\n#[pg_casbin.hints] req(const, var)\n', E'r2 = doc, account, tenant\n#[pg_casbin.hints] req(var, const, const), req(const, var, const)\n'),
+  'm2 = g(r2.sub, p.sub) && g2(r2.obj, p.obj)', 'm2 = g(r2.account, p.sub) && g2(r2.doc, p.obj)'), 'alt')
+from pgcasbin.model where name = 'alt';
+select * from alt_closure_rewritten();
+select * from alt_indexes where indexname ~ 'rule_alt__p_';
+select pgcasbin.enforce(array['doc3', 'bob', 'acme'], 'alt', r => 'r2', m => 'm2') as bob,
+  pgcasbin.enforce(array['doc3', 'alice', 'acme'], 'alt', r => 'r2', m => 'm2') as alice;
+-- A request definition whose matcher still reads the old fields does not compile.
+select pgcasbin.alter_model(replace(conf, 'r = sub, obj, act', 'r = user, obj, act'), 'alt')
+from pgcasbin.model where name = 'alt';
+
+-- Dropping definitions that no table is made for: the last request definition and matcher, and
+-- the effect that ranks subjects, with the table derived for it.
+select pgcasbin.alter_model(replace(replace(replace(conf,
+  E'r2 = doc, account, tenant\n#[pg_casbin.hints] req(var, const, const), req(const, var, const)\n', ''),
+  E'm2 = g(r2.account, p.sub) && g2(r2.doc, p.obj)\nm3 =', E'm2 ='),
+  E'e3 = subjectPriority(p.eft) || deny\n', ''), 'alt')
+from pgcasbin.model where name = 'alt';
+select * from alt_tables where relname ~ 'subject';
+select * from alt_closure_rewritten();
+select sub, pgcasbin.enforce(array[sub, 'doc1', 'read'], 'alt', p => 'p2', m => 'm2')
+from (values ('alice'), ('bob'), ('carol')) s(sub);
+select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'alt', p => 'p2', e => 'e3', m => 'm2');
+select * from alt_differences();
+
+-- Options: one role link followed at most, so alice is a reader but no longer staff; then a
+-- wildcard domain, and none again. Every closure is rebuilt, each time.
+select role, pgcasbin.has_link('alice', role, model => 'alt') from (values ('reader'), ('staff')) r(role);
+select pgcasbin.alter_model(null, 'alt', max_hierarchy_level => 1);
+select role, pgcasbin.has_link('alice', role, model => 'alt') from (values ('reader'), ('staff')) r(role);
+select options from pgcasbin.model where name = 'alt';
+select * from alt_closure_rewritten();
+select * from alt_differences();
+select pgcasbin.alter_model(null, 'alt', max_hierarchy_level => 0);
+insert into pgcasbin.rule_alt__g3 (member, role, dom) values ('folder1', 'root', '*');
+select pgcasbin.has_link('folder1', 'root', 'dom1', 'g3', 'alt');
+select pgcasbin.alter_model(null, 'alt', max_hierarchy_level => 10, role_domain_wildcard => '*');
+select pgcasbin.has_link('folder1', 'root', 'dom1', 'g3', 'alt');
+select options from pgcasbin.model where name = 'alt';
+select * from alt_closure_rewritten();
+select * from alt_differences();
+select pgcasbin.alter_model(null, 'alt', role_domain_wildcard => '');
+select pgcasbin.has_link('folder1', 'root', 'dom1', 'g3', 'alt');
+select options from pgcasbin.model where name = 'alt';
+select * from alt_differences();
+
+-- Hint leafy, added to g2 and dropped from g3: their closures are rebuilt, that of g is not.
+select pgcasbin.alter_model(replace(replace(conf,
+  E'g3 = _, _, _\n#[pg_casbin.hints] leafy\n', E'g3 = _, _, _\n'),
+  E'g2 = _, _\n', E'g2 = _, _\n#[pg_casbin.hints] leafy\n'), 'alt')
+from pgcasbin.model where name = 'alt';
+select * from alt_closure_rewritten();
+select member, role, depth from pgcasbin._role_closure_alt__g2 order by 1, 2;
+select * from alt_indexes where indexname ~ '__g[23]_';
+select obj, pgcasbin.enforce(array['bob', obj, 'write'], 'alt') as bob_writes
+from (values ('doc1'), ('doc3'), ('folder1'), ('doc2')) o(obj);
+select * from alt_differences();
+
+-- Constraint tree, added to g2: its links must be a tree already. Two roles of a member and a
+-- cycle are rejected, and nothing is altered.
+create view alt_constraints as
+  select conrelid::regclass as tbl, conname, pg_get_constraintdef(oid) as definition
+  from pg_constraint
+  where conrelid::regclass::text ~ '_alt__g[23]$' and contype <> 'p' order by 1::text, 2;
+create function alt_with_tree() returns text language sql as $$
+  select replace(conf, E'g2 = _, _\n', E'g2 = _, _\n#[pg_casbin.constraints] tree\n')
+  from pgcasbin.model where name = 'alt'
+$$;
+insert into pgcasbin.rule_alt__g2 (member, role) values ('doc1', 'folder2');
+select pgcasbin.alter_model(alt_with_tree(), 'alt');
+delete from pgcasbin.rule_alt__g2 where role = 'folder2';
+insert into pgcasbin.rule_alt__g2 (member, role) values ('folder1', 'top'), ('top', 'folder1');
+select pgcasbin.alter_model(alt_with_tree(), 'alt');
+select * from alt_constraints;
+delete from pgcasbin.rule_alt__g2 where member = 'top';
+select * from alt_closure_rewritten();
+select pgcasbin.alter_model(alt_with_tree(), 'alt');
+select * from alt_constraints;
+select * from alt_closure_rewritten();
+insert into pgcasbin.rule_alt__g2 (member, role) values ('doc1', 'folder2');
+insert into pgcasbin.rule_alt__g2 (member, role) values ('top', 'doc1');
+select obj, pgcasbin.enforce(array['bob', obj, 'write'], 'alt') as bob_writes
+from (values ('doc1'), ('doc3'), ('folder1'), ('top')) o(obj);
+select * from alt_differences();
+-- The constraints of a tree with a domain name the wildcard domain, and follow it.
+select pgcasbin.alter_model(replace(conf, E'g3 = _, _, _\n', E'g3 = _, _, _\n#[pg_casbin.constraints] tree\n'), 'alt', role_domain_wildcard => '*')
+from pgcasbin.model where name = 'alt';
+delete from pgcasbin.rule_alt__g3 where dom = '*';
+select pgcasbin.alter_model(replace(conf, E'g3 = _, _, _\n', E'g3 = _, _, _\n#[pg_casbin.constraints] tree\n'), 'alt', role_domain_wildcard => '*')
+from pgcasbin.model where name = 'alt';
+select * from alt_constraints where tbl::text ~ 'g3';
+select pgcasbin.alter_model(null, 'alt', role_domain_wildcard => 'any');
+select * from alt_constraints where tbl::text ~ 'g3';
+select * from alt_differences();
+-- Dropped again: a member may have two roles, and links may form a cycle.
+select pgcasbin.alter_model(replace(conf, E'#[pg_casbin.constraints] tree\n', ''), 'alt', role_domain_wildcard => '')
+from pgcasbin.model where name = 'alt';
+select * from alt_constraints;
+insert into pgcasbin.rule_alt__g2 (member, role) values ('doc1', 'folder2'), ('top', 'folder1');
+select pgcasbin.enforce(array['bob', 'top', 'write'], 'alt') as bob_writes_top;
+select * from alt_differences();
+select * from alt_closure_rewritten();
+
+-- What the rule tables are made for stays: an error names the first policy or role definition,
+-- extra columns or hint deep that would change, and nothing is altered.
+create table alt_conf_kept as select conf, options from pgcasbin.model where name = 'alt';
 select pgcasbin.alter_model(conf, 'alt') from alter_conf where step = 'context';
-select pgcasbin.alter_model(replace(conf, E'r2 = sub, obj\n#[pg_casbin.hints] req(const, var)\n', E'r2 = sub, obj, act\n'), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(replace(conf, 'p = sub, obj, act', 'p = sub, obj, act, eft'), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(replace(conf, E'g3 = _, _, _\n#[pg_casbin.hints] leafy\n', ''), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(replace(conf, 'e2 = !some(where (p.eft == deny))', 'e2 = some(where (p.eft == allow))'), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(replace(conf, 'r.obj == p.obj', 'keyMatch(r.obj, p.obj)'), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(replace(conf, 'note text', 'note text, author text'), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(replace(conf, E'#[pg_casbin.hints] leafy\n', ''), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(replace(conf, E'g2 = _, _\n', E'g2 = _, _\n#[pg_casbin.constraints] tree\n'), 'alt') from alter_conf where step = 'rule_types';
--- A config that does not compile, and a model that does not exist.
-select pgcasbin.alter_model(replace(conf, 'm3 = g(r.sub, p2.sub)', 'm3 = g(r.sub, p9.sub)'), 'alt') from alter_conf where step = 'rule_types';
-select pgcasbin.alter_model(conf, 'missing') from alter_conf where step = 'created';
-select conf = (select conf from alter_conf where step = 'rule_types') as unchanged from pgcasbin.model where name = 'alt';
+select pgcasbin.alter_model(replace(conf, 'p = sub, obj, act', 'p = sub, obj, act, eft'), 'alt') from alt_conf_kept;
+select pgcasbin.alter_model(replace(conf, 'p2 = sub, obj, act, eft', 'p2 = sub, obj, act, priority'), 'alt') from alt_conf_kept;
+select pgcasbin.alter_model(replace(conf, E'g3 = _, _, _\n', E'g3 = _, _\n'), 'alt') from alt_conf_kept;
+select pgcasbin.alter_model(replace(conf, E'g3 = _, _, _\n', ''), 'alt') from alt_conf_kept;
+select pgcasbin.alter_model(replace(conf, 'note text', 'note text, author text'), 'alt') from alt_conf_kept;
+select pgcasbin.alter_model(replace(conf, E'#[pg_casbin.extra_columns] reason text\n', ''), 'alt') from alt_conf_kept;
+select pgcasbin.alter_model(replace(conf, E'g3 = _, _, _\n', E'g3 = _, _, _\n#[pg_casbin.constraints] tree\n#[pg_casbin.hints] deep\n'), 'alt') from alt_conf_kept;
+-- A config or options that do not compile, and a model that does not exist.
+select pgcasbin.alter_model(replace(conf, 'm2 = g(r.sub, p2.sub)', 'm2 = g(r.sub, p9.sub)'), 'alt') from alt_conf_kept;
+select pgcasbin.alter_model(replace(conf, E'e2 = some(where (p.eft == allow))\n', ''), 'alt', max_hierarchy_level => 0) from alt_conf_kept;
+select pgcasbin.alter_model(conf, 'missing') from alt_conf_kept;
+select (m.conf, m.options) = (k.conf, k.options) as unchanged from pgcasbin.model m, alt_conf_kept k where m.name = 'alt';
+select * from alt_closure_rewritten();
+select sub, obj, act, note from pgcasbin.rule_alt__p order by id;
 
 -- Only members of pgcasbin_admin alter models.
 create role casbin_regress_alter;
 set role casbin_regress_alter;
-select pgcasbin.alter_model('', 'alt');
+select pgcasbin.alter_model(null, 'alt');
 reset role;
 drop role casbin_regress_alter;
 
-drop function alt_closure_rewritten;
-drop view alt_closure, alt_indexes, alt_tables;
-drop table alt_closure_seen, alter_conf;
+drop function alt_closure_rewritten, alt_differences, alt_with_tree;
+drop view alt_closure, alt_indexes, alt_tables, alt_constraints;
+drop table alt_closure_seen, alter_conf, alt_conf_kept;
 select pgcasbin.drop_model('alt');

@@ -72,7 +72,7 @@ Write rules on the primary only, with any SQL, `copy` and `truncate` included. S
 
 `drop_model(...)` on the primary drops the model on subscribers too, and their sessions compile it again if it is re-created.
 
-`alter_model(...)` on the primary changes the model on subscribers too: they create the tables of the rule types it adds and re-create the suggested indexes. Those tables are new to the subscription, as the tables of a new model are: add them to a publication that lists tables, then refresh each subscriber. For a change `alter_model` does not make, drop the model, then add it again.
+`alter_model(...)` on the primary changes the model on subscribers too: they create the tables of the rule types it adds, change the constraints of a tree, and re-create the suggested indexes; rebuilt closures arrive as rows. Those tables are new to the subscription, as the tables of a new model are: add them to a publication that lists tables, then refresh each subscriber. For a change `alter_model` does not make, drop the model, then add it again.
 
 ## Caveats
 

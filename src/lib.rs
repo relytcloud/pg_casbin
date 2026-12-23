@@ -54,8 +54,8 @@ enum Error {
     #[error("model \"{0}\" does not exist")]
     ModelNotFound(String),
     #[error(
-        "cannot alter model \"{name}\": {what} would change; alter_model adds definitions and \
-         changes the hints of request definitions"
+        "cannot alter model \"{name}\": {what} would change, which its rule tables are made for; \
+         drop and re-create the model to change it"
     )]
     UnsupportedAlteration { name: String, what: String },
     #[error(

@@ -1,6 +1,7 @@
 //! pgcasbin.create_model, drop_model and refresh_model, and the tables of a replicated model.
 //! alter_model is in `alter`.
 
+use super::alter::alter_model_relations;
 use super::cache::invalidate_model_relcache;
 use super::{DEFAULT_MAX_HIERARCHY_LEVEL, Model};
 use crate::EXTSCHEMA;
@@ -217,36 +218,62 @@ fn drop_model_relations(client: &mut SpiClient, name: &str) -> Result<(), crate:
     Ok(())
 }
 
-/// Model `name` compiled from its row of pgcasbin.model, read with `locking_clause`.
+/// Model `name` compiled from its row of pgcasbin.model, read with `locking_clause`, and its
+/// conf.
 pub(super) fn stored_model(
     client: &mut SpiClient,
     name: &str,
     locking_clause: &str,
-) -> Result<Option<Model>, crate::Error> {
+) -> Result<Option<(Model, String)>, crate::Error> {
     let stored = client.update(&stored_model_query(locking_clause), Some(1), &[name.into()])?;
     compile_stored(name, stored)
 }
 
-/// Model `name` compiled from the row `stored_model_query` selected, if any.
+/// Model `name` compiled from the row `stored_model_query` selected, if any, and its conf.
 pub(super) fn compile_stored(
     name: &str,
     stored: SpiTupleTable,
-) -> Result<Option<Model>, crate::Error> {
+) -> Result<Option<(Model, String)>, crate::Error> {
     if stored.is_empty() {
         return Ok(None);
     }
     let (conf, level, wildcard) = stored.first().get_three::<String, i32, String>()?;
-    let model = Model::try_new(
+    let conf = conf.unwrap_or_default();
+    let model = compile_row(name, &conf, level, wildcard.as_deref())?;
+    Ok(Some((model, conf)))
+}
+
+/// Model `name` compiled from the conf and options of a row of pgcasbin.model.
+fn compile_row(
+    name: &str,
+    conf: &str,
+    max_hierarchy_level: Option<i32>,
+    role_domain_wildcard: Option<&str>,
+) -> Result<Model, crate::Error> {
+    Model::try_new(
         name,
-        &conf.unwrap_or_default(),
-        level.unwrap_or(DEFAULT_MAX_HIERARCHY_LEVEL),
-        wildcard.as_deref(),
+        conf,
+        max_hierarchy_level.unwrap_or(DEFAULT_MAX_HIERARCHY_LEVEL),
+        role_domain_wildcard,
     )
     .map_err(|source| crate::Error::Config {
         name: name.to_owned(),
         source,
-    })?;
-    Ok(Some(model))
+    })
+}
+
+/// The model of a row of pgcasbin.model a trigger is fired for.
+fn compile_trigger_row(row: &PgHeapTuple<'_, AllocatedByPostgres>) -> Result<Model, crate::Error> {
+    let name = row.get_by_name::<String>("name").ok().flatten();
+    let conf = row.get_by_name::<String>("conf").ok().flatten();
+    let options = row.get_by_name::<pgrx::JsonB>("options").ok().flatten();
+    let option = |key: &str| options.as_ref().and_then(|options| options.0.get(key));
+    compile_row(
+        &name.expect("model rows have a name"),
+        &conf.unwrap_or_default(),
+        option("max_hierarchy_level").and_then(|level| i32::try_from(level.as_i64()?).ok()),
+        option("role_domain_wildcard").and_then(|wildcard| wildcard.as_str()),
+    )
 }
 
 /// On a logical replication subscriber, creates the tables of a model whose row of pgcasbin.model
@@ -259,24 +286,18 @@ pub(super) fn compile_stored(
 fn model_changed<'a>(
     trigger: &'a PgTrigger<'a>,
 ) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, crate::Error> {
-    let name = |row: PgHeapTuple<'_, AllocatedByPostgres>| {
-        let name = row.get_by_name::<String>("name").ok().flatten();
-        name.expect("model rows have a name")
-    };
+    let (old, new) = (trigger.old(), trigger.new());
+    let old = old.as_ref().map(compile_trigger_row).transpose()?;
+    let new = new.as_ref().map(compile_trigger_row).transpose()?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
-        if let Some(new) = trigger.new() {
-            let name = name(new);
-            let compiled = stored_model(client, &name, "")?.expect("the written model is stored");
-            if trigger.old().is_some() {
-                Model::forget_cached(&name);
-                update_model_relations(client, &compiled)
-            } else {
-                create_model_relations(client, &compiled, false)
+        match (old, new) {
+            (None, Some(new)) => create_model_relations(client, &new, false),
+            (Some(old), Some(new)) => {
+                Model::forget_cached(&new.name);
+                alter_model_relations(client, &old, &new)
             }
-        } else if let Some(old) = trigger.old() {
-            drop_model_relations(client, &name(old))
-        } else {
-            Ok(())
+            (Some(old), None) => drop_model_relations(client, &old.name),
+            (None, None) => Ok(()),
         }
     })?;
     invalidate_model_relcache();
@@ -395,7 +416,7 @@ fn refresh_model(model: &str) -> Result<(), crate::Error> {
     check_name(model)?;
     crate::pg::Spi::privileged_connect_mut(|client| -> Result<(), crate::Error> {
         lock_model_table(client)?;
-        let compiled = stored_model(client, model, "FOR UPDATE")?
+        let (compiled, _) = stored_model(client, model, "FOR UPDATE")?
             .ok_or_else(|| crate::Error::ModelNotFound(model.to_owned()))?;
         Model::forget_cached(model);
         update_model_relations(client, &compiled)?;
