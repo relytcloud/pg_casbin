@@ -21,5 +21,5 @@
 
 - Keep the rows in Postgres. Round-trip to Rust values in data paths is always a performance issue.
 - Research frontier optimizations from OLAP database field. Postgres might be too outdated to contain these optimizations, so you should implement them by yourself. Example: "Unnesting arbitrary queries" from [Neumann, Thomas. "A Formalization of Top-Down Unnesting." arXiv preprint arXiv:2412.04294 (2024).](https://arxiv.org/abs/2412.04294). However, consider a minimal approach to include these optimizations. Do not build a full optimizer when you can "manually" rewrite the queries.
-  - Implement [Neumann, T. (2025). Improving Unnesting of Complex Queries.](https://15799.courses.cs.cmu.edu/spring2025/papers/11-unnesting/neumann-btw2025.pdf). Inspect the generated queries in the regression tests, and generally avoid correlated subqueries, dependent joins, and materialized CTEs.
+  - Implement [Neumann, T. (2025). Improving Unnesting of Complex Queries.](https://15799.courses.cs.cmu.edu/spring2025/papers/11-unnesting/neumann-btw2025.pdf). Inspect the generated queries in the regression tests. Never output a correlated subquery or a dependent join. Use a materialized CTE only if it is not correlated and makes the query either fast or simple.
 - Give the planner accurate row and cost estimates should help it picks a good plan at any table size.

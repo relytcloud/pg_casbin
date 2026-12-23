@@ -139,7 +139,43 @@ select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'],
 select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked' || '');
 -- A query that looks documents up by key decides those alone.
 select id from docs d where id in ('doc7', 'doc20000') and pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked');
+-- A top-k in the order of an index filters its rows by the documents allowed among them, and
+-- stops at the limit.
+set client_min_messages = debug1;
+explain (costs off)
+select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
+order by id limit 10;
+reset client_min_messages;
+select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
+order by id limit 3;
 select pgcasbin.drop_model('ranked');
+
+-- Under deny-override the rules give the documents denied. The rows are filtered by them, hashed
+-- once, and a top-k stops at its limit.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+$$, 'barred');
+insert into pgcasbin.rule_barred__p (sub, obj, act, eft)
+  select 'staff', 'doc' || g, 'read', 'deny' from generate_series(1, 2000) g;
+insert into pgcasbin.rule_barred__g (member, role) values ('frank', 'staff');
+analyze pgcasbin.rule_barred__p;
+set client_min_messages = debug1;
+explain (costs off)
+select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'barred')
+order by id limit 10;
+reset client_min_messages;
+select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'barred');
+select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'barred' || '');
+select pgcasbin.drop_model('barred');
 
 drop table docs;
 select pgcasbin.drop_model('card');

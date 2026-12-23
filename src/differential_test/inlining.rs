@@ -1016,7 +1016,8 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
     }
 
     /// Calls on one key that an AND joins decide as the function does, wherever the AND is, with
-    /// NULL and '' fields, and those that read a key domain are one semi-join reading it once.
+    /// NULL and '' fields, and those that read a key domain are one semi-join reading it once,
+    /// each deciding the keys that the one before it allows.
     #[pg_test]
     fn enforce_of_one_key_under_and_is_one_semi_join() {
         const CONF: &str = "
@@ -1160,17 +1161,471 @@ m = g(r.sub, p.sub) && {object} && r.act == p.act
                 "explain (costs off) select d.key from and_many d where {conjunction}"
             ))
         });
-        // The query, and each key domain.
+        // The query, and each key domain: a check that selects its keys reads it in one of two
+        // ways.
         let scans = plans.each_ref().map(|plan| {
             plan.iter()
                 .filter(|line| line.contains("Scan on and_many"))
                 .count()
         });
-        assert_eq!(scans[..6], [2, 2, 2, 2, 3, 2], "{plans:#?}");
+        assert_eq!(scans[..6], [3, 2, 3, 3, 5, 3], "{plans:#?}");
         for plan in &plans[..4] {
             let plan = plan.join("\n");
             assert!(
-                plan.matches("CTE keys").count() == 1 && !plan.contains("Materialize"),
+                plan.matches("CTE keys").count() + plan.matches("CTE enforce1_p_keys").count() == 1
+                    && plan.contains("CTE Scan on enforce1_p_allowed keys")
+                    && !plan.contains("Materialize"),
+                "{plan}"
+            );
+        }
+    }
+
+    /// The arms of a check read its rules from one CTE, which decides as the function does and
+    /// stays part of each arm: a lookup of one key reads the rules of that key by an index.
+    /// Checks of one key share the CTEs that are the same.
+    #[pg_test]
+    fn enforce_arms_share_the_rules_of_a_check() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) && keyMatch(r.obj, p.obj)
+";
+        let policy = "p, staff, doc1*, read, allow, 5\np, staff, doc12, read, deny, 1\n\
+             p, staff, doc2*, *, allow, 5\np, staff, doc3*, view, allow, 5\n\
+             p, bob, *, view, deny, 1\np, bob, doc4*, read, allow, 5\n\
+             g, alice, staff\ng2, read, view";
+        let models = [
+            ("shared_allow", "some(where (p.eft == allow))"),
+            (
+                "shared_deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+            ("shared_override", "!some(where (p.eft == deny))"),
+            ("shared_priority", "priority(p.eft) || deny"),
+        ];
+        for (model, effect) in models {
+            setup(model, &CONF.replace("{effect}", effect), policy);
+        }
+        Spi::run(
+            "create table shared_docs (key text primary key);
+             insert into shared_docs select 'doc' || g from generate_series(1, 3000) g;
+             insert into pgcasbin.rule_shared_priority__p (sub, obj, act, eft, priority)
+               select 'staff', 'doc' || g, 'read', 'allow', '3' from generate_series(5000, 9000) g;
+             analyze shared_docs, pgcasbin.rule_shared_priority__p;",
+        )
+        .unwrap();
+        let checked = |model: &str, user: &str, act: &str, forced: &str| {
+            texts(&format!(
+                "select d.key from (select key from shared_docs union all select null) d \
+                 where pgcasbin.enforce(array[{user}, d.key, {act}], '{model}'{forced}) order by 1"
+            ))
+        };
+        for (model, _) in models {
+            for user in ["'alice'", "'bob'", "'nobody'", "null"] {
+                for act in ["'read'", "'view'", "'write'", "''"] {
+                    assert_eq!(
+                        checked(model, user, act, ""),
+                        checked(model, user, act, " || ''"),
+                        "{model} {user} {act}"
+                    );
+                }
+            }
+        }
+        assert_eq!(checked("shared_deny", "'alice'", "'read'", "").len(), 2333);
+        let plan = texts(
+            "explain (costs off) select key from shared_docs d where key = 'doc7000' \
+             and pgcasbin.enforce(array['alice', d.key, 'read'], 'shared_priority')",
+        )
+        .join("\n");
+        assert!(
+            !plan.contains("Scan on enforce1_p_rules")
+                && !plan.contains("enforce1_p_allowed")
+                && plan.matches("CTE enforce1_act_set").count() == 1
+                && plan.contains("Index Cond: ((sub = g_closure.role) AND (obj = 'doc7000'::text)"),
+            "{plan}"
+        );
+        // Two checks of one key read the names that both ask for once.
+        let both = |forced: &str| {
+            format!(
+                "select d.key from shared_docs d \
+                 where pgcasbin.enforce(array['alice', d.key, 'read'], 'shared_deny'{forced}) \
+                   and pgcasbin.enforce(array['bob', d.key, 'read'], 'shared_deny'{forced}) \
+                 order by 1"
+            )
+        };
+        assert_eq!(texts(&both("")), texts(&both(" || ''")));
+        let plan = texts(&format!("explain (costs off) {both}", both = both(""))).join("\n");
+        assert!(
+            plan.matches("CTE enforce1_act_set").count() == 1
+                && plan.contains("CTE Scan on enforce1_p_allowed keys")
+                && !plan.contains("enforce2_p_allowed")
+                && !plan.contains("enforce2_act_set"),
+            "{plan}"
+        );
+    }
+
+    /// Under deny-override, a key that the rules bind is allowed unless they deny it: the rows
+    /// are filtered by the keys denied, with NULL fields, no rules, and wherever the call is.
+    #[pg_test]
+    fn enforce_filters_rows_by_the_keys_denied() {
+        const CONF: &str = "
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act, eft
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.dom == p.dom && g2(r.obj, p.obj) && r.act == p.act
+";
+        let policy = "p, alice, d1, doc1, read, deny\np, staff, d1, group, read, deny\n\
+             p, alice, d2, doc3, read, allow\np, bob, d2, doc1, write, deny\n\
+             p, staff, d1, 7, read, deny\np, staff, d1, 007, read, deny\n\
+             p, staff, d1, x, read, deny\np, alice, , , read, deny\n\
+             g, alice, staff\ng2, doc2, group\ng2, 12, group";
+        setup("denied", CONF, policy);
+        setup("denied_none", CONF, "");
+        Spi::run(
+            "create table denied_docs (id int primary key, dom text, obj text);
+             insert into denied_docs (id, dom, obj) values (1, 'd1', 'doc1'), (2, 'd1', 'doc2'),
+               (3, 'd1', 'doc3'), (4, 'd2', 'doc1'), (5, null, 'doc1'), (6, 'd1', null),
+               (7, null, null), (8, '', ''), (12, 'd1', 'doc9');
+             create table denied_users (name text);
+             insert into denied_users values ('alice'), ('bob'), (null);
+             create table denied_many (id int primary key, obj text);
+             insert into denied_many select g, 'doc' || g % 50 from generate_series(1, 3000) g;
+             analyze denied_docs, denied_many;",
+        )
+        .unwrap();
+        let call = |model: &str, forced: bool, user: &str, obj: &str, act: &str| {
+            format!(
+                "pgcasbin.enforce(array[{user}, d.dom, {obj}, {act}], '{model}'{forced})",
+                forced = if forced { " || ''" } else { "" }
+            )
+        };
+        let queries = |forced: bool, model: &str, user: &str| {
+            let call = |user, obj, act| call(model, forced, user, obj, act);
+            let read = call(user, "d.obj", "'read'");
+            let by_id = call(user, "d.id::text", "'read'");
+            let write = call("'bob'", "d.obj", "'write'");
+            [
+                format!("select d.id::text from denied_docs d where {read} order by d.id"),
+                format!(
+                    "select concat_ws(':', d.id, coalesce(({read})::text, 'NULL'), \
+                       coalesce((not {read})::text, 'NULL'), ({read} or {write})::text) \
+                     from denied_docs d order by d.id"
+                ),
+                format!("select d.id::text from denied_docs d where not {read} order by d.id"),
+                format!(
+                    "select d.id::text from denied_docs d where {read} and {write} order by d.id"
+                ),
+                format!(
+                    "select d.id::text from denied_docs d where {read} or {write} order by d.id"
+                ),
+                format!("select d.id::text from denied_docs d where {by_id} order by d.id"),
+                format!(
+                    "select concat_ws(':', o.id, d.id) from denied_docs o \
+                     left join denied_docs d on d.id = o.id and {read} order by o.id"
+                ),
+                format!(
+                    "select d.id::text from denied_docs d where {read} \
+                     order by d.id desc limit 3"
+                ),
+                format!(
+                    "select concat_ws(':', u.name, (select count(*) from denied_docs d where {by_user})) \
+                     from denied_users u order by 1",
+                    by_user = call("u.name", "d.obj", "'read'")
+                ),
+                format!(
+                    "select d.id::text from denied_docs d where exists \
+                       (select from denied_users u where {by_user}) order by d.id",
+                    by_user = call("u.name", "d.obj", "'read'")
+                ),
+            ]
+        };
+        for model in ["denied", "denied_none"] {
+            for user in [
+                "'alice'",
+                "'bob'",
+                "'nobody'",
+                "''",
+                "null",
+                "(select 'alice')",
+            ] {
+                for (inlined, forced) in queries(false, model, user)
+                    .iter()
+                    .zip(queries(true, model, user))
+                {
+                    assert_eq!(texts(inlined), texts(&forced), "{inlined}");
+                }
+            }
+        }
+        let alice = queries(false, "denied", "'alice'");
+        assert_eq!(texts(&alice[0]), ["3", "4", "12"]);
+        assert_eq!(texts(&alice[5]), ["1", "2", "3", "4", "6", "8"]);
+        assert_eq!(
+            texts(&queries(false, "denied_none", "'alice'")[0]),
+            ["1", "2", "3", "4", "8", "12"]
+        );
+        // A generic plan decides as the function does for each subject.
+        Spi::run(
+            "set local plan_cache_mode = force_generic_plan;
+             prepare denied_to(text) as select d.id from denied_docs d
+               where pgcasbin.enforce(array[$1, d.dom, d.obj, 'read'], 'denied');
+             create temp table denied_generic as execute denied_to('alice');
+             insert into denied_generic select -1;
+             create temp table denied_to_bob as execute denied_to('bob');
+             insert into denied_generic select id from denied_to_bob;",
+        )
+        .unwrap();
+        assert_eq!(
+            texts("select string_agg(id::text, ',' order by ctid) from denied_generic"),
+            ["3,4,12,-1,1,2,3,4,8,12"]
+        );
+        let plan = |tail: &str| {
+            texts(&format!(
+                "explain (costs off) select d.id from denied_many d where \
+                 pgcasbin.enforce(array['alice', 'd1', d.obj, 'read'], 'denied') {tail}"
+            ))
+        };
+        let all = plan("").join("\n");
+        assert!(
+            all.matches("Scan on denied_many").count() == 1
+                && all.contains(
+                    "Filter: COALESCE(((obj IS NOT NULL) AND (NOT (ANY (obj = (hashed SubPlan 1).col1)))), false)"
+                ),
+            "{all}"
+        );
+        let top_k = plan("order by d.id limit 5");
+        assert!(
+            top_k[0] == "Limit"
+                && top_k[1].contains("Index Scan using denied_many_pkey")
+                && top_k[2].contains("NOT (ANY (obj = (hashed SubPlan 1).col1))"),
+            "{top_k:#?}"
+        );
+    }
+
+    /// A top-k returns the rows the function allows, and filters the rows an index orders by
+    /// the allowed keys of a key domain instead of joining them.
+    #[pg_test]
+    fn enforce_among_keys_filters_a_top_k() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
+";
+        let policy = "p, alice, doc*, read, allow, 5\np, alice, doc3*, read, deny, 1\n\
+             p, alice, doc2*, write, allow, 5\np, bob, doc17*, read, allow, 5\n\
+             p, bob, doc170, write, allow, 5\np, all, *, read, allow, 5\n\
+             p, all, *, write, allow, 5";
+        for (model, effect) in [
+            ("top_allow", "some(where (p.eft == allow))"),
+            ("top_priority", "priority(p.eft) || deny"),
+        ] {
+            setup(model, &CONF.replace("{effect}", effect), policy);
+        }
+        Spi::run(
+            "create table top_docs (id int primary key, key text);
+             insert into top_docs
+               select g, case when g % 10 <> 9 then 'doc' || g end from generate_series(1, 3000) g;
+             analyze top_docs;",
+        )
+        .unwrap();
+        let call = |model: &str, forced: bool, user: &str, act: &str| {
+            format!(
+                "pgcasbin.enforce(array['{user}', d.key, '{act}'], '{model}'{forced})",
+                forced = if forced { " || ''" } else { "" }
+            )
+        };
+        let conditions = |forced: bool, user: &str| {
+            let call = |model, act| call(model, forced, user, act);
+            [
+                call("top_allow", "read"),
+                format!(
+                    "{priority} and d.id % 2 = 0",
+                    priority = call("top_priority", "read")
+                ),
+                format!(
+                    "{priority} and {allow}",
+                    priority = call("top_priority", "read"),
+                    allow = call("top_allow", "write")
+                ),
+                format!(
+                    "{priority} or {allow}",
+                    priority = call("top_priority", "read"),
+                    allow = call("top_allow", "write")
+                ),
+            ]
+        };
+        let tails = [
+            "order by d.id limit 7",
+            "order by d.id desc limit 5 offset 3",
+            "order by d.key desc nulls last, d.id fetch first 4 rows with ties",
+        ];
+        for user in ["alice", "bob", "all", "nobody"] {
+            for (inlined, forced) in conditions(false, user).iter().zip(conditions(true, user)) {
+                for tail in tails {
+                    let top_k = |condition: &str| {
+                        texts(&format!(
+                            "select d.id::text from top_docs d where {condition} {tail}"
+                        ))
+                    };
+                    assert_eq!(top_k(inlined), top_k(&forced), "{inlined} {tail}");
+                }
+            }
+        }
+        // A subject that is not a column is tested for NULL within the filter.
+        let of_setting = |forced: &str, tail: &str| {
+            format!(
+                "select d.id::text from top_docs d where pgcasbin.enforce(\
+                 array[current_setting('top.user', true), d.key, 'read'], 'top_priority'{forced}) \
+                 and pgcasbin.enforce(\
+                 array[current_setting('top.user', true), d.key, 'write'], 'top_allow'{forced}) \
+                 {tail}"
+            )
+        };
+        for user in ["alice", "nobody", ""] {
+            Spi::run(&format!(
+                "select set_config('top.user', nullif('{user}', ''), false)"
+            ))
+            .unwrap();
+            for tail in tails {
+                assert_eq!(
+                    texts(&of_setting("", tail)),
+                    texts(&of_setting(" || ''", tail)),
+                    "{user} {tail}"
+                );
+            }
+        }
+        let of_setting_plan = texts(&format!(
+            "explain (costs off) {top_k}",
+            top_k = of_setting("", tails[0])
+        ))
+        .join("\n");
+        assert!(
+            of_setting_plan.contains(
+                "Filter: COALESCE(((current_setting('top.user'::text, true) IS NOT NULL) AND (ANY"
+            ) && of_setting_plan.matches("IS NOT NULL").count() == 1,
+            "{of_setting_plan}"
+        );
+        let alice = conditions(false, "alice");
+        assert_eq!(
+            texts(&format!(
+                "select d.id::text from top_docs d where {condition} order by d.id limit 7",
+                condition = alice[2]
+            )),
+            ["2", "20", "21", "22", "23", "24", "25"]
+        );
+        let plan = |condition: &str, tail: &str| {
+            texts(&format!(
+                "explain (costs off) select d.id from top_docs d where {condition} {tail}"
+            ))
+        };
+        // The scan in the order of the index, under a test that some key is allowed, filters
+        // by the allowed keys, which both read from one CTE.
+        for (condition, allowed) in [
+            (&alice[0], "enforce1_p_allowed"),
+            (&alice[2], "enforce2_p_allowed"),
+        ] {
+            let plan = plan(condition, tails[0]);
+            let scan = plan
+                .iter()
+                .position(|line| line.contains("->  Index Scan using top_docs_pkey"))
+                .unwrap_or_else(|| panic!("{plan:#?}"));
+            assert!(
+                plan[0] == "Limit"
+                    && plan[scan - 2].trim() == "->  Result"
+                    && plan[scan - 1].contains("One-Time Filter: (InitPlan")
+                    && plan[scan + 1].contains("Filter: COALESCE(")
+                    && plan[scan + 1].contains("hashed SubPlan")
+                    && plan
+                        .iter()
+                        .filter(|line| line.trim() == format!("CTE {allowed}"))
+                        .count()
+                        == 1
+                    && plan
+                        .iter()
+                        .filter(|line| line.contains(&format!("CTE Scan on {allowed} ")))
+                        .count()
+                        == 1
+                    && !plan.iter().any(|line| line.contains("Materialize")),
+                "{plan:#?}"
+            );
+        }
+        // A CTE of the query with the name of one of the check's, and a key domain that reads an
+        // enclosing query: the check keeps its CTEs.
+        let named_alike = |forced: &str| {
+            format!(
+                "with keys as (select 4 as most) select d.id::text from top_docs d, keys \
+                 where pgcasbin.enforce(array['bob', d.key, 'read'], 'top_allow'{forced}) \
+                 order by d.id limit (select most from keys)"
+            )
+        };
+        let of_enclosing = |forced: &str| {
+            format!(
+                "select concat_ws(':', o.id, (select string_agg(t.id::text, ',') from ( \
+                   select d.id from top_docs d where d.id % 100 = o.id \
+                     and pgcasbin.enforce(array['bob', d.key, 'read'], 'top_allow'{forced}) \
+                   order by d.id limit 3) t)) \
+                 from top_docs o where o.id in (70, 71, 72) order by o.id"
+            )
+        };
+        for query in [named_alike, of_enclosing] {
+            assert_eq!(texts(&query("")), texts(&query(" || ''")));
+            let plan = texts(&format!("explain (costs off) {query}", query = query(""))).join("\n");
+            assert!(
+                plan.contains("hashed SubPlan") && !plan.contains("enforce1_p_allowed"),
+                "{plan}"
+            );
+        }
+        // A top-k in a subquery, reading a CTE of the query around it, has the test.
+        let in_subquery = |forced: &str| {
+            format!(
+                "with docs as (select * from top_docs where id > 100) \
+                 select t.id::text from (select d.id from docs d \
+                   where pgcasbin.enforce(array['bob', d.key, 'read'], 'top_allow'{forced}) \
+                   order by d.id limit 3) t order by t.id"
+            )
+        };
+        assert_eq!(texts(&in_subquery("")), texts(&in_subquery(" || ''")));
+        assert_eq!(texts(&in_subquery("")), ["170", "171", "172"]);
+        let in_subquery_plan = texts(&format!(
+            "explain (costs off) {query}",
+            query = in_subquery("")
+        ))
+        .join("\n");
+        assert!(
+            in_subquery_plan.contains("One-Time Filter: (InitPlan"),
+            "{in_subquery_plan}"
+        );
+        assert_eq!(texts(&named_alike("")), ["17", "170", "171", "172"]);
+        assert_eq!(
+            texts(&of_enclosing("")),
+            ["70:170,1770", "71:171,1771", "72:172,1772"]
+        );
+        // Not a top-k: all the rows, or the first of the groups.
+        for tail in ["", "group by d.id order by d.id limit 7"] {
+            let plan = plan(&alice[0], tail).join("\n");
+            assert!(
+                plan.contains("Semi Join") && !plan.contains("hashed SubPlan"),
                 "{plan}"
             );
         }

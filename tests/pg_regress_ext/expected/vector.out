@@ -56,32 +56,32 @@ limit 10;
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
-  WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT g2_closure.member AS r_obj
            FROM pgcasbin.rule_docs__p p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u50'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+             JOIN pgcasbin._role_closure_docs__g g_closure ON g_closure.member = 'u50'::text AND g_closure.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 g2_closure ON g2_closure.role = p.obj
           WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                           QUERY PLAN                                                            
----------------------------------------------------------------------------------------------------------------------------------
+                                                               QUERY PLAN                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Nested Loop Semi Join (actual rows=10 loops=1)
          ->  Index Scan using item_emb_idx on item (actual rows=22 loops=1)
                Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
          ->  Nested Loop (actual rows=0 loops=22)
                ->  Nested Loop (actual rows=0 loops=22)
-                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c2 (actual rows=1 loops=22)
+                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 g2_closure (actual rows=1 loops=22)
                            Index Cond: (member = item.id)
                            Heap Fetches: 22
                      ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p p (actual rows=0 loops=22)
-                           Index Cond: ((obj = c2.role) AND (act = 'read'::text))
+                           Index Cond: ((obj = g2_closure.role) AND (act = 'read'::text))
                            Heap Fetches: 11
                ->  Memoize (actual rows=1 loops=11)
                      Cache Key: p.sub
                      Cache Mode: logical
                      Hits: 9  Misses: 2  Evictions: 0  Overflows: 0  Memory Usage: 1kB
-                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g c1 (actual rows=0 loops=2)
+                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g g_closure (actual rows=0 loops=2)
                            Index Cond: ((role = p.sub) AND (member = 'u50'::text))
                            Heap Fetches: 1
 (19 rows)
@@ -96,32 +96,32 @@ limit 10;
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
-  WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT g2_closure.member AS r_obj
            FROM pgcasbin.rule_docs__p p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u10'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+             JOIN pgcasbin._role_closure_docs__g g_closure ON g_closure.member = 'u10'::text AND g_closure.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 g2_closure ON g2_closure.role = p.obj
           WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                           QUERY PLAN                                                            
----------------------------------------------------------------------------------------------------------------------------------
+                                                               QUERY PLAN                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Nested Loop Semi Join (actual rows=10 loops=1)
          ->  Index Scan using item_emb_idx on item (actual rows=98 loops=1)
                Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
          ->  Nested Loop (actual rows=0 loops=98)
                ->  Nested Loop (actual rows=0 loops=98)
-                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c2 (actual rows=1 loops=98)
+                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 g2_closure (actual rows=1 loops=98)
                            Index Cond: (member = item.id)
                            Heap Fetches: 98
                      ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p p (actual rows=0 loops=98)
-                           Index Cond: ((obj = c2.role) AND (act = 'read'::text))
+                           Index Cond: ((obj = g2_closure.role) AND (act = 'read'::text))
                            Heap Fetches: 47
                ->  Memoize (actual rows=0 loops=47)
                      Cache Key: p.sub
                      Cache Mode: logical
                      Hits: 44  Misses: 3  Evictions: 0  Overflows: 0  Memory Usage: 1kB
-                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g c1 (actual rows=0 loops=3)
+                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g g_closure (actual rows=0 loops=3)
                            Index Cond: ((role = p.sub) AND (member = 'u10'::text))
                            Heap Fetches: 1
 (19 rows)
@@ -136,32 +136,32 @@ limit 10;
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
-  WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT g2_closure.member AS r_obj
            FROM pgcasbin.rule_docs__p p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u1'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+             JOIN pgcasbin._role_closure_docs__g g_closure ON g_closure.member = 'u1'::text AND g_closure.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 g2_closure ON g2_closure.role = p.obj
           WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                            QUERY PLAN                                                            
-----------------------------------------------------------------------------------------------------------------------------------
+                                                                QUERY PLAN                                                                
+------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Nested Loop Semi Join (actual rows=10 loops=1)
          ->  Index Scan using item_emb_idx on item (actual rows=777 loops=1)
                Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
          ->  Nested Loop (actual rows=0 loops=777)
                ->  Nested Loop (actual rows=1 loops=777)
-                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c2 (actual rows=1 loops=777)
+                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 g2_closure (actual rows=1 loops=777)
                            Index Cond: (member = item.id)
                            Heap Fetches: 777
                      ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p p (actual rows=1 loops=777)
-                           Index Cond: ((obj = c2.role) AND (act = 'read'::text))
+                           Index Cond: ((obj = g2_closure.role) AND (act = 'read'::text))
                            Heap Fetches: 455
                ->  Memoize (actual rows=0 loops=455)
                      Cache Key: p.sub
                      Cache Mode: logical
                      Hits: 452  Misses: 3  Evictions: 0  Overflows: 0  Memory Usage: 1kB
-                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g c1 (actual rows=0 loops=3)
+                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g g_closure (actual rows=0 loops=3)
                            Index Cond: ((role = p.sub) AND (member = 'u1'::text))
                            Heap Fetches: 1
 (19 rows)
@@ -176,32 +176,32 @@ limit 10;
 DEBUG:  pgcasbin rewrote the query as:
  SELECT id
    FROM item
-  WHERE (id COLLATE "default" IN ( SELECT c2.member AS k1
+  WHERE ((id COLLATE "default") IN ( SELECT g2_closure.member AS r_obj
            FROM pgcasbin.rule_docs__p p
-             JOIN pgcasbin._role_closure_docs__g c1 ON c1.member = 'u01'::text AND c1.role = p.sub
-             JOIN pgcasbin._role_closure_docs__g2 c2 ON c2.role = p.obj
+             JOIN pgcasbin._role_closure_docs__g g_closure ON g_closure.member = 'u01'::text AND g_closure.role = p.sub
+             JOIN pgcasbin._role_closure_docs__g2 g2_closure ON g2_closure.role = p.obj
           WHERE 'read'::text = p.act))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                            QUERY PLAN                                                             
------------------------------------------------------------------------------------------------------------------------------------
+                                                                QUERY PLAN                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
    ->  Nested Loop Semi Join (actual rows=10 loops=1)
          ->  Index Scan using item_emb_idx on item (actual rows=9800 loops=1)
                Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
          ->  Nested Loop (actual rows=0 loops=9800)
                ->  Nested Loop (actual rows=1 loops=9800)
-                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 c2 (actual rows=1 loops=9800)
+                     ->  Index Only Scan using _role_closure_docs__g2_pkey on _role_closure_docs__g2 g2_closure (actual rows=1 loops=9800)
                            Index Cond: (member = item.id)
                            Heap Fetches: 9810
                      ->  Index Only Scan using rule_docs__p_casbin1 on rule_docs__p p (actual rows=1 loops=9810)
-                           Index Cond: ((obj = c2.role) AND (act = 'read'::text))
+                           Index Cond: ((obj = g2_closure.role) AND (act = 'read'::text))
                            Heap Fetches: 5985
                ->  Memoize (actual rows=0 loops=5985)
                      Cache Key: p.sub
                      Cache Mode: logical
                      Hits: 5981  Misses: 4  Evictions: 0  Overflows: 0  Memory Usage: 1kB
-                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g c1 (actual rows=0 loops=4)
+                     ->  Index Only Scan using _role_closure_docs__g_casbin1 on _role_closure_docs__g g_closure (actual rows=0 loops=4)
                            Index Cond: ((role = p.sub) AND (member = 'u01'::text))
                            Heap Fetches: 1
 (19 rows)
@@ -232,6 +232,157 @@ from ann group by sub order by sub;
  u10 |      10 | t         | t
  u50 |      10 | t         | t
 (4 rows)
+
+-- A check that matches paths decides those of the items. The search filters the rows of its
+-- index by the paths allowed among them, and stops at the limit.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && keyMatch(r.obj, p.obj) && r.act == p.act
+$$, 'paths');
+ create_model 
+--------------
+ 
+(1 row)
+
+insert into pgcasbin.rule_paths__p (sub, obj, act) values ('u11', '/f/1*', 'read');
+select count(*) as results, bool_and(folder = 1 or folder between 10 and 19) as permitted,
+  count(*) filter (where id in (select id from (
+    select id from item where folder = 1 or folder between 10 and 19
+    order by (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]') + 0 limit 10) exact)) >= 9 as recall_90
+from (
+  select id, folder from item
+  where pgcasbin.enforce(array['u11', '/f/' || item.folder || '/' || item.id, 'read'], 'paths')
+  order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+  limit 10) ann;
+ results | permitted | recall_90 
+---------+-----------+-----------
+      10 | t         | t
+(1 row)
+
+set client_min_messages = debug1;
+explain (costs off)
+select id from item
+where pgcasbin.enforce(array['u11', '/f/' || item.folder || '/' || item.id, 'read'], 'paths')
+order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
+limit 10;
+DEBUG:  pgcasbin rewrote the query as:
+ WITH keys(r_obj) AS NOT MATERIALIZED (
+         SELECT key_domain.r_obj
+           FROM ( SELECT ((('/f/'::text || item_1.folder) || '/'::text) || item_1.id) COLLATE "C" AS r_obj
+                   FROM item item_1) key_domain
+        ), enforce1_p_rules(id, obj) AS NOT MATERIALIZED (
+         SELECT p.id,
+            p.obj
+           FROM pgcasbin.rule_paths__p p
+             JOIN pgcasbin._role_closure_paths__g g_closure ON g_closure.member = 'u11'::text AND g_closure.role = p.sub
+          WHERE 'read'::text = p.act
+        ), enforce1_p_keys(r_obj) AS (
+         WITH unnamed_key_rules AS MATERIALIZED (
+                 SELECT
+                   FROM enforce1_p_rules p
+                  WHERE strpos(p.obj, '*'::text) > 0
+                )
+         SELECT keys.r_obj
+           FROM keys
+          WHERE (EXISTS ( SELECT
+                   FROM unnamed_key_rules))
+        UNION
+         SELECT keys.r_obj
+           FROM keys
+          WHERE ((keys.r_obj COLLATE "default") IN ( SELECT p.obj AS r_obj
+                   FROM enforce1_p_rules p)) AND NOT (EXISTS ( SELECT
+                   FROM unnamed_key_rules))
+        ), enforce1_p_allowed(r_obj) AS MATERIALIZED (
+         SELECT keys.r_obj
+           FROM enforce1_p_keys keys
+             JOIN enforce1_p_rules p ON (keys.r_obj COLLATE "default") = p.obj
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce1_p_keys keys
+             JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+        )
+ SELECT id
+   FROM item
+  WHERE (EXISTS ( SELECT
+           FROM enforce1_p_allowed)) AND COALESCE((((('/f/'::text || folder) || '/'::text) || id) COLLATE "default" IN ( SELECT enforce1_p_allowed.r_obj
+           FROM enforce1_p_allowed)), false)
+  ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+ LIMIT 10
+                                                           QUERY PLAN                                                            
+---------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   CTE enforce1_p_keys
+     ->  HashAggregate
+           Group Key: ((((('/f/'::text || (item_1.folder)::text) || '/'::text) || item_1.id))::text)
+           CTE unnamed_key_rules
+             ->  Nested Loop
+                   ->  Seq Scan on _role_closure_paths__g g_closure
+                         Filter: (member = 'u11'::text)
+                   ->  Index Only Scan using rule_paths__p_casbin4 on rule_paths__p p
+                         Index Cond: ((sub = g_closure.role) AND (act = 'read'::text))
+           ->  Append
+                 ->  Result
+                       One-Time Filter: (InitPlan 2).col1
+                       InitPlan 2
+                         ->  CTE Scan on unnamed_key_rules
+                       ->  Seq Scan on item item_1
+                 ->  Result
+                       One-Time Filter: (NOT (InitPlan 3).col1)
+                       InitPlan 3
+                         ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1
+                       ->  Hash Semi Join
+                             Hash Cond: (((('/f/'::text || (item_2.folder)::text) || '/'::text) || item_2.id) = p_1.obj)
+                             ->  Seq Scan on item item_2
+                             ->  Hash
+                                   ->  Nested Loop
+                                         ->  Seq Scan on _role_closure_paths__g g_closure_1
+                                               Filter: (member = 'u11'::text)
+                                         ->  Index Scan using rule_paths__p_casbin2 on rule_paths__p p_1
+                                               Index Cond: ((act = 'read'::text) AND (sub = g_closure_1.role))
+   CTE enforce1_p_allowed
+     ->  Append
+           ->  Hash Join
+                 Hash Cond: ((keys.r_obj)::text = p_2.obj)
+                 ->  CTE Scan on enforce1_p_keys keys
+                 ->  Hash
+                       ->  Nested Loop
+                             ->  Seq Scan on _role_closure_paths__g g_closure_2
+                                   Filter: (member = 'u11'::text)
+                             ->  Index Scan using rule_paths__p_casbin2 on rule_paths__p p_2
+                                   Index Cond: ((act = 'read'::text) AND (sub = g_closure_2.role))
+           ->  Nested Loop
+                 Join Filter: starts_with(keys_1.r_obj, "left"(p_3.obj, (strpos(p_3.obj, '*'::text) - 1)))
+                 ->  Nested Loop
+                       ->  Seq Scan on _role_closure_paths__g g_closure_3
+                             Filter: (member = 'u11'::text)
+                       ->  Index Only Scan using rule_paths__p_casbin4 on rule_paths__p p_3
+                             Index Cond: ((sub = g_closure_3.role) AND (act = 'read'::text))
+                 ->  CTE Scan on enforce1_p_keys keys_1
+   InitPlan 6
+     ->  CTE Scan on enforce1_p_allowed
+   ->  Result
+         One-Time Filter: (InitPlan 6).col1
+         ->  Index Scan using item_emb_idx on item
+               Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
+               Filter: COALESCE((ANY (((('/f/'::text || (folder)::text) || '/'::text) || id) = (hashed SubPlan 7).col1)), false)
+               SubPlan 7
+                 ->  CTE Scan on enforce1_p_allowed enforce1_p_allowed_1
+(57 rows)
+
+reset client_min_messages;
+select pgcasbin.drop_model('paths');
+ drop_model 
+------------
+ 
+(1 row)
 
 drop table item, allowed, ann, exact;
 select pgcasbin.drop_model('docs');

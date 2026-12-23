@@ -272,6 +272,8 @@ unsafe fn rewrite_query(
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
     }
+    inline::filter_top_k_by_allowed_among_keys(query, &rewrite.checks);
+    inline::select_allowed_read_once(query, &rewrite.checks);
     for from_item in rewrite.allowed_from_items {
         (*query).rtable = pg_sys::lappend((*query).rtable, from_item.cast());
         let mut table = PgBox::<pg_sys::RangeTblRef>::alloc_node(NodeTag::T_RangeTblRef);
@@ -315,6 +317,7 @@ unsafe extern "C-unwind" fn mutate(
             };
             let filters_rows = rewrite.filtering_calls.contains(&node);
             let enclosing_reads = rewrite.reading_levels.saturating_sub(1);
+            let ordinal = rewrite.checks.len() + 1;
             let allowed_from_items = rewrite
                 .where_quals
                 .contains(&node)
@@ -326,6 +329,7 @@ unsafe extern "C-unwind" fn mutate(
                 filters_rows,
                 enclosing_reads,
                 allowed_from_items,
+                ordinal,
             )
             .inspect(|&check| {
                 rewrite.sublinks = true;
@@ -348,7 +352,7 @@ unsafe extern "C-unwind" fn mutate(
             let checks = &(*context.cast::<Rewrite>()).checks;
             let quals = PgList::<pg_sys::Node>::from_pg((*bool_expr).args);
             let quals = if is_and {
-                inline::intersect_allowed(quals.iter_ptr(), checks)
+                inline::chain_allowed(quals.iter_ptr(), checks)
             } else {
                 inline::union_allowed(quals.iter_ptr(), checks)
             };

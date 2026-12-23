@@ -7,7 +7,7 @@ mod cache;
 mod directives;
 mod lifecycle;
 
-use crate::matcher::{self, AllowedQuery, FieldSet, Unescape};
+use crate::matcher::{self, AllowedQuery, Check, FieldSet, Unescape};
 pub use cache::{model_relid_and_owner, register_relcache_callback};
 use casbin::Model as _;
 use directives::{Directive, Directives, parse_directives};
@@ -403,7 +403,7 @@ pub struct Matcher {
     decision_queries: Memo<(Effect, Option<Key<'p'>>), Rc<str>>,
     /// [`Model::compile_allowed_query`] by effect, the policy definition whose rules it reads and
     /// the key and nonempty fields, compiled on first use; the planner hook inlines them.
-    allowed_queries: Memo<(Effect, Option<Key<'p'>>, FieldSet, FieldSet), AllowedQuery>,
+    allowed_queries: Memo<(Effect, Option<Key<'p'>>, Check), AllowedQuery>,
 }
 
 /// Per-backend values computed on first use, by key.
@@ -606,8 +606,11 @@ impl Model {
                 matcher,
                 model.effects[0],
                 matcher.p,
-                FieldSet::ALL,
-                FieldSet::default(),
+                Check {
+                    keys: FieldSet::ALL,
+                    nonempty: FieldSet::default(),
+                    ordinal: 1,
+                },
             )?;
         }
         Ok(model)
@@ -629,19 +632,18 @@ impl Model {
     }
 
     /// The allowed query of `matcher` with `effect` over the rules of policy definition `rules`
-    /// for key fields `keys` and `nonempty` fields, compiled on first use.
+    /// for `check`, compiled on first use.
     fn compiled_allowed_query(
         &self,
         matcher: &Matcher,
         effect: Effect,
         rules: Option<Key<'p'>>,
-        keys: FieldSet,
-        nonempty: FieldSet,
+        check: Check,
     ) -> Result<AllowedQuery, Error> {
         matcher.allowed_queries.get_or_try_insert_with(
-            (effect, rules, keys, nonempty),
+            (effect, rules, check),
             |_| false,
-            || Ok(self.compile_allowed_query(matcher, effect, rules, keys, nonempty)?),
+            || Ok(self.compile_allowed_query(matcher, effect, rules, check)?),
         )
     }
 
@@ -740,21 +742,14 @@ impl Model {
         .expect("a matcher compiles with every effect and rules")
     }
 
-    /// The allowed query of `enforce_context` for key fields `keys`, the request fields
-    /// `nonempty` being literals other than ''.
-    pub fn allowed_query(
-        &self,
-        enforce_context: Context,
-        keys: FieldSet,
-        nonempty: FieldSet,
-    ) -> AllowedQuery {
+    /// The allowed query of `enforce_context` for `check`.
+    pub fn allowed_query(&self, enforce_context: Context, check: Check) -> AllowedQuery {
         let m = &self.matchers[enforce_context.m];
         self.compiled_allowed_query(
             m,
             self.effects[enforce_context.e],
             m.rules(enforce_context.p),
-            keys,
-            nonempty,
+            check,
         )
         .expect("a matcher compiles with every effect, rules and keys")
     }
@@ -988,7 +983,7 @@ m = (r.tenant == p.tenant || p.tenant == \"*\") && (r.act == p.act || p.act == \
             ["p", "g"]
         );
         assert_eq!(c.field_names(ptype("p")).unwrap().len(), 6);
-        assert!(decision_query.contains("c.dom in ($2, '*')"));
+        assert!(decision_query.contains("g_closure.dom in ($2, '*')"));
         assert!(
             decision_query.contains("(p.\"tenant\" = any(array[$2, '*']::text[]))"),
             "{decision_query}"
@@ -1257,9 +1252,9 @@ m4 = r.sub == \"p3_admin\"
         assert!(!decision_query("r p2 e m4").contains("rule_test"));
         assert_eq!(decision_query("r p2 e2 m3"), "select true");
         assert!(decision_query("r2 p2 e m2").contains("pgcasbin.rule_test__p2 "));
-        assert!(decision_query("r2 p2 e m2").contains("($1 = p.\"sub\")"));
+        assert!(decision_query("r2 p2 e m2").contains("($1 = p2.\"sub\")"));
         // The eft field of the context's policy definition decides.
-        assert!(decision_query("r2 p2 e2 m2").contains("p.\"eft\" = 'deny'"));
+        assert!(decision_query("r2 p2 e2 m2").contains("p2.\"eft\" = 'deny'"));
         // Others are compiled on first use; contexts differing in an unread p share one.
         let m4 = &compiled()[3].2;
         assert_eq!(m4, &[(Allow, None), (Allow, Some(p3))]);
