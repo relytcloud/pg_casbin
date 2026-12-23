@@ -248,7 +248,7 @@ pub(crate) struct Bound<'model> {
     /// ` left join ..`: the closures of the role calls deparsed that read a key or two rule
     /// fields, each with a row where its call links them.
     closure_joins: RefCell<Vec<String>>,
-    /// The aliases of the closures and name lists joined.
+    /// The aliases of the closures and value sets joined.
     join_aliases: RefCell<Vec<String>>,
 }
 
@@ -319,28 +319,31 @@ impl Arm {
 enum RuleJoin {
     /// ` join <closure> on ..`: the closure rows that link the field.
     Closure(String),
-    /// The names that `names_query` selects, joined as `alias` on `column`.
-    Names {
+    /// The values that `values_query` selects as column `name`, joined as `alias` on `column`.
+    ValueSet {
         column: String,
-        names_query: String,
+        name: String,
+        values_query: String,
         alias: String,
     },
 }
 
 impl RuleJoin {
-    /// ` join ..`, with the names read from `names_from_item` if given, or else from a subquery.
-    fn to_join_clause(&self, names_from_item: Option<&str>) -> String {
+    /// ` join ..`, with the values read from `values_from_item` if given, or else from a
+    /// subquery.
+    fn to_join_clause(&self, values_from_item: Option<&str>) -> String {
         match self {
             RuleJoin::Closure(join_clause) => join_clause.clone(),
-            RuleJoin::Names {
+            RuleJoin::ValueSet {
                 column,
-                names_query,
+                name,
+                values_query,
                 alias,
             } => format!(
-                " join {names} on {column} = {alias}.name",
-                names = names_from_item.map_or_else(
-                    || format!("({names_query}) {alias}"),
-                    |names_cte| format!("{names_cte} {alias}")
+                " join {values} on {column} = {alias}.{name}",
+                values = values_from_item.map_or_else(
+                    || format!("({values_query}) {alias}({name})"),
+                    |values_cte| format!("{values_cte} {alias}")
                 )
             ),
         }
@@ -355,8 +358,8 @@ struct SharedRules {
     joins: Vec<RuleJoin>,
     /// The effect that all the arms ask the rules to have, if they do.
     eft_value: Option<&'static str>,
-    /// `(names_query, cte_name)`: the CTE of each list of names that the arms join.
-    name_lists: Vec<(String, String)>,
+    /// `(values_query, cte_name, column)`: the CTE of each set of values that the arms join.
+    value_sets: Vec<(String, String, String)>,
 }
 
 impl SharedRules {
@@ -370,27 +373,26 @@ impl SharedRules {
                 .cloned()
                 .collect_vec()
         };
-        let mut name_lists: Vec<(String, String)> = vec![];
+        let mut value_sets: Vec<(String, String, String)> = vec![];
         for join in arms.iter().flat_map(|arm| &arm.rule_joins) {
-            if let RuleJoin::Names {
-                column,
-                names_query,
-                ..
+            if let RuleJoin::ValueSet {
+                name, values_query, ..
             } = join
-                && !name_lists.iter().any(|(listed, _)| listed == names_query)
+                && SharedRules::value_set(&value_sets, join).is_none()
             {
-                let cte_name = format!("enforce{check}_{name}_names", name = column_name(column));
-                let same_names = name_lists
+                let cte_name = format!("enforce{check}_{name}_set", name = identifier_part(name));
+                let same_names = value_sets
                     .iter()
-                    .filter(|(_, listed)| listed.starts_with(&cte_name))
+                    .filter(|(_, listed, _)| listed.starts_with(&cte_name))
                     .count();
-                name_lists.push((
-                    names_query.clone(),
+                value_sets.push((
+                    values_query.clone(),
                     if same_names == 0 {
                         cte_name
                     } else {
                         format!("{cte_name}_{n}", n = same_names + 1)
                     },
+                    name.clone(),
                 ));
             }
         }
@@ -404,21 +406,30 @@ impl SharedRules {
                 .cloned()
                 .collect(),
             eft_value,
-            name_lists,
+            value_sets,
         }
     }
 
-    /// ` join ..` of `join`, reading its names from their CTE.
-    fn to_join_clause(&self, join: &RuleJoin) -> String {
-        let names_cte = match join {
-            RuleJoin::Names { names_query, .. } => self
-                .name_lists
-                .iter()
-                .find(|(listed, _)| listed == names_query)
-                .map(|(_, cte_name)| cte_name.as_str()),
-            RuleJoin::Closure(_) => None,
+    /// The name of the CTE among `value_sets` that holds the values of `join`, if one does.
+    fn value_set<'a>(
+        value_sets: &'a [(String, String, String)],
+        join: &RuleJoin,
+    ) -> Option<&'a str> {
+        let RuleJoin::ValueSet {
+            name, values_query, ..
+        } = join
+        else {
+            return None;
         };
-        join.to_join_clause(names_cte)
+        value_sets
+            .iter()
+            .find(|(listed, _, listed_name)| listed == values_query && listed_name == name)
+            .map(|(_, cte_name, _)| cte_name.as_str())
+    }
+
+    /// ` join ..` of `join`, reading its values from their CTE.
+    fn to_join_clause(&self, join: &RuleJoin) -> String {
+        join.to_join_clause(SharedRules::value_set(&self.value_sets, join))
     }
 }
 
@@ -444,6 +455,7 @@ pub struct AllowedQuery {
 }
 
 /// A value a rule field is asked to be: an expression, and the ` from ..` it reads, if any.
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ColumnValue {
     expression: String,
     from_clause: String,
@@ -468,12 +480,14 @@ fn closure_alias(g: Key<'g'>) -> String {
     format!("{g}_closure")
 }
 
-/// The name of rule column `column`, an `<alias>.<name>`, as part of an identifier.
-fn column_name(column: &str) -> String {
-    column
-        .split_once('.')
-        .map_or(column, |(_, name)| name)
-        .chars()
+/// Rule column `column`, an `<alias>.<name>`, without its alias.
+fn unqualified(column: &str) -> &str {
+    column.split_once('.').map_or(column, |(_, name)| name)
+}
+
+/// Quoted identifier `name` as part of an identifier.
+fn identifier_part(name: &str) -> String {
+    name.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .join("")
 }
@@ -647,27 +661,39 @@ impl Bound<'_> {
         if !self.keys.is_empty()
             && let Some((column, values)) = self.one_of_values(role_calls)?
         {
+            let name = match (column, self.rules) {
+                (Operand::P(j), Some(rules)) => self.model.field_columns(rules)[j].clone(),
+                _ => "value".to_owned(),
+            };
             let column = column.deparse(self)?.sql;
-            let alias = self.next_join_alias(format!("{name}_names", name = column_name(&column)));
+            let alias = self.next_join_alias(format!("{name}_set", name = identifier_part(&name)));
             return Ok(Arm {
-                rule_joins: vec![RuleJoin::Names {
-                    column,
-                    // The first select names the column of them all.
-                    names_query: values
+                rule_joins: vec![RuleJoin::ValueSet {
+                    // A column read first names the column of them all, as a literal would
+                    // with an alias.
+                    values_query: values
                         .iter()
-                        .zip(std::iter::once(" as name").chain(std::iter::repeat("")))
+                        .sorted_by_key(|value| value.from_clause.is_empty())
+                        .enumerate()
                         .map(
                             |(
+                                n,
                                 ColumnValue {
                                     expression,
                                     from_clause,
                                 },
-                                name,
                             )| {
+                                let name = if n == 0 && from_clause.is_empty() {
+                                    format!(" as {name}")
+                                } else {
+                                    String::new()
+                                };
                                 format!("select {expression}{name}{from_clause}")
                             },
                         )
                         .join(" union "),
+                    column,
+                    name,
                     alias,
                 }],
                 ..Arm::default()
@@ -956,7 +982,11 @@ impl Bound<'_> {
         };
         Ok(Some((
             column,
-            values.into_iter().flat_map(|(_, values)| values).collect(),
+            values
+                .into_iter()
+                .flat_map(|(_, values)| values)
+                .unique()
+                .collect(),
         )))
     }
 
@@ -1810,8 +1840,8 @@ impl Model {
             }
             _ => matched(false, Some("allow"), None),
         };
-        // `, <names> as materialized (..), <rules> as not materialized (select <the columns the
-        // arms read> ..)`. The names are few and read once. The rules stay part of each arm,
+        // `, <value sets> as materialized (..), <rules> as not materialized (select <the columns the
+        // arms read> ..)`. The values are few and read once. The rules stay part of each arm,
         // which looks up those of its keys: read once, they would be those of every key.
         let ctes = shared_rules
             .zip(rules)
@@ -1837,18 +1867,15 @@ impl Model {
                     .chain(shared.eft_value.and_then(eft_condition))
                     .join(" and ");
                 format!(
-                    "{name_lists}, {cte_name}({column_names}) as not materialized \
+                    "{value_sets}, {cte_name}({column_names}) as not materialized \
                  (select {columns} from {rules_from_item}{joins}{where_clause}){keys_cte}",
                     keys_cte = keys_cte.as_deref().unwrap_or_default(),
-                    column_names = columns
-                        .split(", ")
-                        .map(|column| column.split_once('.').map_or(column, |(_, name)| name))
-                        .join(", "),
-                    name_lists = shared
-                        .name_lists
+                    column_names = columns.split(", ").map(unqualified).join(", "),
+                    value_sets = shared
+                        .value_sets
                         .iter()
-                        .map(|(names_query, cte_name)| format!(
-                            ", {cte_name}(name) as materialized ({names_query})"
+                        .map(|(values_query, cte_name, column)| format!(
+                            ", {cte_name}({column}) as materialized ({values_query})"
                         ))
                         .join(""),
                     cte_name = shared.cte_name,
@@ -1897,7 +1924,7 @@ mod tests {
         let decision_query = merged.decision_query(Context::default());
         assert!(
             decision_query
-                .contains("(p.\"act\" = any (array(select $4 union all select '*' union all select $4 union all select g2_closure.role from")
+                .contains("(p.\"act\" = any (array(select $4 union all select '*' union all select g2_closure.role from")
                 && !decision_query.contains("p.\"act\" = '*'"),
             "{decision_query}"
         );

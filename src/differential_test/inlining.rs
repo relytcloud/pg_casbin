@@ -1248,7 +1248,7 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
         assert!(
             !plan.contains("Scan on enforce1_p_rules")
                 && !plan.contains("enforce1_p_allowed")
-                && plan.matches("CTE enforce1_act_names").count() == 1
+                && plan.matches("CTE enforce1_act_set").count() == 1
                 && plan.contains("Index Cond: ((sub = g_closure.role) AND (obj = 'doc7000'::text)"),
             "{plan}"
         );
@@ -1264,10 +1264,10 @@ m = g(r.sub, p.sub) && (r.act == p.act || p.act == \"*\" || g2(r.act, p.act)) &&
         assert_eq!(texts(&both("")), texts(&both(" || ''")));
         let plan = texts(&format!("explain (costs off) {both}", both = both(""))).join("\n");
         assert!(
-            plan.matches("CTE enforce1_act_names").count() == 1
+            plan.matches("CTE enforce1_act_set").count() == 1
                 && plan.contains("CTE Scan on enforce1_p_allowed keys")
                 && !plan.contains("enforce2_p_allowed")
-                && !plan.contains("enforce2_act_names"),
+                && !plan.contains("enforce2_act_set"),
             "{plan}"
         );
     }
