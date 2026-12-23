@@ -915,7 +915,7 @@ DEBUG:  pgcasbin rewrote the query as:
             p2.eft,
             p2.priority
            FROM pgcasbin.rule_ranked__p2 p2
-             JOIN enforce2_sub_set sub_set ON p2.sub = sub_set.sub
+             JOIN enforce2_sub_set USING (sub)
           WHERE 'read'::text = p2.act AND (p2.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
         ), enforce2_p2_allowed(r_obj) AS MATERIALIZED (
          SELECT decided.r_obj
@@ -1080,15 +1080,15 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                                                ->  Hash (actual rows=2 loops=1)
                                                      Buckets: 1024  Batches: 1  Memory Usage: 9kB
                                                      ->  Hash Join (actual rows=2 loops=1)
-                                                           Hash Cond: (p2.sub = sub_set.sub)
+                                                           Hash Cond: (p2.sub = enforce2_sub_set.sub)
                                                            ->  Seq Scan on rule_ranked__p2 p2 (actual rows=2 loops=1)
                                                                  Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
                                                            ->  Hash (actual rows=3 loops=1)
                                                                  Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                                                 ->  CTE Scan on enforce2_sub_set sub_set (actual rows=3 loops=1)
+                                                                 ->  CTE Scan on enforce2_sub_set (actual rows=3 loops=1)
                                    ->  Subquery Scan on "*SELECT* 2_3" (actual rows=30 loops=1)
                                          ->  Nested Loop (actual rows=30 loops=1)
-                                               Join Filter: (sub_set_1.sub = p2_1.sub)
+                                               Join Filter: (enforce2_sub_set_1.sub = p2_1.sub)
                                                Rows Removed by Join Filter: 60
                                                ->  Nested Loop (actual rows=30 loops=1)
                                                      Join Filter: starts_with(keys_3.r_obj, "left"(p2_1.obj, (strpos(p2_1.obj, '*'::text) - 1)))
@@ -1096,7 +1096,7 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                                                            Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (strpos(obj, '*'::text) > 0))
                                                            Rows Removed by Filter: 1
                                                      ->  CTE Scan on enforce1_p_allowed keys_3 (actual rows=30 loops=1)
-                                               ->  CTE Scan on enforce2_sub_set sub_set_1 (actual rows=3 loops=30)
+                                               ->  CTE Scan on enforce2_sub_set enforce2_sub_set_1 (actual rows=3 loops=30)
                                    ->  Subquery Scan on "*SELECT* 3_1" (actual rows=0 loops=1)
                                          ->  Hash Join (actual rows=0 loops=1)
                                                Hash Cond: ((keys_4.r_obj)::text = g2_closure.member)
@@ -1105,12 +1105,12 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                                                      Buckets: 1024  Batches: 1  Memory Usage: 8kB
                                                      ->  Nested Loop (actual rows=0 loops=1)
                                                            ->  Hash Join (actual rows=2 loops=1)
-                                                                 Hash Cond: (p2_2.sub = sub_set_2.sub)
+                                                                 Hash Cond: (p2_2.sub = enforce2_sub_set_2.sub)
                                                                  ->  Seq Scan on rule_ranked__p2 p2_2 (actual rows=2 loops=1)
                                                                        Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
                                                                  ->  Hash (actual rows=3 loops=1)
                                                                        Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                                                       ->  CTE Scan on enforce2_sub_set sub_set_2 (actual rows=3 loops=1)
+                                                                       ->  CTE Scan on enforce2_sub_set enforce2_sub_set_2 (actual rows=3 loops=1)
                                                            ->  Bitmap Heap Scan on _role_closure_ranked__g2 g2_closure (actual rows=0 loops=2)
                                                                  Recheck Cond: (role = p2_2.obj)
                                                                  ->  Bitmap Index Scan on _role_closure_ranked__g2_casbin1 (actual rows=0 loops=2)

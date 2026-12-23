@@ -1184,6 +1184,10 @@ unsafe fn chain_among_keys(queries: &[*mut pg_sys::Query]) -> *mut pg_sys::Query
                         (*reference).ctename = pg_sys::pstrdup((*renamed_to).ctename);
                         if renamed_to == candidates {
                             (*candidates).cterefcount += 1;
+                        } else if (*reference).alias.is_null() {
+                            // The CTE equal to its own is known by its name; the candidates
+                            // stay `keys`.
+                            (*(*reference).eref).aliasname = pg_sys::pstrdup((*renamed_to).ctename);
                         }
                     }
                 },

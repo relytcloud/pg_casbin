@@ -328,10 +328,14 @@ enum RuleJoin {
     },
 }
 
+/// The columns of the derived tables that an arm may join before a set of values.
+const DERIVED_TABLE_COLUMNS: [&str; 7] = ["id", "member", "role", "dom", "depth", "path", "anchor"];
+
 impl RuleJoin {
     /// ` join ..`, with the values read from `values_from_item` if given, or else from a
-    /// subquery.
-    fn to_join_clause(&self, values_from_item: Option<&str>) -> String {
+    /// subquery. The values join the rules `using` their column where it is a column, and the
+    /// only one of its name among what is joined before: the rules alone if `after_rules`.
+    fn to_join_clause(&self, values_from_item: Option<&str>, after_rules: bool) -> String {
         match self {
             RuleJoin::Closure(join_clause) => join_clause.clone(),
             RuleJoin::ValueSet {
@@ -339,13 +343,25 @@ impl RuleJoin {
                 name,
                 values_query,
                 alias,
-            } => format!(
-                " join {values} on {column} = {alias}.{name}",
-                values = values_from_item.map_or_else(
-                    || format!("({values_query}) {alias}({name})"),
-                    |values_cte| format!("{values_cte} {alias}")
-                )
-            ),
+            } => {
+                let unquoted = identifier_part(name);
+                let is_only_of_its_name = after_rules
+                    || !DERIVED_TABLE_COLUMNS.contains(&unquoted.as_str())
+                        && !unquoted.starts_with("r_");
+                let is_column = unqualified(column) == name;
+                match (values_from_item, is_column && is_only_of_its_name) {
+                    (Some(values_cte), true) => format!(" join {values_cte} using ({name})"),
+                    (None, true) => {
+                        format!(" join ({values_query}) {alias}({name}) using ({name})")
+                    }
+                    (Some(values_cte), false) => {
+                        format!(" join {values_cte} {alias} on {column} = {alias}.{name}")
+                    }
+                    (None, false) => format!(
+                        " join ({values_query}) {alias}({name}) on {column} = {alias}.{name}"
+                    ),
+                }
+            }
         }
     }
 }
@@ -428,8 +444,8 @@ impl SharedRules {
     }
 
     /// ` join ..` of `join`, reading its values from their CTE.
-    fn to_join_clause(&self, join: &RuleJoin) -> String {
-        join.to_join_clause(SharedRules::value_set(&self.value_sets, join))
+    fn to_join_clause(&self, join: &RuleJoin, after_rules: bool) -> String {
+        join.to_join_clause(SharedRules::value_set(&self.value_sets, join), after_rules)
     }
 }
 
@@ -1621,8 +1637,8 @@ impl Model {
                 .iter()
                 .filter(|&join| !shared_rules.is_some_and(|shared| shared.joins.contains(join)))
                 .map(|join| match shared_rules {
-                    Some(shared) => shared.to_join_clause(join),
-                    None => join.to_join_clause(None),
+                    Some(shared) => shared.to_join_clause(join, false),
+                    None => join.to_join_clause(None, false),
                 })
                 .join("")
         };
@@ -1882,7 +1898,9 @@ impl Model {
                     joins = shared
                         .joins
                         .iter()
-                        .map(|join| shared.to_join_clause(join))
+                        // The sets of values first, which then follow the rules alone.
+                        .sorted_by_key(|join| matches!(join, RuleJoin::Closure(_)))
+                        .map(|join| shared.to_join_clause(join, true))
                         .join(""),
                     where_clause = where_clause(&conditions),
                 )
