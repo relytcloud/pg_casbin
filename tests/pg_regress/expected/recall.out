@@ -160,7 +160,7 @@ DEBUG:  pgcasbin rewrote the query as:
                          SELECT
                            FROM enforce1_p_rules p
                              JOIN enforce1_obj_set USING (obj)
-                          WHERE 'project:t1:d1'::text <> ''::text AND p.eft = 'allow'::text
+                          WHERE p.eft = 'allow'::text
                         )
                  SELECT keys.r_obj
                    FROM keys
@@ -209,7 +209,7 @@ DEBUG:  pgcasbin rewrote the query as:
                                     p.eft,
                                     p.priority
                                    FROM enforce1_p_keys keys
-                                     JOIN enforce1_p_rules p ON 'project:t1:d1'::text <> ''::text
+                                     JOIN enforce1_p_rules p ON true
                                      JOIN enforce1_obj_set USING (obj)) matched
                           ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided_1
                   WHERE decided_1.allowed
@@ -261,7 +261,7 @@ DEBUG:  pgcasbin rewrote the query as:
                             p2.eft,
                             p2.priority
                            FROM enforce1_p_allowed keys
-                             JOIN enforce2_p2_rules p2 ON 'project:t1:d1'::text <> ''::text
+                             JOIN enforce2_p2_rules p2 ON true
                              JOIN enforce1_obj_set USING (obj)) matched
                   ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
           WHERE decided.allowed))
@@ -610,7 +610,7 @@ DEBUG:  pgcasbin rewrote the query as:
                  SELECT
                    FROM enforce1_p_rules p
                      JOIN enforce1_obj_set USING (obj)
-                  WHERE 'project:t1:d1'::text <> ''::text AND p.eft = 'allow'::text
+                  WHERE p.eft = 'allow'::text
                 )
          SELECT keys.r_obj
            FROM keys
@@ -659,7 +659,7 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.eft,
                             p.priority
                            FROM enforce1_p_keys keys
-                             JOIN enforce1_p_rules p ON 'project:t1:d1'::text <> ''::text
+                             JOIN enforce1_p_rules p ON true
                              JOIN enforce1_obj_set USING (obj)) matched
                   ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
           WHERE decided.allowed
@@ -711,7 +711,7 @@ DEBUG:  pgcasbin rewrote the query as:
                             p2.eft,
                             p2.priority
                            FROM enforce1_p_allowed keys
-                             JOIN enforce2_p2_rules p2 ON 'project:t1:d1'::text <> ''::text
+                             JOIN enforce2_p2_rules p2 ON true
                              JOIN enforce1_obj_set USING (obj)) matched
                   ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
           WHERE decided.allowed

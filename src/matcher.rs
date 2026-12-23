@@ -96,6 +96,18 @@ pub fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
+/// `left != right` written with the `!=` operator.
+fn inequality(e: &Expr) -> Option<(&Expr, &Expr)> {
+    match e {
+        Expr::FnCall(call, _)
+            if call.op_token.is_some() && call.name == "!=" && call.args.len() == 2 =>
+        {
+            Some((&call.args[0], &call.args[1]))
+        }
+        _ => None,
+    }
+}
+
 /// `keyMatch(key, pattern)`: its key and pattern.
 pub fn key_match_call(e: &Expr) -> Option<(&Expr, &Expr)> {
     match e {
@@ -853,6 +865,10 @@ impl Bound<'_> {
                 ]
             }
             _ if self.never_matches_empty_rule(e) => vec![],
+            // An inequality of values known to differ holds for every rule and key.
+            _ if inequality(e).is_some_and(|(left, right)| self.never_equal(left, right)) => {
+                vec![Arm::default()]
+            }
             _ => vec![self.to_arm(e)?],
         };
         Ok(arms.into_iter().unique().collect())
@@ -1532,6 +1548,7 @@ impl Model {
         let bound = Bound {
             keys,
             rules,
+            nonempty,
             ..self.bound(m)
         };
         let arms = bound.to_arms(&m.root)?;
