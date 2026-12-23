@@ -84,6 +84,9 @@ select i, case when i <= 100000 then 'd1' else 'd' || i % 10 + 2 end,
 from generate_series(1, 200000) i;
 create index large_chunk_dataset on large_chunk (dataset);
 create index large_chunk_dataset_key on large_chunk (dataset, key);
+-- Statistics from every row, whoever analyzes: a sample would differ from run to run.
+alter table large_chunk alter column id set statistics 1000;
+alter table pgcasbin.rule_large__p alter column id set statistics 1000;
 vacuum analyze large_chunk;
 analyze pgcasbin.rule_large__p, pgcasbin.rule_large__p2, pgcasbin.rule_large__g, pgcasbin.rule_large__g3;
 analyze pgcasbin._role_closure_large__g, pgcasbin._role_closure_large__g2, pgcasbin._role_closure_large__g3;
