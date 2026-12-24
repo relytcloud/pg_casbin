@@ -266,8 +266,8 @@ from (values ('top 20', ' order by s desc, id limit 20'), ('all', '')) s(shape, 
     s.tail) as search) q
 order by s.shape;
 
--- Both checks decide the folders of one copy of the search, which so runs twice. The best matches
--- are filtered by the folders allowed, under a test that there is one.
+-- The best matches are filtered by the folders the rules allow, under a test that there is one.
+-- A check with a rule that denies decides the folders of one copy of the search.
 set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item

@@ -465,18 +465,18 @@ select id from docs d where id in ('doc7', 'doc20000') and pgcasbin.enforce(arra
  doc20000
 (1 row)
 
--- A top-k in the order of an index filters its rows by the documents allowed among them, and
+-- A top-k in the order of an index filters its rows by the documents the rules allow, and
 -- stops at the limit.
 set client_min_messages = debug1;
 explain (costs off)
 select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
 order by id limit 10;
 DEBUG:  pgcasbin rewrote the query as:
- WITH keys(r_obj) AS NOT MATERIALIZED (
+ WITH enforce1_row_keys(r_obj) AS NOT MATERIALIZED (
          SELECT key_domain.r_obj
            FROM ( SELECT d_1.id COLLATE "C" AS r_obj
                    FROM docs d_1) key_domain
-        ), enforce1_p_rules(id, obj, eft, priority) AS NOT MATERIALIZED (
+        ), enforce1_p_rules(id, obj, eft, priority) AS MATERIALIZED (
          SELECT p.id,
             p.obj,
             p.eft,
@@ -484,24 +484,38 @@ DEBUG:  pgcasbin rewrote the query as:
            FROM pgcasbin.rule_ranked__p p
              JOIN pgcasbin._role_closure_ranked__g g_closure ON g_closure.member = 'frank'::text AND g_closure.role = p.sub
           WHERE 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
+        ), enforce1_p_allow_obj(r_obj) AS (
+         SELECT p.obj AS r_obj
+           FROM enforce1_p_rules p
+          WHERE p.eft = 'allow'::text
+        ), enforce1_p_allow_obj_prefix(prefix) AS (
+         SELECT "left"(p.obj, strpos(p.obj, '*'::text) - 1) AS r_obj
+           FROM enforce1_p_rules p
+          WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
         ), enforce1_p_keys(r_obj) AS (
-         WITH unnamed_key_rules AS MATERIALIZED (
-                 SELECT
-                   FROM enforce1_p_rules p
-                  WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
-                )
          SELECT keys.r_obj
-           FROM keys
+           FROM enforce1_row_keys keys
           WHERE (EXISTS ( SELECT
-                   FROM unnamed_key_rules))
-        UNION
-         SELECT keys.r_obj
-           FROM keys
-          WHERE ((keys.r_obj COLLATE "default") IN ( SELECT p.obj AS r_obj
                    FROM enforce1_p_rules p
-                  WHERE p.eft = 'allow'::text)) AND NOT (EXISTS ( SELECT
-                   FROM unnamed_key_rules))
-        ), enforce1_p_allowed(r_obj) AS MATERIALIZED (
+                  WHERE p.eft = 'deny'::text)) AND (EXISTS ( SELECT
+                   FROM enforce1_p_allow_obj_prefix))
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce1_row_keys keys
+          WHERE (EXISTS ( SELECT
+                   FROM enforce1_p_rules p
+                  WHERE p.eft = 'deny'::text)) AND ((keys.r_obj COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+                   FROM enforce1_p_allow_obj)) AND NOT (EXISTS ( SELECT
+                   FROM enforce1_p_allow_obj_prefix))
+        ), enforce1_p_deny_matched(r_obj) AS (
+         SELECT keys.r_obj
+           FROM enforce1_p_keys keys
+             JOIN enforce1_p_rules p ON (keys.r_obj COLLATE "default") = p.obj AND p.eft = 'deny'::text
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce1_p_keys keys
+             JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
+        ), enforce1_p_denied(r_obj) AS (
          SELECT decided.r_obj
            FROM ( SELECT DISTINCT ON (matched.r_obj) matched.r_obj,
                     matched.eft = 'allow'::text AS allowed
@@ -509,104 +523,128 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.id,
                             p.eft,
                             p.priority
-                           FROM enforce1_p_keys keys
+                           FROM enforce1_p_deny_matched keys
                              JOIN enforce1_p_rules p ON (keys.r_obj COLLATE "default") = p.obj
                         UNION ALL
                          SELECT keys.r_obj,
                             p.id,
                             p.eft,
                             p.priority
-                           FROM enforce1_p_keys keys
+                           FROM enforce1_p_deny_matched keys
                              JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1))) matched
                   ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
-          WHERE decided.allowed
+          WHERE NOT decided.allowed
         )
  SELECT id
    FROM docs d
-  WHERE (EXISTS ( SELECT
-           FROM enforce1_p_allowed)) AND COALESCE(((id COLLATE "default") IN ( SELECT enforce1_p_allowed.r_obj
-           FROM enforce1_p_allowed)), false)
+  WHERE COALESCE(id IS NOT NULL AND (((id COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+           FROM enforce1_p_allow_obj)) OR ((id COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+           FROM enforce1_p_allow_obj_prefix))))) AND NOT ((id COLLATE "C") IN ( SELECT enforce1_p_denied.r_obj
+           FROM enforce1_p_denied)), false) AND (EXISTS ( SELECT
+           FROM enforce1_p_rules p
+          WHERE p.eft = 'allow'::text)) AND (EXISTS ( SELECT
+           FROM docs d_1
+          WHERE COALESCE(d_1.id IS NOT NULL AND (((d_1.id COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+                   FROM enforce1_p_allow_obj)) OR ((d_1.id COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+                   FROM enforce1_p_allow_obj_prefix))))) AND NOT ((d_1.id COLLATE "C") IN ( SELECT enforce1_p_denied.r_obj
+                   FROM enforce1_p_denied)), false)))
   ORDER BY id
  LIMIT 10
-                                                                   QUERY PLAN                                                                    
--------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                QUERY PLAN                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
+   CTE enforce1_p_rules
+     ->  Nested Loop
+           Join Filter: (g_closure.role = p.sub)
+           ->  Seq Scan on _role_closure_ranked__g g_closure
+                 Filter: (member = 'frank'::text)
+           ->  Seq Scan on rule_ranked__p p
+                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
+   CTE enforce1_p_allow_obj
+     ->  CTE Scan on enforce1_p_rules p_1
+           Filter: (eft = 'allow'::text)
+   CTE enforce1_p_allow_obj_prefix
+     ->  CTE Scan on enforce1_p_rules p_2
+           Filter: ((eft = 'allow'::text) AND (strpos(obj, '*'::text) > 0))
    CTE enforce1_p_keys
-     ->  HashAggregate
-           Group Key: ((d_1.id)::text)
-           CTE unnamed_key_rules
-             ->  Nested Loop
-                   Join Filter: (g_closure.role = p.sub)
-                   ->  Bitmap Heap Scan on rule_ranked__p p
-                         Recheck Cond: (('read'::text = act) AND (strpos(obj, '*'::text) > 0))
-                         Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
-                         ->  Bitmap Index Scan on rule_ranked__p_casbin4
-                               Index Cond: (act = 'read'::text)
-                   ->  Seq Scan on _role_closure_ranked__g g_closure
-                         Filter: (member = 'frank'::text)
-           ->  Append
-                 ->  Result
-                       One-Time Filter: (InitPlan 2).col1
-                       InitPlan 2
-                         ->  CTE Scan on unnamed_key_rules
-                       ->  Seq Scan on docs d_1
-                 ->  Result
-                       One-Time Filter: (NOT (InitPlan 3).col1)
-                       InitPlan 3
-                         ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1
-                       ->  Nested Loop
-                             ->  HashAggregate
-                                   Group Key: p_1.obj
-                                   ->  Nested Loop
-                                         Join Filter: (g_closure_1.role = p_1.sub)
-                                         ->  Seq Scan on rule_ranked__p p_1
-                                               Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (eft = 'allow'::text))
-                                         ->  Seq Scan on _role_closure_ranked__g g_closure_1
-                                               Filter: (member = 'frank'::text)
-                             ->  Index Only Scan using docs_pkey on docs d_2
-                                   Index Cond: (id = p_1.obj)
-   CTE enforce1_p_allowed
+     ->  Append
+           ->  Result
+                 One-Time Filter: ((InitPlan 4).col1 AND (InitPlan 5).col1)
+                 InitPlan 4
+                   ->  CTE Scan on enforce1_p_rules p_3
+                         Filter: (eft = 'deny'::text)
+                 InitPlan 5
+                   ->  CTE Scan on enforce1_p_allow_obj_prefix
+                 ->  Seq Scan on docs d_1
+           ->  Result
+                 One-Time Filter: ((InitPlan 6).col1 AND (NOT (InitPlan 7).col1))
+                 InitPlan 6
+                   ->  CTE Scan on enforce1_p_rules p_4
+                         Filter: (eft = 'deny'::text)
+                 InitPlan 7
+                   ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_1
+                 ->  Nested Loop
+                       ->  HashAggregate
+                             Group Key: enforce1_p_allow_obj.r_obj
+                             ->  CTE Scan on enforce1_p_allow_obj
+                       ->  Index Only Scan using docs_pkey on docs d_2
+                             Index Cond: (id = enforce1_p_allow_obj.r_obj)
+   CTE enforce1_p_deny_matched
+     ->  Append
+           ->  Hash Join
+                 Hash Cond: ((keys.r_obj)::text = p_5.obj)
+                 ->  CTE Scan on enforce1_p_keys keys
+                 ->  Hash
+                       ->  CTE Scan on enforce1_p_rules p_5
+                             Filter: (eft = 'deny'::text)
+           ->  Nested Loop
+                 Join Filter: starts_with(keys_1.r_obj, "left"(p_6.obj, (strpos(p_6.obj, '*'::text) - 1)))
+                 ->  CTE Scan on enforce1_p_rules p_6
+                       Filter: ((eft = 'deny'::text) AND (strpos(obj, '*'::text) > 0))
+                 ->  CTE Scan on enforce1_p_keys keys_1
+   CTE enforce1_p_denied
      ->  Subquery Scan on decided
-           Filter: decided.allowed
+           Filter: (NOT decided.allowed)
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_1".priority, ''::text))::integer), "*SELECT* 1_1".id
+                       Sort Key: "*SELECT* 1_2".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_2".priority, ''::text))::integer), "*SELECT* 1_2".id
                        ->  Result
                              ->  Append
-                                   ->  Subquery Scan on "*SELECT* 1_1"
+                                   ->  Subquery Scan on "*SELECT* 1_2"
                                          ->  Hash Join
-                                               Hash Cond: ((keys.r_obj)::text = p_2.obj)
-                                               ->  CTE Scan on enforce1_p_keys keys
+                                               Hash Cond: ((keys_2.r_obj)::text = p_7.obj)
+                                               ->  CTE Scan on enforce1_p_deny_matched keys_2
                                                ->  Hash
-                                                     ->  Nested Loop
-                                                           Join Filter: (g_closure_2.role = p_2.sub)
-                                                           ->  Seq Scan on _role_closure_ranked__g g_closure_2
-                                                                 Filter: (member = 'frank'::text)
-                                                           ->  Seq Scan on rule_ranked__p p_2
-                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
-                                   ->  Subquery Scan on "*SELECT* 2_1"
+                                                     ->  CTE Scan on enforce1_p_rules p_7
+                                   ->  Subquery Scan on "*SELECT* 2"
                                          ->  Nested Loop
-                                               Join Filter: starts_with(keys_1.r_obj, "left"(p_3.obj, (strpos(p_3.obj, '*'::text) - 1)))
-                                               ->  CTE Scan on enforce1_p_keys keys_1
-                                               ->  Materialize
-                                                     ->  Nested Loop
-                                                           Join Filter: (g_closure_3.role = p_3.sub)
-                                                           ->  Seq Scan on _role_closure_ranked__g g_closure_3
-                                                                 Filter: (member = 'frank'::text)
-                                                           ->  Bitmap Heap Scan on rule_ranked__p p_3
-                                                                 Recheck Cond: (('read'::text = act) AND (strpos(obj, '*'::text) > 0))
-                                                                 Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                 ->  Bitmap Index Scan on rule_ranked__p_casbin4
-                                                                       Index Cond: (act = 'read'::text)
-   InitPlan 6
-     ->  CTE Scan on enforce1_p_allowed
+                                               Join Filter: starts_with(keys_3.r_obj, "left"(p_8.obj, (strpos(p_8.obj, '*'::text) - 1)))
+                                               ->  CTE Scan on enforce1_p_rules p_8
+                                                     Filter: (strpos(obj, '*'::text) > 0)
+                                               ->  CTE Scan on enforce1_p_deny_matched keys_3
+   InitPlan 12
+     ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_2
+   InitPlan 14
+     ->  CTE Scan on enforce1_p_rules p_9
+           Filter: (eft = 'allow'::text)
+   InitPlan 18
+     ->  Seq Scan on docs d_3
+           Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 15).col1)) OR ((id)::text ^@ ANY ((InitPlan 16).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 17).col1)))), false)
+           InitPlan 16
+             ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_3
+           SubPlan 15
+             ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_2
+           SubPlan 17
+             ->  CTE Scan on enforce1_p_denied enforce1_p_denied_1
    ->  Result
-         One-Time Filter: (InitPlan 6).col1
+         One-Time Filter: ((InitPlan 14).col1 AND (InitPlan 18).col1)
          ->  Index Only Scan using docs_pkey on docs d
-               Filter: COALESCE((ANY (id = (hashed SubPlan 7).col1)), false)
-               SubPlan 7
-                 ->  CTE Scan on enforce1_p_allowed enforce1_p_allowed_1
-(76 rows)
+               Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 11).col1)) OR ((id)::text ^@ ANY ((InitPlan 12).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 13).col1)))), false)
+               SubPlan 11
+                 ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_1
+               SubPlan 13
+                 ->  CTE Scan on enforce1_p_denied
+(92 rows)
 
 reset client_min_messages;
 select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')

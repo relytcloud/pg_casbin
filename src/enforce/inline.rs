@@ -4,7 +4,7 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::matcher::{AllowedQuery, Check, FieldSet};
+use crate::matcher::{AllowedQuery, Check, FieldSet, RowFilter};
 use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
@@ -245,6 +245,10 @@ pub(super) enum Site {
 /// ```sql
 /// FROM .., (<allowed query>) allowed WHERE key = allowed.key
 /// ```
+///
+/// With `rule_filters`, the call is one of `row_filtered_calls`, and filters the rows by what
+/// the rules match (see `filter_rows_by_rules`).
+#[expect(clippy::too_many_arguments)]
 pub(super) unsafe fn check(
     call: *mut pg_sys::FuncExpr,
     query: *mut pg_sys::Query,
@@ -252,6 +256,7 @@ pub(super) unsafe fn check(
     filters_rows: bool,
     enclosing_reads: usize,
     allowed_from_items: Option<&mut Vec<*mut pg_sys::RangeTblEntry>>,
+    rule_filters: Option<&mut RuleFilters>,
     ordinal: usize,
 ) -> Option<*mut pg_sys::Node> {
     // A call reading no column decides once per statement, which the function does with the plan
@@ -289,36 +294,8 @@ pub(super) unsafe fn check(
     if !reads_only(query) {
         return None;
     }
-    let fields_of_levels = |levels: usize| -> FieldSet {
-        fields
-            .iter()
-            .positions(|&field| {
-                (0..=levels).any(|level| pg_sys::contain_vars_of_level(field, level as c_int))
-            })
-            .collect()
-    };
-    // Keys read from the rules need not be the query's own: those of the enclosing queries
-    // join them too, where a key domain holds the query's rows only.
-    let row_keys = fields_of_levels(0);
-    let nonempty = fields
-        .iter()
-        .positions(|&field| text_const(field).is_some_and(|text| !text.is_empty()))
-        .collect();
-    let (keys, allowed_query) = [fields_of_levels(enclosing_reads), row_keys]
-        .into_iter()
-        .filter(|keys| !keys.is_empty())
-        .map(|keys| {
-            let check = Check {
-                keys,
-                nonempty,
-                ordinal,
-            };
-            (keys, model.allowed_query(enforce_context, check))
-        })
-        .find_or_last(|(_, allowed_query)| !allowed_query.reads_keys)?;
-    if allowed_query.reads_keys && keys != row_keys {
-        return None;
-    }
+    let (keys, allowed_query) =
+        keyed_allowed_query(&model, enforce_context, &fields, enclosing_reads, ordinal)?;
     let key_fields = keys.iter().map(|i| fields[i]).collect_vec();
     let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
     let reads_enclosing = |&field: &*mut pg_sys::Node| {
@@ -327,7 +304,21 @@ pub(super) unsafe fn check(
     let selects_denied = allowed_query.selects_denied;
     let key_name = |i: usize| model.key_name(allowed_query.r, i);
     let key_column = |i: usize| key_name(i).quote_ident();
-    let allowed: *mut pg_sys::Node = if allowed_query.reads_keys {
+    let mut rule_filters = rule_filters.zip(allowed_query.row_filter.as_ref());
+    let allowed: *mut pg_sys::Node = if let Some((rule_filters, row_filter)) = &mut rule_filters {
+        let key_domain = match row_filter.row_keys_cte_name {
+            Some(_) => Some(key_domain(query, &key_fields, site, enclosing_reads)?),
+            None => None,
+        };
+        filter_rows_by_rules(
+            row_filter,
+            key_name,
+            key_domain,
+            keys,
+            &fields,
+            rule_filters,
+        )
+    } else if allowed_query.reads_keys {
         allowed_among_key_domain(
             &allowed_query,
             key_name,
@@ -439,7 +430,9 @@ pub(super) unsafe fn check(
     let not_null = fields
         .iter()
         .enumerate()
-        .filter(|&(i, _)| selects_denied || !(filters_rows && keys.contains(i)))
+        .filter(|&(i, _)| {
+            selects_denied || rule_filters.is_some() || !(filters_rows && keys.contains(i))
+        })
         .map(|(_, &e)| e)
         .filter(|&e| !is_node(e, NodeTag::T_Const) || (*e.cast::<pg_sys::Const>()).constisnull)
         .map(|e| {
@@ -450,12 +443,314 @@ pub(super) unsafe fn check(
             test.into_pg().cast()
         });
     let check = make_and(not_null.chain([allowed]));
-    // The rows are filtered by the tests and the keys denied as one qual.
-    Some(if selects_denied {
-        false_if_null(check)
-    } else {
-        check
+    // The rows are filtered by the tests and the keys denied, or what the rules match, as one
+    // qual.
+    Some(match rule_filters {
+        Some((rule_filters, _)) => {
+            let check = false_if_null(check);
+            rule_filters.filters.push(check);
+            check
+        }
+        None if selects_denied => false_if_null(check),
+        None => check,
     })
+}
+
+/// What the checks that filter the rows of one query by what the rules match add to it.
+#[derive(Default)]
+pub(super) struct RuleFilters {
+    /// The checks.
+    filters: Vec<*mut pg_sys::Node>,
+    /// The CTEs they read.
+    ctes: Vec<*mut pg_sys::CommonTableExpr>,
+    /// A test per check that some rule allows.
+    any_rule_allows: Vec<*mut pg_sys::Node>,
+}
+
+/// The key of a call with request `fields`, and the allowed query of its check at place
+/// `ordinal`: the fields that read columns of the query or of its `enclosing_reads` nearest
+/// enclosing queries where the rules give such keys, and else those that read its own. None
+/// where neither does.
+unsafe fn keyed_allowed_query(
+    model: &Model,
+    enforce_context: Context,
+    fields: &[*mut pg_sys::Node],
+    enclosing_reads: usize,
+    ordinal: usize,
+) -> Option<(FieldSet, AllowedQuery)> {
+    let fields_of_levels = |levels: usize| -> FieldSet {
+        fields
+            .iter()
+            .positions(|&field| {
+                (0..=levels).any(|level| pg_sys::contain_vars_of_level(field, level as c_int))
+            })
+            .collect()
+    };
+    // Keys read from the rules need not be the query's own: those of the enclosing queries
+    // join them too, where a key domain holds the query's rows only.
+    let row_keys = fields_of_levels(0);
+    let nonempty = fields
+        .iter()
+        .positions(|&field| text_const(field).is_some_and(|text| !text.is_empty()))
+        .collect();
+    [fields_of_levels(enclosing_reads), row_keys]
+        .into_iter()
+        .filter(|keys| !keys.is_empty())
+        .map(|keys| {
+            let check = Check {
+                keys,
+                nonempty,
+                ordinal,
+            };
+            (keys, model.allowed_query(enforce_context, check))
+        })
+        .find_or_last(|(_, allowed_query)| !allowed_query.reads_keys)
+        .filter(|(keys, allowed_query)| !allowed_query.reads_keys || *keys == row_keys)
+}
+
+/// The calls among `where_calls`, the calls that are conjuncts of the WHERE of `query`, that
+/// filter its rows by what the rules match: all that read columns, where `query` is a top-k that
+/// a scan may return in order and each has such a filter. One deciding the keys of a key domain
+/// would have that of every row to decide before the first row is returned.
+pub(super) unsafe fn row_filtered_calls(
+    query: *mut pg_sys::Query,
+    where_calls: &[*mut pg_sys::Node],
+    enclosing_reads: usize,
+) -> Vec<*mut pg_sys::Node> {
+    let calls = where_calls
+        .iter()
+        .copied()
+        .filter(|&call| reads_column(call))
+        .collect_vec();
+    let has_row_filter = |&call: &*mut pg_sys::Node| {
+        let Ok(Inlinable {
+            model,
+            enforce_context,
+            fields,
+        }) = inlinable(call.cast())
+        else {
+            return false;
+        };
+        // Its CTEs are those of `query`, read once for all rows of an enclosing query.
+        let mut depth = 1u32;
+        !fields
+            .iter()
+            .any(|&field| reads_enclosing_query(field, (&raw mut depth).cast()))
+            && keyed_allowed_query(&model, enforce_context, &fields, enclosing_reads, 0)
+                .is_some_and(|(_, allowed_query)| {
+                    allowed_query.reads_keys && allowed_query.row_filter.is_some()
+                })
+    };
+    let names_enforce_cte = PgList::<pg_sys::CommonTableExpr>::from_pg((*query).cteList)
+        .iter_ptr()
+        .any(|cte| {
+            CStr::from_ptr((*cte).ctename)
+                .to_bytes()
+                .starts_with(b"enforce")
+        });
+    if calls.is_empty()
+        || names_enforce_cte
+        || !is_top_k(query)
+        || !may_scan_in_order(query)
+        || !calls.iter().all(has_row_filter)
+    {
+        return vec![];
+    }
+    calls
+}
+
+/// For the `keys` among request `fields`, the condition of `row_filter` on them, whose CTEs
+/// are pushed to `rule_filters` for the query of the call to hold:
+///
+/// ```sql
+/// WITH enforce<n>_row_keys AS NOT MATERIALIZED (SELECT key FROM <key_domain>),
+///      <the rules of the check, the lists of what they match, the keys denied>
+/// .. WHERE (key IN (SELECT key FROM <list>) OR key ^@ ANY (ARRAY(SELECT prefix FROM <list>)))
+///      AND NOT (key IN (SELECT key FROM <the keys denied>))
+/// ```
+///
+/// The lists are read from the rules and hashed once, so the rows may come in any order and
+/// stop at any, each probing them. `key_domain` gives the key of each row where the CTEs read
+/// them.
+unsafe fn filter_rows_by_rules(
+    row_filter: &RowFilter,
+    key_name: impl Fn(usize) -> String,
+    key_domain: Option<*mut pg_sys::Query>,
+    keys: FieldSet,
+    fields: &[*mut pg_sys::Node],
+    rule_filters: &mut RuleFilters,
+) -> *mut pg_sys::Node {
+    let key_list = |key: &dyn Fn(usize) -> String| keys.iter().map(key).join(", ");
+    let row_keys_cte = row_filter.row_keys_cte_name.as_ref().map(|name| {
+        format!(
+            ", {name}({key_columns}) as not materialized \
+             (select {key_columns} from (select {placeholders}) key_domain)",
+            key_columns = key_list(&|i| key_name(i).quote_ident()),
+            placeholders = key_list(&|i| format!(
+                "null::text collate \"C\" as {key}",
+                key = key_name(i).quote_ident()
+            )),
+        )
+    });
+    let filter_query = format!(
+        "with {ctes} select {condition}, {any_rule_allows}",
+        ctes = [
+            row_keys_cte.as_deref().unwrap_or_default(),
+            &row_filter.ctes
+        ]
+        .concat()
+        .trim_start_matches(", "),
+        condition = row_filter.condition,
+        any_rule_allows = row_filter.any_rule_allows,
+    );
+    let types = vec![pg_sys::TEXTOID; fields.len()];
+    let filter_query = parse_query(&filter_query, &types);
+    for (n, cte) in PgList::<pg_sys::CommonTableExpr>::from_pg((*filter_query).cteList)
+        .iter_ptr()
+        .enumerate()
+    {
+        (*cte).ctequery = inline_node((*cte).ctequery, fields);
+        if let Some(key_domain) = key_domain.filter(|_| n == 0) {
+            // The key domain is a subquery of a CTE of the query.
+            pg_sys::IncrementVarSublevelsUp(key_domain.cast(), 2, 1);
+            for (entry, i) in PgList::<pg_sys::TargetEntry>::from_pg((*key_domain).targetList)
+                .iter_ptr()
+                .zip(keys.iter())
+            {
+                let name = CString::new(key_name(i)).expect("no NUL in a name");
+                (*entry).resname = pg_sys::pstrdup(name.as_ptr());
+            }
+            (*key_domain_from_item(cte)).subquery = key_domain;
+        }
+        rule_filters.ctes.push(cte);
+    }
+    let (condition, any_rule_allows) =
+        PgList::<pg_sys::TargetEntry>::from_pg((*filter_query).targetList)
+            .iter_ptr()
+            .map(|entry| inline_node((*entry).expr.cast(), fields))
+            .collect_tuple()
+            .expect("the condition and the test");
+    rule_filters.any_rule_allows.push(any_rule_allows);
+    condition
+}
+
+/// Adds to `query`, a top-k, what the checks that filter its rows by what the rules match
+/// read, `rule_filters`: their CTEs, and
+///
+/// ```sql
+/// AND <some rule allows, per check>
+/// AND EXISTS (SELECT FROM <the rows of the query> WHERE <the checks>)
+/// ```
+///
+/// Where the checks pass no row, a scan in the order of the top-k would read every row to
+/// return none. The planner evaluates these tests before it: the last reads the rows in the
+/// cheapest order and stops at the first that passes. `as_written` is `query` before any call
+/// was replaced.
+pub(super) unsafe fn add_rule_filters(
+    query: *mut pg_sys::Query,
+    as_written: *mut pg_sys::Query,
+    rule_filters: RuleFilters,
+    enclosing_reads: usize,
+) {
+    if rule_filters.filters.is_empty() {
+        return;
+    }
+    // A CTE that an earlier one equals is that one: checks of one key read the same keys.
+    let mut ctes: Vec<*mut pg_sys::CommonTableExpr> = vec![];
+    let mut renamed: Vec<(*mut c_char, *mut pg_sys::CommonTableExpr)> = vec![];
+    let rename = |node: *mut pg_sys::Node,
+                  renamed: &[(*mut c_char, *mut pg_sys::CommonTableExpr)]| {
+        let mut references = CteReferences {
+            levels_up: 1,
+            visit: &mut |reference: *mut pg_sys::RangeTblEntry| {
+                let name = CStr::from_ptr((*reference).ctename);
+                if let Some(&(_, equal)) = renamed
+                    .iter()
+                    .find(|&&(from, _)| CStr::from_ptr(from) == name)
+                {
+                    (*reference).ctename = pg_sys::pstrdup((*equal).ctename);
+                    if (*reference).alias.is_null() {
+                        (*(*reference).eref).aliasname = pg_sys::pstrdup((*equal).ctename);
+                    }
+                    (*equal).cterefcount += 1;
+                }
+            },
+        };
+        visit_cte_references(node, (&raw mut references).cast());
+    };
+    for cte in rule_filters.ctes {
+        rename((*cte).ctequery, &renamed);
+        let equal = ctes.iter().copied().find(|&listed| {
+            (*listed).ctematerialized == (*cte).ctematerialized
+                && pg_sys::equal((*listed).ctequery.cast(), (*cte).ctequery.cast())
+        });
+        match equal {
+            Some(listed) => renamed.push(((*cte).ctename, listed)),
+            None => ctes.push(cte),
+        }
+    }
+    for &test in rule_filters
+        .filters
+        .iter()
+        .chain(&rule_filters.any_rule_allows)
+    {
+        rename(test, &renamed);
+    }
+    let any_row_passes = any_row_passes(as_written, &rule_filters.filters, &ctes, enclosing_reads);
+    for cte in ctes {
+        (*query).cteList = pg_sys::lappend((*query).cteList, cte.cast());
+    }
+    let quals = &raw mut (*(*query).jointree).quals;
+    *quals = make_and(
+        conjuncts(*quals, &[])
+            .into_iter()
+            .chain(rule_filters.any_rule_allows)
+            .chain(any_row_passes),
+    );
+}
+
+/// `EXISTS (SELECT FROM <the rows of the query> WHERE <filters>)`, for the query `as_written`,
+/// whose `ctes` the filters read. None if no query can tell its rows.
+unsafe fn any_row_passes(
+    as_written: *mut pg_sys::Query,
+    filters: &[*mut pg_sys::Node],
+    ctes: &[*mut pg_sys::CommonTableExpr],
+    enclosing_reads: usize,
+) -> Option<*mut pg_sys::Node> {
+    let rows = key_domain(as_written, &[], Site::JoinedRows, enclosing_reads)?;
+    pg_sys::IncrementVarSublevelsUp(rows.cast(), 1, 1);
+    let filters = filters.iter().map(|&filter| {
+        let filter = pg_sys::copyObjectImpl(filter.cast()).cast::<pg_sys::Node>();
+        // The CTEs of the query are one more query up.
+        let mut references = CteReferences {
+            levels_up: 1,
+            visit: &mut |reference: *mut pg_sys::RangeTblEntry| {
+                (*reference).ctelevelsup += 1;
+                let name = CStr::from_ptr((*reference).ctename);
+                for &cte in ctes {
+                    if CStr::from_ptr((*cte).ctename) == name {
+                        (*cte).cterefcount += 1;
+                    }
+                }
+            },
+        };
+        visit_cte_references(filter, (&raw mut references).cast());
+        filter
+    });
+    let quals = &raw mut (*(*rows).jointree).quals;
+    *quals = make_and(
+        conjuncts(*quals, &[])
+            .into_iter()
+            .filter(|qual| !qual.is_null())
+            .chain(filters)
+            .collect_vec(),
+    );
+    (*rows).hasSubLinks = true;
+    let mut any_row = PgBox::<pg_sys::SubLink>::alloc_node(NodeTag::T_SubLink);
+    any_row.subLinkType = pg_sys::SubLinkType::EXISTS_SUBLINK;
+    any_row.subselect = rows.cast();
+    any_row.location = -1;
+    Some(any_row.into_pg().cast())
 }
 
 /// `COALESCE(qual, false)`: no part of it is a qual of its own to a scan that takes quals.

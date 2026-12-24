@@ -139,7 +139,7 @@ select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'],
 select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked' || '');
 -- A query that looks documents up by key decides those alone.
 select id from docs d where id in ('doc7', 'doc20000') and pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked');
--- A top-k in the order of an index filters its rows by the documents allowed among them, and
+-- A top-k in the order of an index filters its rows by the documents the rules allow, and
 -- stops at the limit.
 set client_min_messages = debug1;
 explain (costs off)

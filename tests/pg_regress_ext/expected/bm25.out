@@ -753,9 +753,6 @@ from ranked_searches order by sub, shape;
 WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
 WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
 WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
   sub   | shape  | results | scores_intact | as_per_row | scans_are_own 
 --------+--------+---------+---------------+------------+---------------
  nobody | all    |       0 | t             | t          | t
@@ -800,7 +797,6 @@ from (values ('key expression', 'array[''owner'', ''folder:'' || (item.folder + 
      order by s desc, id limit 20', c.request) as search) q
 order by q.shape;
 WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
        shape        | results | scores_intact | as_per_row | scans_are_own 
 --------------------+---------+---------------+------------+---------------
  constant request   |      20 | t             | t          | t
@@ -842,8 +838,8 @@ order by s.shape;
  top 20 |      20 | t             | t          | t
 (2 rows)
 
--- Both checks decide the folders of one copy of the search, which so runs twice. The best matches
--- are filtered by the folders allowed, under a test that there is one.
+-- The best matches are filtered by the folders the rules allow, under a test that there is one.
+-- A check with a rule that denies decides the folders of one copy of the search.
 set client_min_messages = debug1;
 explain (analyze, costs off, timing off, summary off)
 select id from item
@@ -852,12 +848,12 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array['some', 'folder:' || item.fold
 order by pdb.score(id) desc, id
 limit 10;
 DEBUG:  pgcasbin rewrote the query as:
- WITH keys(r_obj) AS NOT MATERIALIZED (
+ WITH enforce1_row_keys(r_obj) AS NOT MATERIALIZED (
          SELECT key_domain.r_obj
            FROM ( SELECT ('folder:'::text || item_1.folder) COLLATE "C" AS r_obj
                    FROM item item_1
                   WHERE item_1.body ||| 'w7 w8'::text) key_domain
-        ), enforce1_p_rules(id, obj, eft, priority) AS NOT MATERIALIZED (
+        ), enforce1_p_rules(id, obj, eft, priority) AS MATERIALIZED (
          SELECT p.id,
             p.obj,
             p.eft,
@@ -865,24 +861,38 @@ DEBUG:  pgcasbin rewrote the query as:
            FROM pgcasbin.rule_ranked__p p
              JOIN pgcasbin._role_closure_ranked__g g_closure ON g_closure.member = 'some'::text AND g_closure.role = p.sub
           WHERE 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
+        ), enforce1_p_allow_obj(r_obj) AS (
+         SELECT p.obj AS r_obj
+           FROM enforce1_p_rules p
+          WHERE p.eft = 'allow'::text
+        ), enforce1_p_allow_obj_prefix(prefix) AS (
+         SELECT "left"(p.obj, strpos(p.obj, '*'::text) - 1) AS r_obj
+           FROM enforce1_p_rules p
+          WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
         ), enforce1_p_keys(r_obj) AS (
-         WITH unnamed_key_rules AS MATERIALIZED (
-                 SELECT
-                   FROM enforce1_p_rules p
-                  WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
-                )
          SELECT keys.r_obj
-           FROM keys
+           FROM enforce1_row_keys keys
           WHERE (EXISTS ( SELECT
-                   FROM unnamed_key_rules))
-        UNION
-         SELECT keys.r_obj
-           FROM keys
-          WHERE ((keys.r_obj COLLATE "default") IN ( SELECT p.obj AS r_obj
                    FROM enforce1_p_rules p
-                  WHERE p.eft = 'allow'::text)) AND NOT (EXISTS ( SELECT
-                   FROM unnamed_key_rules))
-        ), enforce1_p_allowed(r_obj) AS (
+                  WHERE p.eft = 'deny'::text)) AND (EXISTS ( SELECT
+                   FROM enforce1_p_allow_obj_prefix))
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce1_row_keys keys
+          WHERE (EXISTS ( SELECT
+                   FROM enforce1_p_rules p
+                  WHERE p.eft = 'deny'::text)) AND ((keys.r_obj COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+                   FROM enforce1_p_allow_obj)) AND NOT (EXISTS ( SELECT
+                   FROM enforce1_p_allow_obj_prefix))
+        ), enforce1_p_deny_matched(r_obj) AS (
+         SELECT keys.r_obj
+           FROM enforce1_p_keys keys
+             JOIN enforce1_p_rules p ON (keys.r_obj COLLATE "default") = p.obj AND p.eft = 'deny'::text
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce1_p_keys keys
+             JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1)) AND p.eft = 'deny'::text
+        ), enforce1_p_denied(r_obj) AS (
          SELECT decided.r_obj
            FROM ( SELECT DISTINCT ON (matched.r_obj) matched.r_obj,
                     matched.eft = 'allow'::text AS allowed
@@ -890,17 +900,17 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.id,
                             p.eft,
                             p.priority
-                           FROM enforce1_p_keys keys
+                           FROM enforce1_p_deny_matched keys
                              JOIN enforce1_p_rules p ON (keys.r_obj COLLATE "default") = p.obj
                         UNION ALL
                          SELECT keys.r_obj,
                             p.id,
                             p.eft,
                             p.priority
-                           FROM enforce1_p_keys keys
+                           FROM enforce1_p_deny_matched keys
                              JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1))) matched
                   ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
-          WHERE decided.allowed
+          WHERE NOT decided.allowed
         ), enforce2_sub_set(sub) AS MATERIALIZED (
          SELECT g_closure.role
            FROM pgcasbin._role_closure_ranked__g g_closure
@@ -909,7 +919,7 @@ DEBUG:  pgcasbin rewrote the query as:
          SELECT '*'::text
         UNION
          SELECT 'some'::text
-        ), enforce2_p2_rules(id, obj, eft, priority) AS NOT MATERIALIZED (
+        ), enforce2_p2_rules(id, obj, eft, priority) AS MATERIALIZED (
          SELECT p2.id,
             p2.obj,
             p2.eft,
@@ -917,7 +927,48 @@ DEBUG:  pgcasbin rewrote the query as:
            FROM pgcasbin.rule_ranked__p2 p2
              JOIN enforce2_sub_set USING (sub)
           WHERE 'read'::text = p2.act AND (p2.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
-        ), enforce2_p2_allowed(r_obj) AS MATERIALIZED (
+        ), enforce2_p2_allow_obj(r_obj) AS (
+         SELECT p2.obj AS r_obj
+           FROM enforce2_p2_rules p2
+          WHERE p2.eft = 'allow'::text
+        UNION ALL
+         SELECT g2_closure.member AS r_obj
+           FROM enforce2_p2_rules p2
+             JOIN pgcasbin._role_closure_ranked__g2 g2_closure ON g2_closure.role = p2.obj
+          WHERE p2.eft = 'allow'::text
+        ), enforce2_p2_allow_obj_prefix(prefix) AS (
+         SELECT "left"(p2.obj, strpos(p2.obj, '*'::text) - 1) AS r_obj
+           FROM enforce2_p2_rules p2
+          WHERE strpos(p2.obj, '*'::text) > 0 AND p2.eft = 'allow'::text
+        ), enforce2_p2_keys(r_obj) AS (
+         SELECT keys.r_obj
+           FROM enforce1_row_keys keys
+          WHERE (EXISTS ( SELECT
+                   FROM enforce2_p2_rules p2
+                  WHERE p2.eft = 'deny'::text)) AND (EXISTS ( SELECT
+                   FROM enforce2_p2_allow_obj_prefix))
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce1_row_keys keys
+          WHERE (EXISTS ( SELECT
+                   FROM enforce2_p2_rules p2
+                  WHERE p2.eft = 'deny'::text)) AND ((keys.r_obj COLLATE "default") IN ( SELECT enforce2_p2_allow_obj.r_obj
+                   FROM enforce2_p2_allow_obj)) AND NOT (EXISTS ( SELECT
+                   FROM enforce2_p2_allow_obj_prefix))
+        ), enforce2_p2_deny_matched(r_obj) AS (
+         SELECT keys.r_obj
+           FROM enforce2_p2_keys keys
+             JOIN enforce2_p2_rules p2 ON (keys.r_obj COLLATE "default") = p2.obj AND p2.eft = 'deny'::text
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce2_p2_keys keys
+             JOIN enforce2_p2_rules p2 ON strpos(p2.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p2.obj, strpos(p2.obj, '*'::text) - 1)) AND p2.eft = 'deny'::text
+        UNION ALL
+         SELECT keys.r_obj
+           FROM enforce2_p2_keys keys
+             JOIN pgcasbin._role_closure_ranked__g2 g2_closure ON g2_closure.member = (keys.r_obj COLLATE "default")
+             JOIN enforce2_p2_rules p2 ON g2_closure.role = p2.obj AND p2.eft = 'deny'::text
+        ), enforce2_p2_denied(r_obj) AS (
          SELECT decided.r_obj
            FROM ( SELECT DISTINCT ON (matched.r_obj) matched.r_obj,
                     matched.eft = 'allow'::text AS allowed
@@ -925,59 +976,101 @@ DEBUG:  pgcasbin rewrote the query as:
                             p2.id,
                             p2.eft,
                             p2.priority
-                           FROM enforce1_p_allowed keys
+                           FROM enforce2_p2_deny_matched keys
                              JOIN enforce2_p2_rules p2 ON (keys.r_obj COLLATE "default") = p2.obj
                         UNION ALL
                          SELECT keys.r_obj,
                             p2.id,
                             p2.eft,
                             p2.priority
-                           FROM enforce1_p_allowed keys
+                           FROM enforce2_p2_deny_matched keys
                              JOIN enforce2_p2_rules p2 ON strpos(p2.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p2.obj, strpos(p2.obj, '*'::text) - 1))
                         UNION ALL
                          SELECT keys.r_obj,
                             p2.id,
                             p2.eft,
                             p2.priority
-                           FROM enforce1_p_allowed keys
+                           FROM enforce2_p2_deny_matched keys
                              JOIN pgcasbin._role_closure_ranked__g2 g2_closure ON g2_closure.member = (keys.r_obj COLLATE "default")
                              JOIN enforce2_p2_rules p2 ON g2_closure.role = p2.obj) matched
                   ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
-          WHERE decided.allowed
+          WHERE NOT decided.allowed
         )
  SELECT id
    FROM item
-  WHERE body ||| 'w7 w8'::text AND (EXISTS ( SELECT
-           FROM enforce2_p2_allowed)) AND COALESCE(((('folder:'::text || folder) COLLATE "default") IN ( SELECT enforce2_p2_allowed.r_obj
-           FROM enforce2_p2_allowed)), false)
+  WHERE body ||| 'w7 w8'::text AND COALESCE(('folder:'::text || folder) IS NOT NULL AND (((('folder:'::text || folder) COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+           FROM enforce1_p_allow_obj)) OR ((('folder:'::text || folder) COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+           FROM enforce1_p_allow_obj_prefix))))) AND NOT ((('folder:'::text || folder) COLLATE "C") IN ( SELECT enforce1_p_denied.r_obj
+           FROM enforce1_p_denied)), false) AND COALESCE(('folder:'::text || folder) IS NOT NULL AND (((('folder:'::text || folder) COLLATE "default") IN ( SELECT enforce2_p2_allow_obj.r_obj
+           FROM enforce2_p2_allow_obj)) OR ((('folder:'::text || folder) COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce2_p2_allow_obj_prefix.prefix
+           FROM enforce2_p2_allow_obj_prefix))))) AND NOT ((('folder:'::text || folder) COLLATE "C") IN ( SELECT enforce2_p2_denied.r_obj
+           FROM enforce2_p2_denied)), false) AND (EXISTS ( SELECT
+           FROM enforce1_p_rules p
+          WHERE p.eft = 'allow'::text)) AND (EXISTS ( SELECT
+           FROM enforce2_p2_rules p2
+          WHERE p2.eft = 'allow'::text)) AND (EXISTS ( SELECT
+           FROM item item_1
+          WHERE item_1.body ||| 'w7 w8'::text AND COALESCE(('folder:'::text || item_1.folder) IS NOT NULL AND (((('folder:'::text || item_1.folder) COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+                   FROM enforce1_p_allow_obj)) OR ((('folder:'::text || item_1.folder) COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+                   FROM enforce1_p_allow_obj_prefix))))) AND NOT ((('folder:'::text || item_1.folder) COLLATE "C") IN ( SELECT enforce1_p_denied.r_obj
+                   FROM enforce1_p_denied)), false) AND COALESCE(('folder:'::text || item_1.folder) IS NOT NULL AND (((('folder:'::text || item_1.folder) COLLATE "default") IN ( SELECT enforce2_p2_allow_obj.r_obj
+                   FROM enforce2_p2_allow_obj)) OR ((('folder:'::text || item_1.folder) COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce2_p2_allow_obj_prefix.prefix
+                   FROM enforce2_p2_allow_obj_prefix))))) AND NOT ((('folder:'::text || item_1.folder) COLLATE "C") IN ( SELECT enforce2_p2_denied.r_obj
+                   FROM enforce2_p2_denied)), false)))
   ORDER BY (pdb.score(id)) DESC, id
  LIMIT 10
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
-                                                                                                         QUERY PLAN                                                                                                         
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                                                                                                                                                                                                       QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=10 loops=1)
+   CTE enforce1_p_rules
+     ->  Hash Join (actual rows=30 loops=1)
+           Hash Cond: (p.sub = g_closure.role)
+           ->  Seq Scan on rule_ranked__p p (actual rows=31 loops=1)
+                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
+           ->  Hash (actual rows=2 loops=1)
+                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                 ->  Seq Scan on _role_closure_ranked__g g_closure (actual rows=2 loops=1)
+                       Filter: (member = 'some'::text)
+                       Rows Removed by Filter: 4
+   CTE enforce1_p_allow_obj
+     ->  CTE Scan on enforce1_p_rules p_1 (actual rows=30 loops=1)
+           Filter: (eft = 'allow'::text)
+   CTE enforce1_p_allow_obj_prefix
+     ->  CTE Scan on enforce1_p_rules p_2 (actual rows=0 loops=1)
+           Filter: ((eft = 'allow'::text) AND (strpos(obj, '*'::text) > 0))
+           Rows Removed by Filter: 30
    CTE enforce1_p_keys
-     ->  HashAggregate (actual rows=30 loops=1)
-           Group Key: ((('folder:'::text || (item_1.folder)::text))::text)
-           Batches: 1  Memory Usage: 217kB
-           CTE unnamed_key_rules
-             ->  Hash Join (actual rows=0 loops=1)
-                   Hash Cond: (p.sub = g_closure.role)
-                   ->  Seq Scan on rule_ranked__p p (actual rows=1 loops=1)
-                         Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (eft = 'allow'::text) AND (strpos(obj, '*'::text) > 0))
+     ->  Append (actual rows=0 loops=1)
+           ->  Result (actual rows=0 loops=1)
+                 One-Time Filter: ((InitPlan 4).col1 AND (InitPlan 5).col1)
+                 InitPlan 4
+                   ->  CTE Scan on enforce1_p_rules p_3 (actual rows=0 loops=1)
+                         Filter: (eft = 'deny'::text)
                          Rows Removed by Filter: 30
-                   ->  Hash (actual rows=2 loops=1)
-                         Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                         ->  Seq Scan on _role_closure_ranked__g g_closure (actual rows=2 loops=1)
-                               Filter: (member = 'some'::text)
-                               Rows Removed by Filter: 4
-           ->  Append (actual rows=1244 loops=1)
-                 ->  Result (actual rows=0 loops=1)
-                       One-Time Filter: (InitPlan 2).col1
-                       InitPlan 2
-                         ->  CTE Scan on unnamed_key_rules (actual rows=0 loops=1)
-                       ->  Custom Scan (ParadeDB Base Scan) on item item_1 (never executed)
-                             Filter: (InitPlan 2).col1
+                 InitPlan 5
+                   ->  CTE Scan on enforce1_p_allow_obj_prefix (never executed)
+                 ->  Custom Scan (ParadeDB Base Scan) on item item_1 (never executed)
+                       Filter: ((InitPlan 4).col1 AND (InitPlan 5).col1)
+                       Table: item
+                       Index: item_bm25_idx
+                       Segments:
+                         Included: 0
+                         Pruned: 0
+                       Heap Fetches: 0
+                       Exec Method: NormalScanExecState
+                       Scores: false
+                       Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+           ->  Result (actual rows=0 loops=1)
+                 One-Time Filter: ((InitPlan 6).col1 AND (NOT (InitPlan 7).col1))
+                 InitPlan 6
+                   ->  CTE Scan on enforce1_p_rules p_4 (actual rows=0 loops=1)
+                         Filter: (eft = 'deny'::text)
+                         Rows Removed by Filter: 30
+                 InitPlan 7
+                   ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_1 (never executed)
+                 ->  Hash Semi Join (never executed)
+                       Hash Cond: (('folder:'::text || (item_2.folder)::text) = enforce1_p_allow_obj.r_obj)
+                       ->  Custom Scan (ParadeDB Base Scan) on item item_2 (never executed)
                              Table: item
                              Index: item_bm25_idx
                              Segments:
@@ -987,143 +1080,227 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                              Exec Method: NormalScanExecState
                              Scores: false
                              Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                 ->  Result (actual rows=1244 loops=1)
-                       One-Time Filter: (NOT (InitPlan 3).col1)
-                       InitPlan 3
-                         ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1 (actual rows=0 loops=1)
-                       ->  Hash Semi Join (actual rows=1244 loops=1)
-                             Hash Cond: (('folder:'::text || (item_2.folder)::text) = p_1.obj)
-                             ->  Custom Scan (ParadeDB Base Scan) on item item_2 (actual rows=4364 loops=1)
-                                   Table: item
-                                   Index: item_bm25_idx
-                                   Segments:
-                                     Included: 1
-                                     Pruned: 0
-                                   Heap Fetches: 4364
-                                   Exec Method: NormalScanExecState
-                                   Scores: false
-                                   Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                             ->  Hash (actual rows=30 loops=1)
-                                   Buckets: 1024  Batches: 1  Memory Usage: 10kB
-                                   ->  Hash Join (actual rows=30 loops=1)
-                                         Hash Cond: (p_1.sub = g_closure_1.role)
-                                         ->  Seq Scan on rule_ranked__p p_1 (actual rows=31 loops=1)
-                                               Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (eft = 'allow'::text))
-                                         ->  Hash (actual rows=2 loops=1)
-                                               Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                               ->  Seq Scan on _role_closure_ranked__g g_closure_1 (actual rows=2 loops=1)
-                                                     Filter: (member = 'some'::text)
-                                                     Rows Removed by Filter: 4
-   CTE enforce1_p_allowed
-     ->  Subquery Scan on decided (actual rows=30 loops=1)
-           Filter: decided.allowed
-           ->  Unique (actual rows=30 loops=1)
-                 ->  Sort (actual rows=30 loops=1)
-                       Sort Key: "*SELECT* 1_1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_1".priority, ''::text))::integer), "*SELECT* 1_1".id
-                       Sort Method: quicksort  Memory: 26kB
-                       ->  Result (actual rows=30 loops=1)
-                             ->  Append (actual rows=30 loops=1)
-                                   ->  Subquery Scan on "*SELECT* 1_1" (actual rows=30 loops=1)
-                                         ->  Hash Join (actual rows=30 loops=1)
-                                               Hash Cond: ((keys.r_obj)::text = p_2.obj)
-                                               ->  CTE Scan on enforce1_p_keys keys (actual rows=30 loops=1)
-                                               ->  Hash (actual rows=30 loops=1)
-                                                     Buckets: 1024  Batches: 1  Memory Usage: 10kB
-                                                     ->  Hash Join (actual rows=30 loops=1)
-                                                           Hash Cond: (p_2.sub = g_closure_2.role)
-                                                           ->  Seq Scan on rule_ranked__p p_2 (actual rows=31 loops=1)
-                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
-                                                           ->  Hash (actual rows=2 loops=1)
-                                                                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                                                 ->  Seq Scan on _role_closure_ranked__g g_closure_2 (actual rows=2 loops=1)
-                                                                       Filter: (member = 'some'::text)
-                                                                       Rows Removed by Filter: 4
-                                   ->  Subquery Scan on "*SELECT* 2_1" (actual rows=0 loops=1)
+                       ->  Hash (never executed)
+                             ->  CTE Scan on enforce1_p_allow_obj (never executed)
+   CTE enforce1_p_deny_matched
+     ->  Append (actual rows=0 loops=1)
+           ->  Hash Join (actual rows=0 loops=1)
+                 Hash Cond: ((keys.r_obj)::text = p_5.obj)
+                 ->  CTE Scan on enforce1_p_keys keys (actual rows=0 loops=1)
+                 ->  Hash (never executed)
+                       ->  CTE Scan on enforce1_p_rules p_5 (never executed)
+                             Filter: (eft = 'deny'::text)
+           ->  Nested Loop (actual rows=0 loops=1)
+                 Join Filter: starts_with(keys_1.r_obj, "left"(p_6.obj, (strpos(p_6.obj, '*'::text) - 1)))
+                 ->  CTE Scan on enforce1_p_rules p_6 (actual rows=0 loops=1)
+                       Filter: ((eft = 'deny'::text) AND (strpos(obj, '*'::text) > 0))
+                       Rows Removed by Filter: 30
+                 ->  CTE Scan on enforce1_p_keys keys_1 (never executed)
+   CTE enforce1_p_denied
+     ->  Subquery Scan on decided (actual rows=0 loops=1)
+           Filter: (NOT decided.allowed)
+           ->  Unique (actual rows=0 loops=1)
+                 ->  Sort (actual rows=0 loops=1)
+                       Sort Key: "*SELECT* 1_2".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_2".priority, ''::text))::integer), "*SELECT* 1_2".id
+                       Sort Method: quicksort  Memory: 25kB
+                       ->  Result (actual rows=0 loops=1)
+                             ->  Append (actual rows=0 loops=1)
+                                   ->  Subquery Scan on "*SELECT* 1_2" (actual rows=0 loops=1)
+                                         ->  Hash Join (actual rows=0 loops=1)
+                                               Hash Cond: ((keys_2.r_obj)::text = p_7.obj)
+                                               ->  CTE Scan on enforce1_p_deny_matched keys_2 (actual rows=0 loops=1)
+                                               ->  Hash (never executed)
+                                                     ->  CTE Scan on enforce1_p_rules p_7 (never executed)
+                                   ->  Subquery Scan on "*SELECT* 2" (actual rows=0 loops=1)
                                          ->  Nested Loop (actual rows=0 loops=1)
-                                               Join Filter: starts_with(keys_1.r_obj, "left"(p_3.obj, (strpos(p_3.obj, '*'::text) - 1)))
-                                               ->  CTE Scan on enforce1_p_keys keys_1 (actual rows=30 loops=1)
-                                               ->  Materialize (actual rows=0 loops=30)
-                                                     ->  Hash Join (actual rows=0 loops=1)
-                                                           Hash Cond: (p_3.sub = g_closure_3.role)
-                                                           ->  Seq Scan on rule_ranked__p p_3 (actual rows=1 loops=1)
-                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (strpos(obj, '*'::text) > 0))
-                                                                 Rows Removed by Filter: 30
-                                                           ->  Hash (actual rows=2 loops=1)
-                                                                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                                                 ->  Seq Scan on _role_closure_ranked__g g_closure_3 (actual rows=2 loops=1)
-                                                                       Filter: (member = 'some'::text)
-                                                                       Rows Removed by Filter: 4
+                                               Join Filter: starts_with(keys_3.r_obj, "left"(p_8.obj, (strpos(p_8.obj, '*'::text) - 1)))
+                                               ->  CTE Scan on enforce1_p_rules p_8 (actual rows=0 loops=1)
+                                                     Filter: (strpos(obj, '*'::text) > 0)
+                                                     Rows Removed by Filter: 30
+                                               ->  CTE Scan on enforce1_p_deny_matched keys_3 (never executed)
    CTE enforce2_sub_set
      ->  HashAggregate (actual rows=3 loops=1)
-           Group Key: g_closure_4.role
+           Group Key: g_closure_1.role
            Batches: 1  Memory Usage: 24kB
            ->  Append (actual rows=4 loops=1)
-                 ->  Seq Scan on _role_closure_ranked__g g_closure_4 (actual rows=2 loops=1)
+                 ->  Seq Scan on _role_closure_ranked__g g_closure_1 (actual rows=2 loops=1)
                        Filter: (member = 'some'::text)
                        Rows Removed by Filter: 4
                  ->  Result (actual rows=1 loops=1)
                  ->  Result (actual rows=1 loops=1)
-   CTE enforce2_p2_allowed
-     ->  Subquery Scan on decided_1 (actual rows=29 loops=1)
-           Filter: decided_1.allowed
+   CTE enforce2_p2_rules
+     ->  Hash Join (actual rows=2 loops=1)
+           Hash Cond: (p2.sub = enforce2_sub_set.sub)
+           ->  Seq Scan on rule_ranked__p2 p2 (actual rows=2 loops=1)
+                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
+           ->  Hash (actual rows=3 loops=1)
+                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                 ->  CTE Scan on enforce2_sub_set (actual rows=3 loops=1)
+   CTE enforce2_p2_allow_obj
+     ->  Append (actual rows=1 loops=1)
+           ->  CTE Scan on enforce2_p2_rules p2_1 (actual rows=1 loops=1)
+                 Filter: (eft = 'allow'::text)
+                 Rows Removed by Filter: 1
+           ->  Nested Loop (actual rows=0 loops=1)
+                 ->  CTE Scan on enforce2_p2_rules p2_2 (actual rows=1 loops=1)
+                       Filter: (eft = 'allow'::text)
+                       Rows Removed by Filter: 1
+                 ->  Bitmap Heap Scan on _role_closure_ranked__g2 g2_closure (actual rows=0 loops=1)
+                       Recheck Cond: (role = p2_2.obj)
+                       ->  Bitmap Index Scan on _role_closure_ranked__g2_casbin1 (actual rows=0 loops=1)
+                             Index Cond: (role = p2_2.obj)
+   CTE enforce2_p2_allow_obj_prefix
+     ->  CTE Scan on enforce2_p2_rules p2_3 (actual rows=1 loops=1)
+           Filter: ((eft = 'allow'::text) AND (strpos(obj, '*'::text) > 0))
            Rows Removed by Filter: 1
-           ->  Unique (actual rows=30 loops=1)
-                 ->  Sort (actual rows=31 loops=1)
-                       Sort Key: "*SELECT* 1_3".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_3".priority, ''::text))::integer), "*SELECT* 1_3".id
-                       Sort Method: quicksort  Memory: 26kB
-                       ->  Result (actual rows=31 loops=1)
-                             ->  Append (actual rows=31 loops=1)
-                                   ->  Subquery Scan on "*SELECT* 1_3" (actual rows=1 loops=1)
-                                         ->  Hash Join (actual rows=1 loops=1)
-                                               Hash Cond: ((keys_2.r_obj)::text = p2.obj)
-                                               ->  CTE Scan on enforce1_p_allowed keys_2 (actual rows=30 loops=1)
+   CTE enforce2_p2_keys
+     ->  Append (actual rows=4364 loops=1)
+           ->  Result (actual rows=4364 loops=1)
+                 One-Time Filter: ((InitPlan 15).col1 AND (InitPlan 16).col1)
+                 InitPlan 15
+                   ->  CTE Scan on enforce2_p2_rules p2_4 (actual rows=1 loops=1)
+                         Filter: (eft = 'deny'::text)
+                         Rows Removed by Filter: 1
+                 InitPlan 16
+                   ->  CTE Scan on enforce2_p2_allow_obj_prefix (actual rows=1 loops=1)
+                 ->  Custom Scan (ParadeDB Base Scan) on item item_3 (actual rows=4364 loops=1)
+                       Filter: ((InitPlan 15).col1 AND (InitPlan 16).col1)
+                       Table: item
+                       Index: item_bm25_idx
+                       Segments:
+                         Included: 1
+                         Pruned: 0
+                       Heap Fetches: 4364
+                       Exec Method: NormalScanExecState
+                       Scores: false
+                       Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+           ->  Result (actual rows=0 loops=1)
+                 One-Time Filter: ((InitPlan 17).col1 AND (NOT (InitPlan 18).col1))
+                 InitPlan 17
+                   ->  CTE Scan on enforce2_p2_rules p2_5 (actual rows=1 loops=1)
+                         Filter: (eft = 'deny'::text)
+                         Rows Removed by Filter: 1
+                 InitPlan 18
+                   ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_1 (actual rows=1 loops=1)
+                 ->  Hash Semi Join (never executed)
+                       Hash Cond: (('folder:'::text || (item_4.folder)::text) = enforce2_p2_allow_obj.r_obj)
+                       ->  Custom Scan (ParadeDB Base Scan) on item item_4 (never executed)
+                             Table: item
+                             Index: item_bm25_idx
+                             Segments:
+                               Included: 0
+                               Pruned: 0
+                             Heap Fetches: 0
+                             Exec Method: NormalScanExecState
+                             Scores: false
+                             Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+                       ->  Hash (never executed)
+                             ->  CTE Scan on enforce2_p2_allow_obj (never executed)
+   CTE enforce2_p2_deny_matched
+     ->  Append (actual rows=34 loops=1)
+           ->  Hash Join (actual rows=34 loops=1)
+                 Hash Cond: ((keys_4.r_obj)::text = p2_6.obj)
+                 ->  CTE Scan on enforce2_p2_keys keys_4 (actual rows=4364 loops=1)
+                 ->  Hash (actual rows=1 loops=1)
+                       Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                       ->  CTE Scan on enforce2_p2_rules p2_6 (actual rows=1 loops=1)
+                             Filter: (eft = 'deny'::text)
+                             Rows Removed by Filter: 1
+           ->  Nested Loop (actual rows=0 loops=1)
+                 Join Filter: starts_with(keys_5.r_obj, "left"(p2_7.obj, (strpos(p2_7.obj, '*'::text) - 1)))
+                 ->  CTE Scan on enforce2_p2_rules p2_7 (actual rows=0 loops=1)
+                       Filter: ((eft = 'deny'::text) AND (strpos(obj, '*'::text) > 0))
+                       Rows Removed by Filter: 2
+                 ->  CTE Scan on enforce2_p2_keys keys_5 (never executed)
+           ->  Hash Join (actual rows=0 loops=1)
+                 Hash Cond: ((keys_6.r_obj)::text = g2_closure_1.member)
+                 ->  CTE Scan on enforce2_p2_keys keys_6 (actual rows=1 loops=1)
+                 ->  Hash (actual rows=0 loops=1)
+                       Buckets: 1024  Batches: 1  Memory Usage: 8kB
+                       ->  Nested Loop (actual rows=0 loops=1)
+                             ->  CTE Scan on enforce2_p2_rules p2_8 (actual rows=1 loops=1)
+                                   Filter: (eft = 'deny'::text)
+                                   Rows Removed by Filter: 1
+                             ->  Bitmap Heap Scan on _role_closure_ranked__g2 g2_closure_1 (actual rows=0 loops=1)
+                                   Recheck Cond: (role = p2_8.obj)
+                                   ->  Bitmap Index Scan on _role_closure_ranked__g2_casbin1 (actual rows=0 loops=1)
+                                         Index Cond: (role = p2_8.obj)
+   CTE enforce2_p2_denied
+     ->  Subquery Scan on decided_1 (actual rows=1 loops=1)
+           Filter: (NOT decided_1.allowed)
+           ->  Unique (actual rows=1 loops=1)
+                 ->  Sort (actual rows=68 loops=1)
+                       Sort Key: "*SELECT* 1_7".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_7".priority, ''::text))::integer), "*SELECT* 1_7".id
+                       Sort Method: quicksort  Memory: 27kB
+                       ->  Result (actual rows=68 loops=1)
+                             ->  Append (actual rows=68 loops=1)
+                                   ->  Subquery Scan on "*SELECT* 1_7" (actual rows=34 loops=1)
+                                         ->  Hash Join (actual rows=34 loops=1)
+                                               Hash Cond: ((keys_7.r_obj)::text = p2_9.obj)
+                                               ->  CTE Scan on enforce2_p2_deny_matched keys_7 (actual rows=34 loops=1)
                                                ->  Hash (actual rows=2 loops=1)
                                                      Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                                     ->  Hash Join (actual rows=2 loops=1)
-                                                           Hash Cond: (p2.sub = enforce2_sub_set.sub)
-                                                           ->  Seq Scan on rule_ranked__p2 p2 (actual rows=2 loops=1)
-                                                                 Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
-                                                           ->  Hash (actual rows=3 loops=1)
-                                                                 Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                                                 ->  CTE Scan on enforce2_sub_set (actual rows=3 loops=1)
-                                   ->  Subquery Scan on "*SELECT* 2_3" (actual rows=30 loops=1)
-                                         ->  Nested Loop (actual rows=30 loops=1)
-                                               Join Filter: (enforce2_sub_set_1.sub = p2_1.sub)
-                                               Rows Removed by Join Filter: 60
-                                               ->  Nested Loop (actual rows=30 loops=1)
-                                                     Join Filter: starts_with(keys_3.r_obj, "left"(p2_1.obj, (strpos(p2_1.obj, '*'::text) - 1)))
-                                                     ->  Seq Scan on rule_ranked__p2 p2_1 (actual rows=1 loops=1)
-                                                           Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act) AND (strpos(obj, '*'::text) > 0))
-                                                           Rows Removed by Filter: 1
-                                                     ->  CTE Scan on enforce1_p_allowed keys_3 (actual rows=30 loops=1)
-                                               ->  CTE Scan on enforce2_sub_set enforce2_sub_set_1 (actual rows=3 loops=30)
+                                                     ->  CTE Scan on enforce2_p2_rules p2_9 (actual rows=2 loops=1)
+                                   ->  Subquery Scan on "*SELECT* 2_2" (actual rows=34 loops=1)
+                                         ->  Nested Loop (actual rows=34 loops=1)
+                                               Join Filter: starts_with(keys_8.r_obj, "left"(p2_10.obj, (strpos(p2_10.obj, '*'::text) - 1)))
+                                               ->  CTE Scan on enforce2_p2_rules p2_10 (actual rows=1 loops=1)
+                                                     Filter: (strpos(obj, '*'::text) > 0)
+                                                     Rows Removed by Filter: 1
+                                               ->  CTE Scan on enforce2_p2_deny_matched keys_8 (actual rows=34 loops=1)
                                    ->  Subquery Scan on "*SELECT* 3_1" (actual rows=0 loops=1)
                                          ->  Hash Join (actual rows=0 loops=1)
-                                               Hash Cond: ((keys_4.r_obj)::text = g2_closure.member)
-                                               ->  CTE Scan on enforce1_p_allowed keys_4 (actual rows=1 loops=1)
+                                               Hash Cond: ((keys_9.r_obj)::text = g2_closure_2.member)
+                                               ->  CTE Scan on enforce2_p2_deny_matched keys_9 (actual rows=1 loops=1)
                                                ->  Hash (actual rows=0 loops=1)
                                                      Buckets: 1024  Batches: 1  Memory Usage: 8kB
                                                      ->  Nested Loop (actual rows=0 loops=1)
-                                                           ->  Hash Join (actual rows=2 loops=1)
-                                                                 Hash Cond: (p2_2.sub = enforce2_sub_set_2.sub)
-                                                                 ->  Seq Scan on rule_ranked__p2 p2_2 (actual rows=2 loops=1)
-                                                                       Filter: ((eft = ANY ('{allow,deny}'::text[])) AND ('read'::text = act))
-                                                                 ->  Hash (actual rows=3 loops=1)
-                                                                       Buckets: 1024  Batches: 1  Memory Usage: 9kB
-                                                                       ->  CTE Scan on enforce2_sub_set enforce2_sub_set_2 (actual rows=3 loops=1)
-                                                           ->  Bitmap Heap Scan on _role_closure_ranked__g2 g2_closure (actual rows=0 loops=2)
-                                                                 Recheck Cond: (role = p2_2.obj)
+                                                           ->  CTE Scan on enforce2_p2_rules p2_11 (actual rows=2 loops=1)
+                                                           ->  Bitmap Heap Scan on _role_closure_ranked__g2 g2_closure_2 (actual rows=0 loops=2)
+                                                                 Recheck Cond: (role = p2_11.obj)
                                                                  ->  Bitmap Index Scan on _role_closure_ranked__g2_casbin1 (actual rows=0 loops=2)
-                                                                       Index Cond: (role = p2_2.obj)
-   InitPlan 8
-     ->  CTE Scan on enforce2_p2_allowed (actual rows=1 loops=1)
+                                                                       Index Cond: (role = p2_11.obj)
+   InitPlan 23
+     ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_2 (actual rows=0 loops=1)
+   InitPlan 26
+     ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_2 (actual rows=1 loops=1)
+   InitPlan 28
+     ->  CTE Scan on enforce1_p_rules p_9 (actual rows=1 loops=1)
+           Filter: (eft = 'allow'::text)
+   InitPlan 29
+     ->  CTE Scan on enforce2_p2_rules p2_12 (actual rows=1 loops=1)
+           Filter: (eft = 'allow'::text)
+   InitPlan 36
+     ->  Custom Scan (ParadeDB Base Scan) on item item_5 (actual rows=1 loops=1)
+           Filter: (COALESCE(((('folder:'::text || (folder)::text) IS NOT NULL) AND ((ANY (('folder:'::text || (folder)::text) = (hashed SubPlan 30).col1)) OR ((('folder:'::text || (folder)::text))::text ^@ ANY ((InitPlan 31).col1))) AND (NOT (ANY ((('folder:'::text || (folder)::text))::text = (hashed SubPlan 32).col1)))), false) AND COALESCE(((('folder:'::text || (folder)::text) IS NOT NULL) AND ((ANY (('folder:'::text || (folder)::text) = (hashed SubPlan 33).col1)) OR ((('folder:'::text || (folder)::text))::text ^@ ANY ((InitPlan 34).col1))) AND (NOT (ANY ((('folder:'::text || (folder)::text))::text = (hashed SubPlan 35).col1)))), false))
+           Table: item
+           Index: item_bm25_idx
+           Segments:
+             Included: 1
+             Pruned: 0
+           Heap Fetches: 1
+           Exec Method: NormalScanExecState
+           Scores: false
+           Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+           InitPlan 31
+             ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_3 (never executed)
+           InitPlan 34
+             ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_3 (actual rows=1 loops=1)
+           SubPlan 30
+             ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_2 (actual rows=30 loops=1)
+           SubPlan 32
+             ->  CTE Scan on enforce1_p_denied enforce1_p_denied_1 (actual rows=0 loops=1)
+           SubPlan 33
+             ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_2 (actual rows=1 loops=1)
+           SubPlan 35
+             ->  CTE Scan on enforce2_p2_denied enforce2_p2_denied_1 (actual rows=1 loops=1)
    ->  Sort (actual rows=10 loops=1)
          Sort Key: (pdb.score(item.id)) DESC, item.id
          Sort Method: top-N heapsort  Memory: 25kB
          ->  Result (actual rows=1210 loops=1)
-               One-Time Filter: (InitPlan 8).col1
+               One-Time Filter: ((InitPlan 28).col1 AND (InitPlan 29).col1 AND (InitPlan 36).col1)
                ->  Custom Scan (ParadeDB Base Scan) on item (actual rows=1210 loops=1)
-                     Filter: ((InitPlan 8).col1 AND COALESCE((ANY (('folder:'::text || (folder)::text) = (hashed SubPlan 9).col1)), false))
+                     Filter: ((InitPlan 28).col1 AND (InitPlan 29).col1 AND (InitPlan 36).col1 AND COALESCE(((('folder:'::text || (folder)::text) IS NOT NULL) AND ((ANY (('folder:'::text || (folder)::text) = (hashed SubPlan 22).col1)) OR ((('folder:'::text || (folder)::text))::text ^@ ANY ((InitPlan 23).col1))) AND (NOT (ANY ((('folder:'::text || (folder)::text))::text = (hashed SubPlan 24).col1)))), false) AND COALESCE(((('folder:'::text || (folder)::text) IS NOT NULL) AND ((ANY (('folder:'::text || (folder)::text) = (hashed SubPlan 25).col1)) OR ((('folder:'::text || (folder)::text))::text ^@ ANY ((InitPlan 26).col1))) AND (NOT (ANY ((('folder:'::text || (folder)::text))::text = (hashed SubPlan 27).col1)))), false))
                      Table: item
                      Index: item_bm25_idx
                      Segments:
@@ -1133,9 +1310,15 @@ WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (table
                      Exec Method: NormalScanExecState
                      Scores: true
                      Tantivy Query: {"with_index":{"query":{"match":{"field":"body","value":"w7 w8","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-                     SubPlan 9
-                       ->  CTE Scan on enforce2_p2_allowed enforce2_p2_allowed_1 (actual rows=29 loops=1)
-(180 rows)
+                     SubPlan 22
+                       ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_1 (actual rows=30 loops=1)
+                     SubPlan 24
+                       ->  CTE Scan on enforce1_p_denied (actual rows=0 loops=1)
+                     SubPlan 25
+                       ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_1 (actual rows=1 loops=1)
+                     SubPlan 27
+                       ->  CTE Scan on enforce2_p2_denied (actual rows=1 loops=1)
+(297 rows)
 
 reset client_min_messages;
 -- A generic plan tests that the parameter is not NULL within the filter: a qual that tests an
@@ -1147,7 +1330,6 @@ where body ||| 'w7 w8' and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 
   and pgcasbin.enforce(array[$1, 'folder:' || item.folder, 'read'], 'ranked', '2')
 order by s desc, id limit 20;
 create temp table generic as execute ranked('some');
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
 set client_min_messages = warning;
 select s.results, s.scores_intact, scans_are_own($$execute ranked('some')$$),
   array(select id from generic order by id) = array(select id from (
@@ -1156,7 +1338,6 @@ select s.results, s.scores_intact, scans_are_own($$execute ranked('some')$$),
       and pgcasbin.enforce(array['some', 'folder:' || item.folder, 'read'], 'ranked' || '', '2')
     order by s desc, id limit 20) per_row order by id) as as_per_row
 from scored('select * from generic') s;
-WARNING:  JoinScan not used: at least one relation lacks a ParadeDB index (tables: g_closure, item, p)
  results | scores_intact | scans_are_own | as_per_row 
 ---------+---------------+---------------+------------
       20 | t             | t             | t
