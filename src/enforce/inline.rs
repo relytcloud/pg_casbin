@@ -4,7 +4,7 @@
 
 use crate::EXTSCHEMA;
 use crate::Error;
-use crate::matcher::{AllowedQuery, Check, FieldSet, RowFilter};
+use crate::matcher::{AllowList, AllowedQuery, Check, FieldSet, RowFilter};
 use crate::model::{Context, Model};
 use crate::pg::{Quote, UnwrapOrPgError, any_node, is_node, text_const};
 use itertools::Itertools;
@@ -311,6 +311,7 @@ pub(super) unsafe fn check(
             None => None,
         };
         filter_rows_by_rules(
+            query,
             row_filter,
             key_name,
             key_domain,
@@ -465,6 +466,21 @@ pub(super) struct RuleFilters {
     ctes: Vec<*mut pg_sys::CommonTableExpr>,
     /// A test per check that some rule allows.
     any_rule_allows: Vec<*mut pg_sys::Node>,
+    /// The few keys that the first check with such allows.
+    few_keys: Option<FewKeys>,
+}
+
+/// The most keys whose rows a top-k fetches, where it would otherwise filter those of a scan.
+const FEW_KEYS: usize = 100;
+
+/// The keys a check allows, where its rules name at most `FEW_KEYS` and match no other.
+pub(super) struct FewKeys {
+    /// Whether they are that few: a condition reading no row.
+    are_few: *mut pg_sys::Node,
+    /// Whether a row has one of them: a lookup in an index of its key column.
+    is_listed: *mut pg_sys::Node,
+    /// The test of the query that some row passes its checks, which reads its rows.
+    any_row_passes: Option<*mut pg_sys::Node>,
 }
 
 /// The key of a call with request `fields`, and the allowed query of its check at place
@@ -572,7 +588,22 @@ pub(super) unsafe fn row_filtered_calls(
 /// The lists are read from the rules and hashed once, so the rows may come in any order and
 /// stop at any, each probing them. `key_domain` gives the key of each row where the CTEs read
 /// them.
+///
+/// Where one list names a column that an index of `query` looks rows up by, `rule_filters` also
+/// gets the conditions to fetch the rows of its keys instead, if few (see
+/// `fetch_rows_of_few_keys`):
+///
+/// ```sql
+/// WITH <list>_few(are_all_allowed) AS (
+///   SELECT NOT EXISTS (SELECT FROM <list> OFFSET <FEW_KEYS>)
+///     AND NOT EXISTS (SELECT FROM <each other list>))
+/// (SELECT are_all_allowed FROM <list>_few)
+/// column = ANY (ARRAY(SELECT key FROM <list>))
+/// ```
+///
+/// A list counts the values that are the text of some value of its field's column.
 unsafe fn filter_rows_by_rules(
+    query: *mut pg_sys::Query,
     row_filter: &RowFilter,
     key_name: impl Fn(usize) -> String,
     key_domain: Option<*mut pg_sys::Query>,
@@ -592,18 +623,96 @@ unsafe fn filter_rows_by_rules(
             )),
         )
     });
+    let equal_by_bytes = pg_sys::get_collation_isdeterministic(pg_sys::DEFAULT_COLLATION_OID);
+    // The operand that the one field of a list is the text of, and the query of its values
+    // that the list names.
+    let listed_operands = |list: &AllowList| {
+        let &[i] = &list.fields[..] else {
+            return None;
+        };
+        let key = key_name(i).quote_ident();
+        let listed = format!(
+            "select allowed.{key} from {cte_name} allowed",
+            cte_name = list.cte_name
+        );
+        let inverse = equal_by_bytes
+            .then(|| inverse(fields[i], i, &key))
+            .flatten();
+        (!list.by_prefix).then(|| match inverse {
+            Some(Inverse { operand, steps }) => {
+                let operands = steps.iter().fold(listed, |listed, step| {
+                    format!("select {step} from ({listed}) allowed")
+                });
+                let operands = format!(
+                    "select allowed.{key} from ({operands}) allowed where allowed.{key} is not null"
+                );
+                (operand, operands)
+            }
+            None => (fields[i], listed),
+        })
+    };
+    let few_keys = row_filter
+        .allow_lists
+        .iter()
+        .enumerate()
+        .filter(|_| rule_filters.few_keys.is_none())
+        .find_map(|(n, list)| {
+            let (operand, operands) = listed_operands(list)?;
+            let column = pg_sys::strip_implicit_coercions(operand);
+            let has_an_index = is_node(column, NodeTag::T_Var) && looks_up_by(query, column.cast());
+            let none_other = row_filter
+                .allow_lists
+                .iter()
+                .enumerate()
+                .filter(|&(other, _)| other != n)
+                .map(|(_, other)| {
+                    let listed = listed_operands(other).map_or_else(
+                        || format!("select from {cte_name}", cte_name = other.cte_name),
+                        |(_, operands)| operands,
+                    );
+                    format!(" and not exists ({listed})")
+                })
+                .join("");
+            has_an_index.then(|| {
+                let few_cte_name = format!("{cte_name}_few", cte_name = list.cte_name);
+                let few_cte = format!(
+                    ", {few_cte_name}(are_all_allowed) as \
+                     (select not exists ({operands} offset {FEW_KEYS}){none_other})"
+                );
+                let conditions = format!(
+                    ", (select are_all_allowed from {few_cte_name}), \
+                     ${param}{collation} = any (array({operands}))",
+                    param = fields.len() + 1,
+                    collation = equality_collation(operand),
+                );
+                (operand, few_cte, conditions)
+            })
+        });
     let filter_query = format!(
-        "with {ctes} select {condition}, {any_rule_allows}",
+        "with {ctes} select {condition}, {any_rule_allows}{few_keys}",
+        few_keys = few_keys
+            .as_ref()
+            .map_or("", |(_, _, conditions)| conditions.as_str()),
         ctes = [
             row_keys_cte.as_deref().unwrap_or_default(),
-            &row_filter.ctes
+            &row_filter.ctes,
+            few_keys.as_ref().map_or("", |(_, cte, _)| cte.as_str()),
         ]
         .concat()
         .trim_start_matches(", "),
         condition = row_filter.condition,
         any_rule_allows = row_filter.any_rule_allows,
     );
-    let types = vec![pg_sys::TEXTOID; fields.len()];
+    let operand = few_keys.map(|(operand, ..)| operand);
+    let fields = &fields.iter().copied().chain(operand).collect_vec()[..];
+    let types = fields
+        .iter()
+        .enumerate()
+        .map(|(i, &field)| match operand {
+            Some(_) if i + 1 == fields.len() => pg_sys::exprType(field),
+            _ => pg_sys::TEXTOID,
+        })
+        .collect_vec();
     let filter_query = parse_query(&filter_query, &types);
     for (n, cte) in PgList::<pg_sys::CommonTableExpr>::from_pg((*filter_query).cteList)
         .iter_ptr()
@@ -624,13 +733,20 @@ unsafe fn filter_rows_by_rules(
         }
         rule_filters.ctes.push(cte);
     }
-    let (condition, any_rule_allows) =
-        PgList::<pg_sys::TargetEntry>::from_pg((*filter_query).targetList)
-            .iter_ptr()
-            .map(|entry| inline_node((*entry).expr.cast(), fields))
-            .collect_tuple()
-            .expect("the condition and the test");
+    let mut conditions = PgList::<pg_sys::TargetEntry>::from_pg((*filter_query).targetList)
+        .iter_ptr()
+        .map(|entry| inline_node((*entry).expr.cast(), fields))
+        .collect_vec()
+        .into_iter();
+    let (condition, any_rule_allows) = conditions.next_tuple().expect("the condition and the test");
     rule_filters.any_rule_allows.push(any_rule_allows);
+    if let Some((are_few, is_listed)) = conditions.next_tuple() {
+        rule_filters.few_keys = Some(FewKeys {
+            are_few,
+            is_listed,
+            any_row_passes: None,
+        });
+    }
     condition
 }
 
@@ -651,9 +767,9 @@ pub(super) unsafe fn add_rule_filters(
     as_written: *mut pg_sys::Query,
     rule_filters: RuleFilters,
     enclosing_reads: usize,
-) {
+) -> Option<FewKeys> {
     if rule_filters.filters.is_empty() {
-        return;
+        return None;
     }
     // A CTE that an earlier one equals is that one: checks of one key read the same keys.
     let mut ctes: Vec<*mut pg_sys::CommonTableExpr> = vec![];
@@ -689,10 +805,16 @@ pub(super) unsafe fn add_rule_filters(
             None => ctes.push(cte),
         }
     }
+    let few_keys = rule_filters.few_keys;
     for &test in rule_filters
         .filters
         .iter()
         .chain(&rule_filters.any_rule_allows)
+        .chain(
+            few_keys
+                .iter()
+                .flat_map(|few| [&few.are_few, &few.is_listed]),
+        )
     {
         rename(test, &renamed);
     }
@@ -707,6 +829,103 @@ pub(super) unsafe fn add_rule_filters(
             .chain(rule_filters.any_rule_allows)
             .chain(any_row_passes),
     );
+    few_keys.map(|few_keys| FewKeys {
+        any_row_passes,
+        ..few_keys
+    })
+}
+
+/// Turns `query`, a top-k whose rows a check filters by what its rules match, into
+///
+/// ```sql
+/// WITH <its CTEs>
+/// (SELECT .. WHERE .. AND <few_keys are few> AND column = ANY (<them>) ORDER BY .. LIMIT k)
+/// UNION ALL
+/// (SELECT .. WHERE .. AND NOT <few_keys are few> AND <some row passes> ORDER BY .. LIMIT k)
+/// ```
+///
+/// One of the two returns rows, as a choose-plan operator would have it. A subject allowed few
+/// keys has few of the first rows in any order: a scan in that of the top-k reads most rows to
+/// find them, where an index gives the rows of each key at once.
+pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys: FewKeys) {
+    let columns = PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList)
+        .iter_ptr()
+        .filter(|&entry| !(*entry).resjunk)
+        .collect_vec();
+    // A UNION has columns of types that a value can be cast to.
+    if columns.iter().any(|&column| {
+        pg_sys::get_typtype(pg_sys::exprType((*column).expr.cast()))
+            == pg_sys::TYPTYPE_PSEUDO as c_char
+    }) {
+        return;
+    }
+    let quals = &raw mut (*(*query).jointree).quals;
+    *quals = make_and(
+        conjuncts(*quals, &[])
+            .into_iter()
+            .filter(|&qual| Some(qual) != few_keys.any_row_passes),
+    );
+    let branch = |quals: Vec<*mut pg_sys::Node>| {
+        let branch = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
+        (*branch).cteList = null_mut();
+        (*branch).hasRecursive = false;
+        let branch_quals = &raw mut (*(*branch).jointree).quals;
+        *branch_quals = make_and(conjuncts(*branch_quals, &[]).into_iter().chain(quals));
+        branch
+    };
+    let not_few = pg_sys::make_notclause(pg_sys::copyObjectImpl(few_keys.are_few.cast()).cast());
+    let branches = [
+        branch(vec![few_keys.are_few, few_keys.is_listed]),
+        branch(
+            std::iter::once(not_few.cast())
+                .chain(few_keys.any_row_passes)
+                .collect(),
+        ),
+    ];
+    let union = union_all(&branches);
+    for (entry, &column) in PgList::<pg_sys::TargetEntry>::from_pg((*union).targetList)
+        .iter_ptr()
+        .zip(&columns)
+    {
+        (*entry).resname = (*column).resname;
+        (*entry).resorigtbl = (*column).resorigtbl;
+        (*entry).resorigcol = (*column).resorigcol;
+    }
+    // The CTEs of the query are those of the union, one query above each branch.
+    for branch in branches {
+        let mut references = CteReferences {
+            levels_up: 0,
+            visit: &mut |reference: *mut pg_sys::RangeTblEntry| (*reference).ctelevelsup += 1,
+        };
+        visit_cte_references(branch.cast(), (&raw mut references).cast());
+    }
+    (*union).cteList = (*query).cteList;
+    (*union).hasRecursive = (*query).hasRecursive;
+    (*union).hasRowSecurity = (*query).hasRowSecurity;
+    (*union).querySource = (*query).querySource;
+    (*union).canSetTag = (*query).canSetTag;
+    (*union).queryId = (*query).queryId;
+    (*union).stmt_location = (*query).stmt_location;
+    (*union).stmt_len = (*query).stmt_len;
+    std::ptr::copy_nonoverlapping(union, query, 1);
+    let ctes = PgList::<pg_sys::CommonTableExpr>::from_pg((*query).cteList)
+        .iter_ptr()
+        .collect_vec();
+    for &cte in &ctes {
+        (*cte).cterefcount = 0;
+    }
+    let mut references = CteReferences {
+        levels_up: 0,
+        visit: &mut |reference: *mut pg_sys::RangeTblEntry| {
+            let name = CStr::from_ptr((*reference).ctename);
+            for &cte in &ctes {
+                if CStr::from_ptr((*cte).ctename) == name {
+                    (*cte).cterefcount += 1;
+                }
+            }
+        },
+    };
+    visit_cte_references(query.cast(), (&raw mut references).cast());
 }
 
 /// `EXISTS (SELECT FROM <the rows of the query> WHERE <filters>)`, for the query `as_written`,
@@ -1123,7 +1342,7 @@ unsafe fn may_scan_in_order(query: *mut pg_sys::Query) -> bool {
     let ranking = pg_sys::flatten_join_alias_vars(null_mut(), query, ranking);
     let ranking = pg_sys::strip_implicit_coercions(ranking);
     match (*ranking).type_ {
-        NodeTag::T_Var => ordered_index_has(query, ranking.cast()),
+        NodeTag::T_Var => some_index_has(query, ranking.cast(), |index_am, _| index_am.amcanorder),
         NodeTag::T_OpExpr => {
             let ascending = pg_sys::lookup_type_cache(
                 pg_sys::exprType(ranking),
@@ -1139,8 +1358,54 @@ unsafe fn may_scan_in_order(query: *mut pg_sys::Query) -> bool {
     }
 }
 
-/// Whether an ordered index of its table has `column`, a column of `query`, among its keys.
-unsafe fn ordered_index_has(query: *mut pg_sys::Query, column: *mut pg_sys::Var) -> bool {
+/// Whether an index looks the rows of `query` up by values of `column`, one of its columns:
+/// one that has it as a key after none but columns that the WHERE gives a value.
+unsafe fn looks_up_by(query: *mut pg_sys::Query, column: *mut pg_sys::Var) -> bool {
+    let attribute_of_table = |operand: *mut pg_sys::Node| {
+        let operand = pg_sys::strip_implicit_coercions(operand).cast::<pg_sys::Var>();
+        (is_node(operand.cast(), NodeTag::T_Var)
+            && (*operand).varno == (*column).varno
+            && (*operand).varlevelsup == 0)
+            .then(|| (*operand).varattno)
+    };
+    // `column = value` and `column = ANY (values)`, of values that read no row.
+    let with_value = conjuncts((*(*query).jointree).quals, &[])
+        .into_iter()
+        .filter_map(|qual| {
+            let (operator, args) = match (*qual).type_ {
+                NodeTag::T_OpExpr => {
+                    let equality = qual.cast::<pg_sys::OpExpr>();
+                    ((*equality).opno, (*equality).args)
+                }
+                NodeTag::T_ScalarArrayOpExpr
+                    if (*qual.cast::<pg_sys::ScalarArrayOpExpr>()).useOr =>
+                {
+                    let any = qual.cast::<pg_sys::ScalarArrayOpExpr>();
+                    ((*any).opno, (*any).args)
+                }
+                _ => return None,
+            };
+            let (operand, value) = PgList::<pg_sys::Node>::from_pg(args)
+                .iter_ptr()
+                .collect_tuple()?;
+            let attribute = attribute_of_table(operand)?;
+            (!pg_sys::contain_var_clause(value)
+                && pg_sys::op_mergejoinable(operator, pg_sys::exprType(operand)))
+            .then_some(attribute)
+        })
+        .collect_vec();
+    some_index_has(query, column, |index_am, keys_before| {
+        index_am.amsearcharray && keys_before.iter().all(|key| with_value.contains(key))
+    })
+}
+
+/// Whether an index of its table has `column`, a column of `query`, among its keys and
+/// `is_such`, by its access method and the keys before the column.
+unsafe fn some_index_has(
+    query: *mut pg_sys::Query,
+    column: *mut pg_sys::Var,
+    is_such: impl Fn(&pg_sys::IndexAmRoutine, &[pg_sys::AttrNumber]) -> bool,
+) -> bool {
     if (*column).varlevelsup != 0 {
         return false;
     }
@@ -1160,7 +1425,10 @@ unsafe fn ordered_index_has(query: *mut pg_sys::Query, column: *mut pg_sys::Var)
                 .indkey
                 .values
                 .as_slice((*(*index).rd_index).indnkeyatts as usize);
-            let has = (*(*index).rd_indam).amcanorder && keys.contains(&(*column).varattno);
+            let has = keys
+                .iter()
+                .position(|&key| key == (*column).varattno)
+                .is_some_and(|at| is_such(&*(*index).rd_indam, &keys[..at]));
             pg_sys::index_close(index, pg_sys::NoLock as c_int);
             has
         });
@@ -1390,10 +1658,14 @@ unsafe fn keys_cte(allowed_among_keys: *mut pg_sys::Query) -> *mut pg_sys::Commo
 unsafe fn null_columns(query: *mut pg_sys::Query) -> String {
     PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList)
         .iter_ptr()
+        .filter(|&entry| !(*entry).resjunk)
         .enumerate()
         .map(|(i, entry)| {
             let column = (*entry).expr.cast::<pg_sys::Node>();
-            let column_type = pg_sys::format_type_be(pg_sys::exprType(column));
+            let column_type = pg_sys::format_type_with_typemod(
+                pg_sys::exprType(column),
+                pg_sys::exprTypmod(column),
+            );
             let collation = pg_sys::exprCollation(column);
             format!(
                 "null::{column_type}{collation} as k{n}",

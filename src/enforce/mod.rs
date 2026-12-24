@@ -289,7 +289,7 @@ unsafe fn rewrite_query(
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
     }
-    inline::add_rule_filters(
+    let few_keys = inline::add_rule_filters(
         query,
         rewrite.as_written,
         rewrite.rule_filters,
@@ -303,6 +303,9 @@ unsafe fn rewrite_query(
         table.rtindex = pg_sys::list_length((*query).rtable);
         let from_list = &raw mut (*(*query).jointree).fromlist;
         *from_list = pg_sys::lappend(*from_list, table.into_pg().cast());
+    }
+    if let Some(few_keys) = few_keys {
+        inline::fetch_rows_of_few_keys(query, few_keys);
     }
     rewrite.calls
 }

@@ -529,6 +529,18 @@ pub struct RowFilter {
     pub any_rule_allows: Rc<str>,
     /// The name of the CTE that its CTEs read the key of each row from, if they do.
     pub row_keys_cte_name: Option<Rc<str>>,
+    /// The lists of what the rules that allow match: a key matching none is not allowed.
+    pub allow_lists: Vec<AllowList>,
+}
+
+/// A CTE of a row filter listing the values of key `fields` that rules allow, as columns named
+/// as the key is, or the prefixes of the one field if `by_prefix`. With no field, it has a row
+/// where a rule allows every key.
+#[derive(Clone)]
+pub struct AllowList {
+    pub cte_name: Rc<str>,
+    pub fields: Vec<usize>,
+    pub by_prefix: bool,
 }
 
 /// A list of what the rules that allow match through some arms: the key `fields` they name, or
@@ -2086,6 +2098,7 @@ impl Model {
                 let row_keys_cte_name = format!("enforce{ordinal}_row_keys");
                 let row_keys = format!("{row_keys_cte_name} keys");
                 let mut names: Vec<String> = vec![];
+                let mut allow_lists = vec![];
                 let (list_ctes, tests, row_key_tests): (Vec<_>, Vec<_>, Vec<_>) = lists
                     .iter()
                     .map(|(list, queries)| {
@@ -2103,6 +2116,11 @@ impl Model {
                             1 => name,
                             n => format!("{name}_{n}"),
                         };
+                        allow_lists.push(AllowList {
+                            cte_name: name.as_str().into(),
+                            fields: list.fields.clone(),
+                            by_prefix: list.by_prefix,
+                        });
                         let columns = if list.by_prefix {
                             "prefix".to_owned()
                         } else {
@@ -2252,6 +2270,7 @@ impl Model {
                         .into(),
                     any_rule_allows: any_rule("allow").into(),
                     row_keys_cte_name: denies.then(|| row_keys_cte_name.into()),
+                    allow_lists,
                 }
             });
         Ok(AllowedQuery {

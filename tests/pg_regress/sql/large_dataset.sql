@@ -119,7 +119,8 @@ reset client_min_messages;
 explain (costs off) select id :many order by 1 - score desc limit 5;
 explain (costs off) select id :owner order by 1 - score desc limit 5;
 
--- The top 5 by a column that an index orders: the scan stops at the limit.
+-- The top 5 by a column that an index orders: the scan stops at the limit. The other branch
+-- would fetch the chunks of few documents by key.
 set client_min_messages = debug1;
 explain (costs off) select id :many order by id limit 5;
 reset client_min_messages;

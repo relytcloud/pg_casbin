@@ -1782,6 +1782,127 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == \"*\") && (p2.sub == \"*\" || g(r2.
         }
     }
 
+    /// A top-k whose rows a check filters by what its rules match fetches the rows of the keys
+    /// instead where the rules of the subject name few, themselves or through a role, and match
+    /// no other, by an index that the key column leads: a key that is the column, or a prefix
+    /// and a cast of it. It returns the rows the function allows either way.
+    #[pg_test]
+    fn enforce_fetches_the_rows_of_few_keys() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act, parent
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj) || g2(r.parent, p.obj))
+";
+        let many = (1..=150)
+            .map(|doc| format!("p, many, doc:{doc}, read, allow, 5\n"))
+            .join("");
+        let policy = format!(
+            "p, few, doc:3, read, allow, 5\np, few, doc:40, read, allow, 5\n\
+             p, few, doc:07, read, allow, 5\n\
+             p, fenced, doc:40, read, deny, 1\n\
+             p, owner, doc:*, read, allow, 9\np, project, project:d1, read, allow, 5\n\
+             p, folder, folder:f, read, allow, 5\n{many}\
+             g, u_few, few\ng, u_fenced, few\ng, u_fenced, fenced\ng, u_owner, owner\n\
+             g, u_few_and_project, few\ng, u_few_and_project, project\n\
+             g, u_folder, folder\ng, u_many, many\n\
+             g2, doc:5, folder:f\ng2, doc:6, folder:f"
+        );
+        let effects = [
+            ("few_allow", "some(where (p.eft == allow))"),
+            ("few_priority", "priority(p.eft) || deny"),
+        ];
+        for (model, effect) in effects {
+            setup(model, &CONF.replace("{effect}", effect), &policy);
+        }
+        Spi::run(
+            "create table few_chunks (id int primary key, dataset text, doc int, key text, rank int);
+             insert into few_chunks
+               select g, case when g % 3 = 0 then 'd2' else 'd1' end, nullif(g % 200, 13),
+                 'doc:' || nullif(g % 200, 13), g * 7 % 1009
+               from generate_series(1, 2000) g;
+             create index few_chunks_rank on few_chunks (rank);
+             create index few_chunks_doc on few_chunks (doc);
+             create index few_chunks_key on few_chunks (key);
+             analyze few_chunks;",
+        )
+        .unwrap();
+        let keys = ["c.key", "'doc:' || c.doc::text"];
+        let tails = [
+            "order by c.rank, c.id limit 7",
+            "order by c.rank desc, c.id limit 3 offset 2",
+        ];
+        let top_k = |model: &str, forced: &str, user: &str, key: &str, tail: &str| {
+            format!(
+                "select c.id::text from few_chunks c where c.id > 20 and pgcasbin.enforce(\
+                 array['{user}', {key}, 'read', 'project:' || c.dataset], '{model}'{forced}) {tail}"
+            )
+        };
+        let users = [
+            "u_few",
+            "u_fenced",
+            "u_owner",
+            "u_few_and_project",
+            "u_folder",
+            "u_many",
+            "nobody",
+        ];
+        for (model, _) in effects {
+            for user in users {
+                for key in keys {
+                    for tail in tails {
+                        let inlined = top_k(model, "", user, key, tail);
+                        assert_eq!(
+                            texts(&inlined),
+                            texts(&top_k(model, " || ''", user, key, tail)),
+                            "{inlined}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            texts(&top_k("few_allow", "", "u_few", keys[1], tails[0])).len(),
+            7
+        );
+        let scans = |user: &str, key: &str| {
+            texts(&format!(
+                "explain (analyze, costs off, timing off, summary off, buffers off) {top_k}",
+                top_k = top_k("few_priority", "", user, key, tails[0])
+            ))
+            .into_iter()
+            .filter(|line| line.contains(" on few_chunks c"))
+            .join("\n")
+        };
+        // The rows of few keys are looked up, by the column that the key is written from.
+        for (key, index) in keys.into_iter().zip(["few_chunks_key", "few_chunks_doc"]) {
+            for user in ["u_few", "u_fenced", "u_folder"] {
+                let scans = scans(user, key);
+                assert!(
+                    scans.contains(&format!("Scan using {index} on few_chunks c (actual"))
+                        || scans.contains("Bitmap Heap Scan on few_chunks c (actual"),
+                    "{user} {key}: {scans}"
+                );
+            }
+            // Many keys, a prefix or a project: the rows are filtered in their order.
+            for user in ["u_many", "u_owner", "u_few_and_project"] {
+                let scans = scans(user, key);
+                assert!(
+                    scans.contains("Scan on few_chunks c (never executed)")
+                        && scans.contains("Scan using few_chunks_rank on few_chunks c_1 (actual"),
+                    "{user}: {scans}"
+                );
+            }
+        }
+    }
+
     /// A key that is a cast or a constant prefix or suffix of an operand decides as the function
     /// does, by rules written as the key is and by others, and joins the allowed keys by the
     /// operand.
