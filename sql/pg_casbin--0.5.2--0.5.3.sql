@@ -1,0 +1,1 @@
+-- 0.5.3 changes how checks are inlined into queries, and no SQL object.

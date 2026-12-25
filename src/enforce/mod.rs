@@ -186,6 +186,11 @@ struct Rewrite {
     where_quals: Vec<*mut pg_sys::Node>,
     /// The allowed keys that checks join with the query's rows, to add to its FROM.
     allowed_from_items: Vec<*mut pg_sys::RangeTblEntry>,
+    /// The calls that filter the query's rows by what the rules match (see
+    /// `inline::row_filtered_calls`).
+    row_filtered_calls: Vec<*mut pg_sys::Node>,
+    /// What the checks that replaced them add to the query.
+    rule_filters: inline::RuleFilters,
     /// The checks that replaced calls of this query level.
     checks: Vec<*mut pg_sys::Node>,
     /// Set when subqueries were inserted into this query level.
@@ -242,6 +247,16 @@ unsafe fn rewrite_query(
             collect_filtering_calls(qual);
         }
     }
+    let row_filtered_calls = match (*query).jointree.as_ref() {
+        Some(jointree) => {
+            let where_calls = inline::conjuncts(jointree.quals, &[])
+                .into_iter()
+                .filter(|&qual| is_enforce(qual))
+                .collect::<Vec<_>>();
+            inline::row_filtered_calls(query, &where_calls, enclosing_reads)
+        }
+        None => vec![],
+    };
     let mut rewrite = Rewrite {
         as_written: pg_sys::copyObjectImpl(query.cast()).cast(),
         reading_levels: if inline::reads_only(query) {
@@ -260,6 +275,8 @@ unsafe fn rewrite_query(
             _ => vec![],
         },
         allowed_from_items: vec![],
+        row_filtered_calls,
+        rule_filters: inline::RuleFilters::default(),
         checks: vec![],
         sublinks: false,
     };
@@ -272,6 +289,12 @@ unsafe fn rewrite_query(
     if rewrite.sublinks {
         (*query).hasSubLinks = true;
     }
+    let few_keys = inline::add_rule_filters(
+        query,
+        rewrite.as_written,
+        rewrite.rule_filters,
+        enclosing_reads,
+    );
     inline::filter_top_k_by_allowed_among_keys(query, &rewrite.checks);
     inline::select_allowed_read_once(query, &rewrite.checks);
     for from_item in rewrite.allowed_from_items {
@@ -280,6 +303,9 @@ unsafe fn rewrite_query(
         table.rtindex = pg_sys::list_length((*query).rtable);
         let from_list = &raw mut (*(*query).jointree).fromlist;
         *from_list = pg_sys::lappend(*from_list, table.into_pg().cast());
+    }
+    if let Some(few_keys) = few_keys {
+        inline::fetch_rows_of_few_keys(query, few_keys);
     }
     rewrite.calls
 }
@@ -322,6 +348,7 @@ unsafe extern "C-unwind" fn mutate(
                 .where_quals
                 .contains(&node)
                 .then_some(&mut rewrite.allowed_from_items);
+            let filters_by_rules = rewrite.row_filtered_calls.contains(&node);
             inline::check(
                 node.cast(),
                 rewrite.as_written,
@@ -329,6 +356,7 @@ unsafe extern "C-unwind" fn mutate(
                 filters_rows,
                 enclosing_reads,
                 allowed_from_items,
+                filters_by_rules.then_some(&mut rewrite.rule_filters),
                 ordinal,
             )
             .inspect(|&check| {

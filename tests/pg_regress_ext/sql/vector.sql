@@ -89,8 +89,8 @@ select sub, count(*) as results,
   count(*) filter (where (sub, id) in (select * from exact)) >= 9 as recall_90
 from ann group by sub order by sub;
 
--- A check that matches paths decides those of the items. The search filters the rows of its
--- index by the paths allowed among them, and stops at the limit.
+-- A check that matches paths: the search filters the rows of its index by the paths and
+-- prefixes the rules allow, and stops at the limit.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act

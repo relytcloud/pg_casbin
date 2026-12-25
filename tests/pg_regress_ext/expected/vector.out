@@ -233,8 +233,8 @@ from ann group by sub order by sub;
  u50 |      10 | t         | t
 (4 rows)
 
--- A check that matches paths decides those of the items. The search filters the rows of its
--- index by the paths allowed among them, and stops at the limit.
+-- A check that matches paths: the search filters the rows of its index by the paths and
+-- prefixes the rules allow, and stops at the limit.
 select pgcasbin.create_model($$
 [request_definition]
 r = sub, obj, act
@@ -274,108 +274,65 @@ where pgcasbin.enforce(array['u11', '/f/' || item.folder || '/' || item.id, 'rea
 order by emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'
 limit 10;
 DEBUG:  pgcasbin rewrote the query as:
- WITH keys(r_obj) AS NOT MATERIALIZED (
-         SELECT key_domain.r_obj
-           FROM ( SELECT ((('/f/'::text || item_1.folder) || '/'::text) || item_1.id) COLLATE "C" AS r_obj
-                   FROM item item_1) key_domain
-        ), enforce1_p_rules(id, obj) AS NOT MATERIALIZED (
+ WITH enforce1_p_rules(id, obj) AS MATERIALIZED (
          SELECT p.id,
             p.obj
            FROM pgcasbin.rule_paths__p p
              JOIN pgcasbin._role_closure_paths__g g_closure ON g_closure.member = 'u11'::text AND g_closure.role = p.sub
           WHERE 'read'::text = p.act
-        ), enforce1_p_keys(r_obj) AS (
-         WITH unnamed_key_rules AS MATERIALIZED (
-                 SELECT
-                   FROM enforce1_p_rules p
-                  WHERE strpos(p.obj, '*'::text) > 0
-                )
-         SELECT keys.r_obj
-           FROM keys
-          WHERE (EXISTS ( SELECT
-                   FROM unnamed_key_rules))
-        UNION
-         SELECT keys.r_obj
-           FROM keys
-          WHERE ((keys.r_obj COLLATE "default") IN ( SELECT p.obj AS r_obj
-                   FROM enforce1_p_rules p)) AND NOT (EXISTS ( SELECT
-                   FROM unnamed_key_rules))
-        ), enforce1_p_allowed(r_obj) AS MATERIALIZED (
-         SELECT keys.r_obj
-           FROM enforce1_p_keys keys
-             JOIN enforce1_p_rules p ON (keys.r_obj COLLATE "default") = p.obj
-        UNION ALL
-         SELECT keys.r_obj
-           FROM enforce1_p_keys keys
-             JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1))
+        ), enforce1_p_allow_obj(r_obj) AS (
+         SELECT p.obj AS r_obj
+           FROM enforce1_p_rules p
+        ), enforce1_p_allow_obj_prefix(prefix) AS (
+         SELECT "left"(p.obj, strpos(p.obj, '*'::text) - 1) AS r_obj
+           FROM enforce1_p_rules p
+          WHERE strpos(p.obj, '*'::text) > 0
         )
  SELECT id
    FROM item
-  WHERE (EXISTS ( SELECT
-           FROM enforce1_p_allowed)) AND COALESCE((((('/f/'::text || folder) || '/'::text) || id) COLLATE "default" IN ( SELECT enforce1_p_allowed.r_obj
-           FROM enforce1_p_allowed)), false)
+  WHERE COALESCE(((('/f/'::text || folder) || '/'::text) || id) IS NOT NULL AND ((((('/f/'::text || folder) || '/'::text) || id) COLLATE "default" IN ( SELECT enforce1_p_allow_obj.r_obj
+           FROM enforce1_p_allow_obj)) OR ((((('/f/'::text || folder) || '/'::text) || id) COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+           FROM enforce1_p_allow_obj_prefix))))), false) AND (EXISTS ( SELECT
+           FROM enforce1_p_rules p)) AND (EXISTS ( SELECT
+           FROM item item_1
+          WHERE COALESCE(((('/f/'::text || item_1.folder) || '/'::text) || item_1.id) IS NOT NULL AND ((((('/f/'::text || item_1.folder) || '/'::text) || item_1.id) COLLATE "default" IN ( SELECT enforce1_p_allow_obj.r_obj
+                   FROM enforce1_p_allow_obj)) OR ((((('/f/'::text || item_1.folder) || '/'::text) || item_1.id) COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+                   FROM enforce1_p_allow_obj_prefix))))), false)))
   ORDER BY (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
  LIMIT 10
-                                                           QUERY PLAN                                                            
----------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                 QUERY PLAN                                                                                                                                                  
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   CTE enforce1_p_keys
-     ->  HashAggregate
-           Group Key: ((((('/f/'::text || (item_1.folder)::text) || '/'::text) || item_1.id))::text)
-           CTE unnamed_key_rules
-             ->  Nested Loop
-                   ->  Seq Scan on _role_closure_paths__g g_closure
-                         Filter: (member = 'u11'::text)
-                   ->  Index Only Scan using rule_paths__p_casbin4 on rule_paths__p p
-                         Index Cond: ((sub = g_closure.role) AND (act = 'read'::text))
-           ->  Append
-                 ->  Result
-                       One-Time Filter: (InitPlan 2).col1
-                       InitPlan 2
-                         ->  CTE Scan on unnamed_key_rules
-                       ->  Seq Scan on item item_1
-                 ->  Result
-                       One-Time Filter: (NOT (InitPlan 3).col1)
-                       InitPlan 3
-                         ->  CTE Scan on unnamed_key_rules unnamed_key_rules_1
-                       ->  Hash Semi Join
-                             Hash Cond: (((('/f/'::text || (item_2.folder)::text) || '/'::text) || item_2.id) = p_1.obj)
-                             ->  Seq Scan on item item_2
-                             ->  Hash
-                                   ->  Nested Loop
-                                         ->  Seq Scan on _role_closure_paths__g g_closure_1
-                                               Filter: (member = 'u11'::text)
-                                         ->  Index Scan using rule_paths__p_casbin2 on rule_paths__p p_1
-                                               Index Cond: ((act = 'read'::text) AND (sub = g_closure_1.role))
-   CTE enforce1_p_allowed
-     ->  Append
-           ->  Hash Join
-                 Hash Cond: ((keys.r_obj)::text = p_2.obj)
-                 ->  CTE Scan on enforce1_p_keys keys
-                 ->  Hash
-                       ->  Nested Loop
-                             ->  Seq Scan on _role_closure_paths__g g_closure_2
-                                   Filter: (member = 'u11'::text)
-                             ->  Index Scan using rule_paths__p_casbin2 on rule_paths__p p_2
-                                   Index Cond: ((act = 'read'::text) AND (sub = g_closure_2.role))
-           ->  Nested Loop
-                 Join Filter: starts_with(keys_1.r_obj, "left"(p_3.obj, (strpos(p_3.obj, '*'::text) - 1)))
-                 ->  Nested Loop
-                       ->  Seq Scan on _role_closure_paths__g g_closure_3
-                             Filter: (member = 'u11'::text)
-                       ->  Index Only Scan using rule_paths__p_casbin4 on rule_paths__p p_3
-                             Index Cond: ((sub = g_closure_3.role) AND (act = 'read'::text))
-                 ->  CTE Scan on enforce1_p_keys keys_1
+   CTE enforce1_p_rules
+     ->  Nested Loop
+           ->  Seq Scan on _role_closure_paths__g g_closure
+                 Filter: (member = 'u11'::text)
+           ->  Index Scan using rule_paths__p_casbin2 on rule_paths__p p
+                 Index Cond: ((act = 'read'::text) AND (sub = g_closure.role))
+   CTE enforce1_p_allow_obj
+     ->  CTE Scan on enforce1_p_rules p_1
+   CTE enforce1_p_allow_obj_prefix
+     ->  CTE Scan on enforce1_p_rules p_2
+           Filter: (strpos(obj, '*'::text) > 0)
+   InitPlan 5
+     ->  CTE Scan on enforce1_p_allow_obj_prefix
    InitPlan 6
-     ->  CTE Scan on enforce1_p_allowed
+     ->  CTE Scan on enforce1_p_rules p_3
+   InitPlan 9
+     ->  Seq Scan on item item_1
+           Filter: COALESCE(((((('/f/'::text || (folder)::text) || '/'::text) || id) IS NOT NULL) AND ((ANY (((('/f/'::text || (folder)::text) || '/'::text) || id) = (hashed SubPlan 7).col1)) OR ((((('/f/'::text || (folder)::text) || '/'::text) || id))::text ^@ ANY ((InitPlan 8).col1)))), false)
+           InitPlan 8
+             ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_1
+           SubPlan 7
+             ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_1
    ->  Result
-         One-Time Filter: (InitPlan 6).col1
+         One-Time Filter: ((InitPlan 6).col1 AND (InitPlan 9).col1)
          ->  Index Scan using item_emb_idx on item
                Order By: (emb <-> '[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]'::vector)
-               Filter: COALESCE((ANY (((('/f/'::text || (folder)::text) || '/'::text) || id) = (hashed SubPlan 7).col1)), false)
-               SubPlan 7
-                 ->  CTE Scan on enforce1_p_allowed enforce1_p_allowed_1
-(57 rows)
+               Filter: COALESCE(((((('/f/'::text || (folder)::text) || '/'::text) || id) IS NOT NULL) AND ((ANY (((('/f/'::text || (folder)::text) || '/'::text) || id) = (hashed SubPlan 4).col1)) OR ((((('/f/'::text || (folder)::text) || '/'::text) || id))::text ^@ ANY ((InitPlan 5).col1)))), false)
+               SubPlan 4
+                 ->  CTE Scan on enforce1_p_allow_obj
+(30 rows)
 
 reset client_min_messages;
 select pgcasbin.drop_model('paths');
