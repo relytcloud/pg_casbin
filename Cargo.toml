@@ -1,6 +1,6 @@
 [package]
 name = "pg_casbin"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 description = "Casbin-compatible authorization inside Postgres"
 license = "Apache-2.0"
