@@ -661,9 +661,9 @@ UNION ALL
                                    ->  Subquery Scan on "*SELECT* 2"
                                          ->  Nested Loop
                                                Join Filter: starts_with(keys_3.r_obj, "left"(p_8.obj, (strpos(p_8.obj, '*'::text) - 1)))
+                                               ->  CTE Scan on enforce1_p_deny_matched keys_3
                                                ->  CTE Scan on enforce1_p_rules p_8
                                                      Filter: (strpos(obj, '*'::text) > 0)
-                                               ->  CTE Scan on enforce1_p_deny_matched keys_3
    CTE enforce1_p_allow_obj_few
      ->  Result
            InitPlan 11

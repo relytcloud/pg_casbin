@@ -1611,9 +1611,9 @@ UNION ALL
                              Filter: (eft = 'deny'::text)
            ->  Nested Loop
                  Join Filter: starts_with(keys_9.r_obj, "left"(p2_8.obj, (strpos(p2_8.obj, '*'::text) - 1)))
+                 ->  CTE Scan on enforce2_p2_keys keys_9
                  ->  CTE Scan on enforce2_p2_rules p2_8
                        Filter: ((eft = 'deny'::text) AND (strpos(obj, '*'::text) > 0))
-                 ->  CTE Scan on enforce2_p2_keys keys_9
            ->  Hash Join
                  Hash Cond: ((keys_10.r_obj)::text = g2_closure_5.member)
                  ->  CTE Scan on enforce2_p2_keys keys_10
@@ -1651,9 +1651,9 @@ UNION ALL
                                    ->  Subquery Scan on "*SELECT* 2_4"
                                          ->  Nested Loop
                                                Join Filter: starts_with(keys_13.r_obj, "left"(p2_12.obj, (strpos(p2_12.obj, '*'::text) - 1)))
+                                               ->  CTE Scan on enforce2_p2_deny_matched keys_13
                                                ->  CTE Scan on enforce2_p2_rules p2_12
                                                      Filter: (strpos(obj, '*'::text) > 0)
-                                               ->  CTE Scan on enforce2_p2_deny_matched keys_13
                                    ->  Subquery Scan on "*SELECT* 3_3"
                                          ->  Hash Join
                                                Hash Cond: ((keys_14.r_obj)::text = g2_closure_6.member)

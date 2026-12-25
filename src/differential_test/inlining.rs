@@ -1767,7 +1767,11 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == \"*\") && (p2.sub == \"*\" || g(r2.
                     && plan
                         .iter()
                         .filter(|line| line.contains("Scan") && line.contains(" on rf_chunks c_"))
-                        .all(|line| line.contains("never executed") || line.contains("rows=1 ")),
+                        .all(|line| {
+                            ["never executed", "rows=1 ", "rows=1.00 "]
+                                .iter()
+                                .any(|rows| line.contains(rows))
+                        }),
                 "{plan:#?}"
             );
         }
@@ -1921,7 +1925,7 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         .join("\n");
         assert!(
             joined_plan.contains("Subquery Scan on first_rows (actual")
-                && !joined_plan.contains("Subquery Scan on first_rows (actual rows=0 "),
+                && !joined_plan.contains("Subquery Scan on first_rows (actual rows=0"),
             "{joined_plan}"
         );
         let scans = |user: &str, key: &str| {
