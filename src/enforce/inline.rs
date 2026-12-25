@@ -471,7 +471,10 @@ pub(super) struct RuleFilters {
 }
 
 /// The most keys whose rows a top-k fetches, where it would otherwise filter those of a scan.
-const FEW_KEYS: usize = 100;
+const FEW_KEYS: usize = 10_000;
+
+/// The rows that a top-k reads in its order before it fetches those of few keys instead.
+const FIRST_ROWS: i64 = 1000;
 
 /// The keys a check allows, where its rules name at most `FEW_KEYS` and match no other.
 pub(super) struct FewKeys {
@@ -481,6 +484,8 @@ pub(super) struct FewKeys {
     is_listed: *mut pg_sys::Node,
     /// The test of the query that some row passes its checks, which reads its rows.
     any_row_passes: Option<*mut pg_sys::Node>,
+    /// The checks of the query that filter its rows by what the rules match.
+    filters: Vec<*mut pg_sys::Node>,
 }
 
 /// The key of a call with request `fields`, and the allowed query of its check at place
@@ -745,6 +750,7 @@ unsafe fn filter_rows_by_rules(
             are_few,
             is_listed,
             any_row_passes: None,
+            filters: vec![],
         });
     }
     condition
@@ -831,6 +837,7 @@ pub(super) unsafe fn add_rule_filters(
     );
     few_keys.map(|few_keys| FewKeys {
         any_row_passes,
+        filters: rule_filters.filters,
         ..few_keys
     })
 }
@@ -838,25 +845,36 @@ pub(super) unsafe fn add_rule_filters(
 /// Turns `query`, a top-k whose rows a check filters by what its rules match, into
 ///
 /// ```sql
-/// WITH <its CTEs>
-/// (SELECT .. WHERE .. AND <few_keys are few> AND column = ANY (<them>) ORDER BY .. LIMIT k)
+/// WITH <its CTEs>, enforce_first_rows AS MATERIALIZED (
+///   SELECT .. FROM (SELECT .. WHERE .. AND <few_keys are few> ORDER BY .. LIMIT <FIRST_ROWS>)
+///   WHERE <the checks> ORDER BY .. LIMIT k)
+/// SELECT * FROM enforce_first_rows WHERE <they are k>
+/// UNION ALL
+/// (SELECT .. WHERE .. AND <few_keys are few> AND <they are not k> AND column = ANY (<few_keys>)
+///  ORDER BY .. LIMIT k)
 /// UNION ALL
 /// (SELECT .. WHERE .. AND NOT <few_keys are few> AND <some row passes> ORDER BY .. LIMIT k)
 /// ```
 ///
-/// One of the two returns rows, as a choose-plan operator would have it. A subject allowed few
-/// keys has few of the first rows in any order: a scan in that of the top-k reads most rows to
-/// find them, where an index gives the rows of each key at once.
+/// One of the three returns rows, as a choose-plan operator would have it. A scan in the order
+/// of the top-k reads most rows to find those of few keys, unless they are among the first:
+/// past `FIRST_ROWS`, an index gives the rows of each key at once.
 pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys: FewKeys) {
     let columns = PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList)
         .iter_ptr()
         .filter(|&entry| !(*entry).resjunk)
         .collect_vec();
     // A UNION has columns of types that a value can be cast to.
-    if columns.iter().any(|&column| {
+    let has_pseudo_type = columns.iter().any(|&column| {
         pg_sys::get_typtype(pg_sys::exprType((*column).expr.cast()))
             == pg_sys::TYPTYPE_PSEUDO as c_char
-    }) {
+    });
+    // The rows are read up to twice.
+    if has_pseudo_type
+        || pg_sys::contain_volatile_functions(query.cast())
+        || pg_sys::contain_var_clause((*query).limitCount)
+        || pg_sys::contain_var_clause((*query).limitOffset)
+    {
         return;
     }
     let quals = &raw mut (*(*query).jointree).quals;
@@ -865,6 +883,11 @@ pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys:
             .into_iter()
             .filter(|&qual| Some(qual) != few_keys.any_row_passes),
     );
+    let FirstRows {
+        cte: first_rows_cte,
+        if_k: first_rows,
+        are_not_k,
+    } = first_rows(query, &few_keys);
     let branch = |quals: Vec<*mut pg_sys::Node>| {
         let branch = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
         (*branch).cteList = null_mut();
@@ -875,7 +898,8 @@ pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys:
     };
     let not_few = pg_sys::make_notclause(pg_sys::copyObjectImpl(few_keys.are_few.cast()).cast());
     let branches = [
-        branch(vec![few_keys.are_few, few_keys.is_listed]),
+        first_rows,
+        branch(vec![few_keys.are_few, are_not_k, few_keys.is_listed]),
         branch(
             std::iter::once(not_few.cast())
                 .chain(few_keys.any_row_passes)
@@ -891,15 +915,19 @@ pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys:
         (*entry).resorigtbl = (*column).resorigtbl;
         (*entry).resorigcol = (*column).resorigcol;
     }
+    pg_sys::IncrementVarSublevelsUp((*first_rows_cte).ctequery, 1, 1);
     // The CTEs of the query are those of the union, one query above each branch.
-    for branch in branches {
+    for branch in branches
+        .into_iter()
+        .chain([(*first_rows_cte).ctequery.cast()])
+    {
         let mut references = CteReferences {
             levels_up: 0,
             visit: &mut |reference: *mut pg_sys::RangeTblEntry| (*reference).ctelevelsup += 1,
         };
         visit_cte_references(branch.cast(), (&raw mut references).cast());
     }
-    (*union).cteList = (*query).cteList;
+    (*union).cteList = pg_sys::lappend((*query).cteList, first_rows_cte.cast());
     (*union).hasRecursive = (*query).hasRecursive;
     (*union).hasRowSecurity = (*query).hasRowSecurity;
     (*union).querySource = (*query).querySource;
@@ -926,6 +954,235 @@ pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys:
         },
     };
     visit_cte_references(query.cast(), (&raw mut references).cast());
+}
+
+/// The rows of a top-k that pass its checks among the first in its order.
+struct FirstRows {
+    /// `enforce_first_rows`, as a CTE of the top-k.
+    cte: *mut pg_sys::CommonTableExpr,
+    /// `SELECT * FROM enforce_first_rows`, where they are the k of the top-k: its result.
+    if_k: *mut pg_sys::Query,
+    /// Whether they are fewer: a condition reading no row.
+    are_not_k: *mut pg_sys::Node,
+}
+
+/// For `query`, a top-k whose WHERE holds the checks of `few_keys`, the first rows of
+///
+/// ```sql
+/// WITH enforce_first_rows AS MATERIALIZED (
+///   SELECT .. FROM (SELECT <columns> WHERE .. AND <few_keys are few> ORDER BY ..
+///                   LIMIT <FIRST_ROWS>) first_rows
+///   WHERE <the checks> ORDER BY .. LIMIT k)
+/// SELECT * FROM enforce_first_rows WHERE int8eq((SELECT count(*) FROM enforce_first_rows), k)
+/// ```
+///
+/// The checks filter the rows that the other conditions leave, read in the order of the top-k
+/// up to a constant that the planner sees.
+unsafe fn first_rows(query: *mut pg_sys::Query, few_keys: &FewKeys) -> FirstRows {
+    let is_filter = conjuncts((*(*query).jointree).quals, &[])
+        .into_iter()
+        .map(|qual| few_keys.filters.contains(&qual))
+        .collect_vec();
+    let quals_of = |query: *mut pg_sys::Query, filters: bool| {
+        conjuncts((*(*query).jointree).quals, &[])
+            .into_iter()
+            .zip(&is_filter)
+            .filter(move |&(_, &is_filter)| is_filter == filters)
+            .map(|(qual, _)| qual)
+    };
+    let scan = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
+    let top_k = pg_sys::copyObjectImpl(query.cast()).cast::<pg_sys::Query>();
+    let filters = make_and(quals_of(top_k, true));
+
+    // The scan returns the expressions it orders by, then the columns that the top-k reads.
+    let orderings = PgList::<pg_sys::SortGroupClause>::from_pg((*scan).sortClause)
+        .iter_ptr()
+        .map(|sort| {
+            let ordering = pg_sys::get_sortgroupclause_expr(sort, (*scan).targetList);
+            (ordering, (*sort).tleSortGroupRef)
+        })
+        .collect_vec();
+    let is_column = |read: *mut pg_sys::Node, column: *mut pg_sys::Node| {
+        let (read, column) = (read.cast::<pg_sys::Var>(), column.cast::<pg_sys::Var>());
+        is_node(column.cast(), NodeTag::T_Var)
+            && (*read).varno == (*column).varno
+            && (*read).varattno == (*column).varattno
+    };
+    let reads = [(*top_k).targetList.cast::<pg_sys::Node>(), filters]
+        .into_iter()
+        .flat_map(|node| {
+            PgList::<pg_sys::Node>::from_pg(pg_sys::pull_vars_of_level(node, 0))
+                .iter_ptr()
+                .collect_vec()
+        })
+        .fold(vec![], |mut reads: Vec<*mut pg_sys::Node>, read| {
+            let listed = orderings
+                .iter()
+                .map(|&(ordering, _)| ordering)
+                .chain(reads.iter().copied());
+            if !listed.into_iter().any(|column| is_column(read, column)) {
+                let column = pg_sys::copyObjectImpl(read.cast()).cast::<pg_sys::Var>();
+                (*column).varlevelsup = 0;
+                reads.push(column.cast());
+            }
+            reads
+        });
+    let scan_columns = orderings
+        .into_iter()
+        .chain(reads.into_iter().map(|read| (read, 0)))
+        .collect_vec();
+    let tables = (*scan).rtable;
+    let column_name = |column: *mut pg_sys::Node| {
+        if !is_node(column, NodeTag::T_Var) {
+            return c"ordering".as_ptr().cast_mut();
+        }
+        let column = column.cast::<pg_sys::Var>();
+        let table = PgList::<pg_sys::RangeTblEntry>::from_pg(tables)
+            .get_ptr((*column).varno as usize - 1)
+            .expect("the range table entry of a column");
+        pg_sys::get_rte_attribute_name(table, (*column).varattno)
+    };
+    (*scan).targetList =
+        scan_columns
+            .iter()
+            .enumerate()
+            .fold(null_mut(), |list, (n, &(column, sort_reference))| {
+                let entry = pg_sys::makeTargetEntry(
+                    pg_sys::copyObjectImpl(column.cast()).cast(),
+                    n as pg_sys::AttrNumber + 1,
+                    column_name(column),
+                    false,
+                );
+                (*entry).ressortgroupref = sort_reference;
+                pg_sys::lappend(list, entry.cast())
+            });
+    let are_few = pg_sys::copyObjectImpl(few_keys.are_few.cast()).cast();
+    (*(*scan).jointree).quals = make_and(quals_of(scan, false).chain([are_few]));
+    (*scan).limitCount = pg_sys::makeConst(
+        pg_sys::INT8OID,
+        -1,
+        pg_sys::InvalidOid,
+        size_of::<i64>() as c_int,
+        pg_sys::Datum::from(FIRST_ROWS),
+        false,
+        true,
+    )
+    .cast();
+    (*scan).limitOffset = null_mut();
+    (*scan).limitOption = pg_sys::LimitOption::LIMIT_OPTION_COUNT;
+    (*scan).cteList = null_mut();
+    (*scan).hasRecursive = false;
+    // Its own query is the top-k's, one above it.
+    pg_sys::IncrementVarSublevelsUp(scan.cast(), 1, 1);
+    let mut references = CteReferences {
+        levels_up: 0,
+        visit: &mut |reference: *mut pg_sys::RangeTblEntry| (*reference).ctelevelsup += 1,
+    };
+    visit_cte_references(scan.cast(), (&raw mut references).cast());
+
+    let from_scan = parse_query("select from (select 1) first_rows", &[]);
+    let scan_item = PgList::<pg_sys::RangeTblEntry>::from_pg((*from_scan).rtable)
+        .get_ptr(0)
+        .expect("the FROM item");
+    (*scan_item).subquery = scan;
+    (*(*scan_item).eref).colnames = scan_columns.iter().fold(null_mut(), |list, &(column, _)| {
+        pg_sys::lappend(list, pg_sys::makeString(column_name(column)).cast())
+    });
+    let scan_columns = scan_columns
+        .into_iter()
+        .map(|(column, _)| column)
+        .collect_vec();
+    let mut columns = ScanColumns {
+        columns: &scan_columns,
+        is_column: &is_column,
+        depth: 0,
+    };
+    (*top_k).targetList =
+        read_scan_columns((*top_k).targetList.cast(), (&raw mut columns).cast()).cast();
+    (*top_k).rtable = (*from_scan).rtable;
+    (*top_k).rteperminfos = null_mut();
+    (*top_k).jointree = (*from_scan).jointree;
+    (*(*top_k).jointree).quals = read_scan_columns(filters, (&raw mut columns).cast());
+    (*top_k).cteList = null_mut();
+    (*top_k).hasRecursive = false;
+
+    let limit = [(*query).limitCount];
+    let if_k = parse_query(
+        &format!(
+            "with enforce_first_rows as materialized (select {columns}) \
+             select * from enforce_first_rows \
+             where int8eq((select count(*) from enforce_first_rows), $1) \
+               and int8eq((select count(*) from enforce_first_rows), $1) is not true",
+            columns = null_columns(query)
+        ),
+        &[pg_sys::INT8OID],
+    );
+    let (are_k, are_not_k) = conjuncts((*(*if_k).jointree).quals, &[])
+        .into_iter()
+        .map(|qual| inline_node(qual, &limit))
+        .collect_tuple()
+        .expect("the two tests");
+    (*(*if_k).jointree).quals = are_k;
+    let cte = PgList::<pg_sys::CommonTableExpr>::from_pg((*if_k).cteList)
+        .get_ptr(0)
+        .expect("the first rows");
+    (*cte).ctequery = top_k.cast();
+    (*if_k).cteList = null_mut();
+    FirstRows {
+        cte,
+        if_k,
+        are_not_k,
+    }
+}
+
+/// The columns that a subquery returns, for the query of its FROM to read instead of its tables.
+struct ScanColumns<'a> {
+    columns: &'a [*mut pg_sys::Node],
+    is_column: &'a dyn Fn(*mut pg_sys::Node, *mut pg_sys::Node) -> bool,
+    depth: u32,
+}
+
+/// Replaces what `context`, a `ScanColumns`, returns by the column of its subquery.
+#[pg_guard]
+unsafe extern "C-unwind" fn read_scan_columns(
+    node: *mut pg_sys::Node,
+    context: *mut c_void,
+) -> *mut pg_sys::Node {
+    if node.is_null() {
+        return node;
+    }
+    let scan = &mut *context.cast::<ScanColumns>();
+    let column = match (*node).type_ {
+        NodeTag::T_Var if (*node.cast::<pg_sys::Var>()).varlevelsup == scan.depth => scan
+            .columns
+            .iter()
+            .position(|&column| (scan.is_column)(node, column)),
+        NodeTag::T_Var | NodeTag::T_TargetEntry | NodeTag::T_List => None,
+        NodeTag::T_Query => {
+            scan.depth += 1;
+            let query =
+                pg_sys::query_tree_mutator_impl(node.cast(), Some(read_scan_columns), context, 0);
+            scan.depth -= 1;
+            return query.cast();
+        }
+        _ if scan.depth == 0 => scan
+            .columns
+            .iter()
+            .position(|&column| pg_sys::equal(node.cast(), column.cast())),
+        _ => None,
+    };
+    match column {
+        Some(n) => pg_sys::makeVar(
+            1,
+            n as pg_sys::AttrNumber + 1,
+            pg_sys::exprType(scan.columns[n]),
+            pg_sys::exprTypmod(scan.columns[n]),
+            pg_sys::exprCollation(scan.columns[n]),
+            scan.depth,
+        )
+        .cast(),
+        None => pg_sys::expression_tree_mutator_impl(node, Some(read_scan_columns), context),
+    }
 }
 
 /// `EXISTS (SELECT FROM <the rows of the query> WHERE <filters>)`, for the query `as_written`,
@@ -1359,7 +1616,7 @@ unsafe fn may_scan_in_order(query: *mut pg_sys::Query) -> bool {
 }
 
 /// Whether an index looks the rows of `query` up by values of `column`, one of its columns:
-/// one that has it as a key after none but columns that the WHERE gives a value.
+/// one that has it as its first key, or as a later one where the WHERE gives the first a value.
 unsafe fn looks_up_by(query: *mut pg_sys::Query, column: *mut pg_sys::Var) -> bool {
     let attribute_of_table = |operand: *mut pg_sys::Node| {
         let operand = pg_sys::strip_implicit_coercions(operand).cast::<pg_sys::Var>();
@@ -1395,7 +1652,10 @@ unsafe fn looks_up_by(query: *mut pg_sys::Query, column: *mut pg_sys::Var) -> bo
         })
         .collect_vec();
     some_index_has(query, column, |index_am, keys_before| {
-        index_am.amsearcharray && keys_before.iter().all(|key| with_value.contains(key))
+        index_am.amsearcharray
+            && keys_before
+                .first()
+                .is_none_or(|key| with_value.contains(key))
     })
 }
 

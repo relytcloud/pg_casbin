@@ -140,7 +140,8 @@ select count(*) from docs d where pgcasbin.enforce(array['frank', d.id, 'read'],
 -- A query that looks documents up by key decides those alone.
 select id from docs d where id in ('doc7', 'doc20000') and pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked');
 -- A top-k in the order of an index filters its rows by the documents the rules allow, and
--- stops at the limit, or fetches the documents by key where the rules name few.
+-- stops at the limit, or fetches the documents by key where the rules name few and too few
+-- of the first rows are theirs.
 set client_min_messages = debug1;
 explain (costs off)
 select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')

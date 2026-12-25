@@ -1784,8 +1784,9 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == \"*\") && (p2.sub == \"*\" || g(r2.
 
     /// A top-k whose rows a check filters by what its rules match fetches the rows of the keys
     /// instead where the rules of the subject name few, themselves or through a role, and match
-    /// no other, by an index that the key column leads: a key that is the column, or a prefix
-    /// and a cast of it. It returns the rows the function allows either way.
+    /// no other, and none passes among the first rows in its order, by an index with the key
+    /// column: a key that is the column, or a prefix and a cast of it. It returns the rows the
+    /// function allows either way, with a second check that denies one of the keys too.
     #[pg_test]
     fn enforce_fetches_the_rows_of_few_keys() {
         const CONF: &str = "
@@ -1822,15 +1823,26 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         for (model, effect) in effects {
             setup(model, &CONF.replace("{effect}", effect), &policy);
         }
+        let boundary_policy = format!(
+            "p, everyone, doc:*, read, allow, 9\np, everyone, doc:40, read, deny, 1\n{members}",
+            members = ["u_few", "u_fenced", "u_owner", "u_many"]
+                .map(|user| format!("g, {user}, everyone"))
+                .join("\n")
+        );
+        setup(
+            "few_boundary",
+            &CONF.replace("{effect}", "priority(p.eft) || deny"),
+            &boundary_policy,
+        );
         Spi::run(
-            "create table few_chunks (id int primary key, dataset text, doc int, key text, rank int);
+            "create table few_chunks (id int primary key, dataset text, source int, doc int, key text, rank int);
              insert into few_chunks
-               select g, case when g % 3 = 0 then 'd2' else 'd1' end, nullif(g % 200, 13),
-                 'doc:' || nullif(g % 200, 13), g * 7 % 1009
-               from generate_series(1, 2000) g;
+               select g, case when g % 3 = 0 then 'd2' else 'd1' end, g % 4, nullif(g % 2000, 13),
+                 'doc:' || nullif(g % 2000, 13), g * 7 % 10007
+               from generate_series(1, 20000) g;
              create index few_chunks_rank on few_chunks (rank);
-             create index few_chunks_doc on few_chunks (doc);
-             create index few_chunks_key on few_chunks (key);
+             create index few_chunks_doc on few_chunks (dataset, doc);
+             create index few_chunks_key on few_chunks (dataset, source, key);
              analyze few_chunks;",
         )
         .unwrap();
@@ -1838,11 +1850,20 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         let tails = [
             "order by c.rank, c.id limit 7",
             "order by c.rank desc, c.id limit 3 offset 2",
+            "order by c.rank limit 1",
         ];
+        // Some rows are of a dataset where the subject is allowed nothing.
         let top_k = |model: &str, forced: &str, user: &str, key: &str, tail: &str| {
+            let enforce = |model: &str| {
+                format!(
+                    "pgcasbin.enforce(array['{user}', {key}, 'read', \
+                     'project:' || c.dataset], '{model}'{forced})"
+                )
+            };
             format!(
-                "select c.id::text from few_chunks c where c.id > 20 and pgcasbin.enforce(\
-                 array['{user}', {key}, 'read', 'project:' || c.dataset], '{model}'{forced}) {tail}"
+                "select c.id::text from few_chunks c \
+                 where c.dataset = any (array['d1', 'd2']) and c.id > 20 and {checks} {tail}",
+                checks = model.split('+').map(enforce).join(" and ")
             )
         };
         let users = [
@@ -1854,7 +1875,8 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
             "u_many",
             "nobody",
         ];
-        for (model, _) in effects {
+        let models = effects.map(|(model, _)| model);
+        for model in models.into_iter().chain(["few_priority+few_boundary"]) {
             for user in users {
                 for key in keys {
                     for tail in tails {
@@ -1872,6 +1894,36 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
             texts(&top_k("few_allow", "", "u_few", keys[1], tails[0])).len(),
             7
         );
+        // The first rows give the columns that a joined table and a subquery of the top-k read.
+        let joined_top_k = |forced: &str, user: &str| {
+            format!(
+                "select c.id || ':' || d.name || ':' || \
+                   (select count(*) from few_chunks other where other.doc = c.doc) \
+                 from few_chunks c join (values ('d1', 'one'), ('d2', 'two')) d(dataset, name) \
+                   on d.dataset = c.dataset \
+                 where c.dataset = any (array['d1', 'd2']) and c.id > 20 \
+                   and pgcasbin.enforce(array['{user}', c.key, 'read', \
+                   'project:' || c.dataset], 'few_priority'{forced}) \
+                 order by c.rank, d.name limit 7"
+            )
+        };
+        for user in users {
+            assert_eq!(
+                texts(&joined_top_k("", user)),
+                texts(&joined_top_k(" || ''", user)),
+                "{user}"
+            );
+        }
+        let joined_plan = texts(&format!(
+            "explain (analyze, costs off, timing off, summary off, buffers off) {joined_top_k}",
+            joined_top_k = joined_top_k("", "u_few")
+        ))
+        .join("\n");
+        assert!(
+            joined_plan.contains("Subquery Scan on first_rows (actual")
+                && !joined_plan.contains("Subquery Scan on first_rows (actual rows=0 "),
+            "{joined_plan}"
+        );
         let scans = |user: &str, key: &str| {
             texts(&format!(
                 "explain (analyze, costs off, timing off, summary off, buffers off) {top_k}",
@@ -1881,22 +1933,31 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
             .filter(|line| line.contains(" on few_chunks c"))
             .join("\n")
         };
-        // The rows of few keys are looked up, by the column that the key is written from.
-        for (key, index) in keys.into_iter().zip(["few_chunks_key", "few_chunks_doc"]) {
+        let by_key = "on few_chunks c (";
+        let in_order = "Scan using few_chunks_rank on few_chunks c_1 (";
+        for key in keys {
+            // Few keys with none among the first rows: their rows are looked up.
             for user in ["u_few", "u_fenced", "u_folder"] {
                 let scans = scans(user, key);
                 assert!(
-                    scans.contains(&format!("Scan using {index} on few_chunks c (actual"))
-                        || scans.contains("Bitmap Heap Scan on few_chunks c (actual"),
+                    scans.contains(&format!("{by_key}actual"))
+                        && scans.contains(&format!("{in_order}never executed")),
                     "{user} {key}: {scans}"
                 );
             }
-            // Many keys, a prefix or a project: the rows are filtered in their order.
-            for user in ["u_many", "u_owner", "u_few_and_project"] {
+            // Keys of some first rows: the scan in order stops there.
+            let scans_of_many = scans("u_many", key);
+            assert!(
+                scans_of_many.contains(&format!("{by_key}never executed"))
+                    && scans_of_many.contains(&format!("{in_order}never executed")),
+                "u_many {key}: {scans_of_many}"
+            );
+            // A prefix or a project: the rows are filtered in their order.
+            for user in ["u_owner", "u_few_and_project"] {
                 let scans = scans(user, key);
                 assert!(
-                    scans.contains("Scan on few_chunks c (never executed)")
-                        && scans.contains("Scan using few_chunks_rank on few_chunks c_1 (actual"),
+                    scans.contains(&format!("{by_key}never executed"))
+                        && scans.contains(&format!("{in_order}actual")),
                     "{user}: {scans}"
                 );
             }

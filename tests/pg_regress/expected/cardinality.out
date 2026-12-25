@@ -466,7 +466,8 @@ select id from docs d where id in ('doc7', 'doc20000') and pgcasbin.enforce(arra
 (1 row)
 
 -- A top-k in the order of an index filters its rows by the documents the rules allow, and
--- stops at the limit, or fetches the documents by key where the rules name few.
+-- stops at the limit, or fetches the documents by key where the rules name few and too few
+-- of the first rows are theirs.
 set client_min_messages = debug1;
 explain (costs off)
 select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
@@ -537,9 +538,30 @@ DEBUG:  pgcasbin rewrote the query as:
         ), enforce1_p_allow_obj_few(are_all_allowed) AS (
          SELECT NOT (EXISTS ( SELECT allowed.r_obj
                    FROM enforce1_p_allow_obj allowed
-                 OFFSET 100)) AND NOT (EXISTS ( SELECT
+                 OFFSET 10000)) AND NOT (EXISTS ( SELECT
                    FROM enforce1_p_allow_obj_prefix)) AS "?column?"
+        ), enforce_first_rows AS MATERIALIZED (
+         SELECT first_rows.id
+           FROM ( SELECT d.id
+                   FROM docs d
+                  WHERE (EXISTS ( SELECT
+                           FROM enforce1_p_rules p
+                          WHERE p.eft = 'allow'::text)) AND ( SELECT enforce1_p_allow_obj_few.are_all_allowed
+                           FROM enforce1_p_allow_obj_few)
+                  ORDER BY d.id
+                 LIMIT '1000'::bigint) first_rows
+          WHERE COALESCE(first_rows.id IS NOT NULL AND (((first_rows.id COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+                   FROM enforce1_p_allow_obj)) OR ((first_rows.id COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+                   FROM enforce1_p_allow_obj_prefix))))) AND NOT ((first_rows.id COLLATE "C") IN ( SELECT enforce1_p_denied.r_obj
+                   FROM enforce1_p_denied)), false)
+          ORDER BY first_rows.id
+         LIMIT 10
         )
+ SELECT enforce_first_rows.k1
+   FROM enforce_first_rows
+  WHERE int8eq(( SELECT count(*) AS count
+           FROM enforce_first_rows enforce_first_rows_1), 10::bigint)
+UNION ALL
 ( SELECT d.id
    FROM docs d
   WHERE COALESCE(d.id IS NOT NULL AND (((d.id COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
@@ -548,7 +570,8 @@ DEBUG:  pgcasbin rewrote the query as:
            FROM enforce1_p_denied)), false) AND (EXISTS ( SELECT
            FROM enforce1_p_rules p
           WHERE p.eft = 'allow'::text)) AND ( SELECT enforce1_p_allow_obj_few.are_all_allowed
-           FROM enforce1_p_allow_obj_few) AND ((d.id COLLATE "default") = ANY ((ARRAY( SELECT allowed.r_obj
+           FROM enforce1_p_allow_obj_few) AND int8eq(( SELECT count(*) AS count
+           FROM enforce_first_rows), 10::bigint) IS NOT TRUE AND ((d.id COLLATE "default") = ANY ((ARRAY( SELECT allowed.r_obj
            FROM enforce1_p_allow_obj allowed))))
   ORDER BY d.id
  LIMIT 10)
@@ -569,8 +592,8 @@ UNION ALL
                    FROM enforce1_p_denied)), false)))
   ORDER BY d.id
  LIMIT 10)
-                                                                                                   QUERY PLAN                                                                                                    
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                       QUERY PLAN                                                                                                                        
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Append
    CTE enforce1_p_rules
      ->  Nested Loop
@@ -648,51 +671,79 @@ UNION ALL
                    ->  CTE Scan on enforce1_p_allow_obj allowed
            InitPlan 12
              ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_2
+   CTE enforce_first_rows
+     ->  Limit
+           InitPlan 15
+             ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_3
+           ->  Subquery Scan on first_rows
+                 Filter: COALESCE(((first_rows.id IS NOT NULL) AND ((ANY (first_rows.id = (hashed SubPlan 14).col1)) OR ((first_rows.id)::text ^@ ANY ((InitPlan 15).col1))) AND (NOT (ANY ((first_rows.id)::text = (hashed SubPlan 16).col1)))), false)
+                 ->  Limit
+                       InitPlan 17
+                         ->  CTE Scan on enforce1_p_rules p_9
+                               Filter: (eft = 'allow'::text)
+                       InitPlan 18
+                         ->  CTE Scan on enforce1_p_allow_obj_few
+                       ->  Result
+                             One-Time Filter: ((InitPlan 17).col1 AND (InitPlan 18).col1)
+                             ->  Index Only Scan using docs_pkey on docs d_4
+                 SubPlan 14
+                   ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_1
+                 SubPlan 16
+                   ->  CTE Scan on enforce1_p_denied
+   ->  Result
+         One-Time Filter: int8eq((InitPlan 20).col1, '10'::bigint)
+         InitPlan 20
+           ->  Aggregate
+                 ->  CTE Scan on enforce_first_rows enforce_first_rows_1
+         ->  CTE Scan on enforce_first_rows
    ->  Limit
-         InitPlan 15
-           ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_3
-         InitPlan 17
-           ->  CTE Scan on enforce1_p_rules p_9
-                 Filter: (eft = 'allow'::text)
-         InitPlan 18
-           ->  CTE Scan on enforce1_p_allow_obj_few
-         InitPlan 19
-           ->  CTE Scan on enforce1_p_allow_obj allowed_1
-         ->  Result
-               One-Time Filter: ((InitPlan 17).col1 AND (InitPlan 18).col1)
-               ->  Index Only Scan using docs_pkey on docs d
-                     Index Cond: (id = ANY ((InitPlan 19).col1))
-                     Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 14).col1)) OR ((id)::text ^@ ANY ((InitPlan 15).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 16).col1)))), false)
-                     SubPlan 14
-                       ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_1
-                     SubPlan 16
-                       ->  CTE Scan on enforce1_p_denied
-   ->  Limit
-         InitPlan 21
+         InitPlan 22
            ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_4
-         InitPlan 23
+         InitPlan 24
            ->  CTE Scan on enforce1_p_rules p_10
                  Filter: (eft = 'allow'::text)
-         InitPlan 24
+         InitPlan 25
            ->  CTE Scan on enforce1_p_allow_obj_few enforce1_p_allow_obj_few_1
-         InitPlan 28
-           ->  Seq Scan on docs d_4
-                 Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 25).col1)) OR ((id)::text ^@ ANY ((InitPlan 26).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 27).col1)))), false)
-                 InitPlan 26
-                   ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_5
-                 SubPlan 25
-                   ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_3
-                 SubPlan 27
-                   ->  CTE Scan on enforce1_p_denied enforce1_p_denied_2
+         InitPlan 26
+           ->  Aggregate
+                 ->  CTE Scan on enforce_first_rows enforce_first_rows_2
+         InitPlan 27
+           ->  CTE Scan on enforce1_p_allow_obj allowed_1
          ->  Result
-               One-Time Filter: ((InitPlan 23).col1 AND (NOT (InitPlan 24).col1) AND (InitPlan 28).col1)
-               ->  Index Only Scan using docs_pkey on docs d_1
-                     Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 20).col1)) OR ((id)::text ^@ ANY ((InitPlan 21).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 22).col1)))), false)
-                     SubPlan 20
+               One-Time Filter: ((InitPlan 24).col1 AND (InitPlan 25).col1 AND (int8eq((InitPlan 26).col1, '10'::bigint) IS NOT TRUE))
+               ->  Index Only Scan using docs_pkey on docs d
+                     Index Cond: (id = ANY ((InitPlan 27).col1))
+                     Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 21).col1)) OR ((id)::text ^@ ANY ((InitPlan 22).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 23).col1)))), false)
+                     SubPlan 21
                        ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_2
-                     SubPlan 22
+                     SubPlan 23
                        ->  CTE Scan on enforce1_p_denied enforce1_p_denied_1
-(121 rows)
+   ->  Limit
+         InitPlan 29
+           ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_5
+         InitPlan 31
+           ->  CTE Scan on enforce1_p_rules p_11
+                 Filter: (eft = 'allow'::text)
+         InitPlan 32
+           ->  CTE Scan on enforce1_p_allow_obj_few enforce1_p_allow_obj_few_2
+         InitPlan 36
+           ->  Seq Scan on docs d_5
+                 Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 33).col1)) OR ((id)::text ^@ ANY ((InitPlan 34).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 35).col1)))), false)
+                 InitPlan 34
+                   ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_6
+                 SubPlan 33
+                   ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_4
+                 SubPlan 35
+                   ->  CTE Scan on enforce1_p_denied enforce1_p_denied_3
+         ->  Result
+               One-Time Filter: ((InitPlan 31).col1 AND (NOT (InitPlan 32).col1) AND (InitPlan 36).col1)
+               ->  Index Only Scan using docs_pkey on docs d_1
+                     Filter: COALESCE(((id IS NOT NULL) AND ((ANY (id = (hashed SubPlan 28).col1)) OR ((id)::text ^@ ANY ((InitPlan 29).col1))) AND (NOT (ANY ((id)::text = (hashed SubPlan 30).col1)))), false)
+                     SubPlan 28
+                       ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_3
+                     SubPlan 30
+                       ->  CTE Scan on enforce1_p_denied enforce1_p_denied_2
+(149 rows)
 
 reset client_min_messages;
 select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')

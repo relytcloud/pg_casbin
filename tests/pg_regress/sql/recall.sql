@@ -134,7 +134,7 @@ select recall_chunk_scans('with query_vector as (select score from chunk limit 1
   || recall_query('user:few', '1 - abs(score - (select score from query_vector)) desc'));
 
 -- Ranked by a column that an index orders: the scan stops at the limit, or for a user granted
--- few documents, their chunks are fetched by key.
+-- few documents, none among the first rows, their chunks are fetched by key.
 select recall_query('user:few', 'id') as by_id \gset
 set client_min_messages = debug1;
 explain (costs off) :by_id;

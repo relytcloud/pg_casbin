@@ -1062,8 +1062,8 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
                      Index Cond: ((dataset = 'd1'::text) AND (key = ("ANY_subquery".r_obj)::text))
 (259 rows)
 
--- The top 5 by a column that an index orders: the scan stops at the limit. The other branch
--- would fetch the chunks of few documents by key.
+-- The top 5 by a column that an index orders: the scan stops at the limit. The other branches
+-- would filter the first rows for few documents, and then fetch their chunks by key.
 set client_min_messages = debug1;
 explain (costs off) select id :many order by id limit 5;
 DEBUG:  pgcasbin rewrote the query as:
@@ -1186,7 +1186,7 @@ DEBUG:  pgcasbin rewrote the query as:
         ), enforce1_p_allow_obj_few(are_all_allowed) AS (
          SELECT NOT (EXISTS ( SELECT allowed.r_obj
                    FROM enforce1_p_allow_obj allowed
-                 OFFSET 100)) AND NOT (EXISTS ( SELECT
+                 OFFSET 10000)) AND NOT (EXISTS ( SELECT
                    FROM enforce1_p_allow_obj_prefix)) AND NOT (EXISTS ( SELECT
                    FROM enforce1_p_allow_any)) AS "?column?"
         ), enforce2_sub_set(sub) AS MATERIALIZED (
@@ -1294,7 +1294,36 @@ DEBUG:  pgcasbin rewrote the query as:
                              JOIN enforce1_obj_set USING (obj)) matched
                   ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
           WHERE NOT decided.allowed
+        ), enforce_first_rows AS MATERIALIZED (
+         SELECT first_rows.id
+           FROM ( SELECT large_chunk.id,
+                    large_chunk.key
+                   FROM large_chunk
+                  WHERE large_chunk.dataset = 'd1'::text AND (EXISTS ( SELECT
+                           FROM enforce1_p_rules p
+                          WHERE p.eft = 'allow'::text)) AND (EXISTS ( SELECT
+                           FROM enforce2_p2_rules p2
+                          WHERE p2.eft = 'allow'::text)) AND ( SELECT enforce1_p_allow_obj_few.are_all_allowed
+                           FROM enforce1_p_allow_obj_few)
+                  ORDER BY large_chunk.id
+                 LIMIT '1000'::bigint) first_rows
+          WHERE COALESCE(first_rows.key IS NOT NULL AND (((first_rows.key COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
+                   FROM enforce1_p_allow_obj)) OR ((first_rows.key COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce1_p_allow_obj_prefix.prefix
+                   FROM enforce1_p_allow_obj_prefix)))) OR (EXISTS ( SELECT
+                   FROM enforce1_p_allow_any))) AND NOT ((first_rows.key COLLATE "C") IN ( SELECT enforce1_p_denied.r_obj
+                   FROM enforce1_p_denied)), false) AND COALESCE(first_rows.key IS NOT NULL AND (((first_rows.key COLLATE "default") IN ( SELECT enforce2_p2_allow_obj.r_obj
+                   FROM enforce2_p2_allow_obj)) OR ((first_rows.key COLLATE "C") ^@ ANY ((ARRAY( SELECT enforce2_p2_allow_obj_prefix.prefix
+                   FROM enforce2_p2_allow_obj_prefix)))) OR (EXISTS ( SELECT
+                   FROM enforce2_p2_allow_any))) AND NOT ((first_rows.key COLLATE "C") IN ( SELECT enforce2_p2_denied.r_obj
+                   FROM enforce2_p2_denied)), false)
+          ORDER BY first_rows.id
+         LIMIT 5
         )
+ SELECT enforce_first_rows.k1
+   FROM enforce_first_rows
+  WHERE int8eq(( SELECT count(*) AS count
+           FROM enforce_first_rows enforce_first_rows_1), 5::bigint)
+UNION ALL
 ( SELECT large_chunk.id
    FROM large_chunk
   WHERE large_chunk.dataset = 'd1'::text AND COALESCE(large_chunk.key IS NOT NULL AND (((large_chunk.key COLLATE "default") IN ( SELECT enforce1_p_allow_obj.r_obj
@@ -1310,7 +1339,8 @@ DEBUG:  pgcasbin rewrote the query as:
           WHERE p.eft = 'allow'::text)) AND (EXISTS ( SELECT
            FROM enforce2_p2_rules p2
           WHERE p2.eft = 'allow'::text)) AND ( SELECT enforce1_p_allow_obj_few.are_all_allowed
-           FROM enforce1_p_allow_obj_few) AND ((large_chunk.key COLLATE "default") = ANY ((ARRAY( SELECT allowed.r_obj
+           FROM enforce1_p_allow_obj_few) AND int8eq(( SELECT count(*) AS count
+           FROM enforce_first_rows), 5::bigint) IS NOT TRUE AND ((large_chunk.key COLLATE "default") = ANY ((ARRAY( SELECT allowed.r_obj
            FROM enforce1_p_allow_obj allowed))))
   ORDER BY large_chunk.id
  LIMIT 5)
@@ -1343,8 +1373,8 @@ UNION ALL
                    FROM enforce2_p2_denied)), false)))
   ORDER BY large_chunk.id
  LIMIT 5)
-                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                        
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                                                                                                    QUERY PLAN                                                                                                                                                                                                                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Append
    CTE enforce1_act_set
      ->  HashAggregate
@@ -1644,89 +1674,131 @@ UNION ALL
                                                            ->  CTE Scan on enforce2_p2_rules p2_14
                                                            ->  Hash
                                                                  ->  CTE Scan on enforce1_obj_set enforce1_obj_set_5
+   CTE enforce_first_rows
+     ->  Limit
+           InitPlan 35
+             ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_3
+           InitPlan 36
+             ->  CTE Scan on enforce1_p_allow_any enforce1_p_allow_any_3
+           InitPlan 39
+             ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_2
+           InitPlan 40
+             ->  CTE Scan on enforce2_p2_allow_any enforce2_p2_allow_any_2
+           ->  Subquery Scan on first_rows
+                 Filter: (COALESCE(((first_rows.key IS NOT NULL) AND ((ANY (first_rows.key = (hashed SubPlan 34).col1)) OR ((first_rows.key)::text ^@ ANY ((InitPlan 35).col1)) OR (InitPlan 36).col1) AND (NOT (ANY ((first_rows.key)::text = (hashed SubPlan 37).col1)))), false) AND COALESCE(((first_rows.key IS NOT NULL) AND ((ANY (first_rows.key = (hashed SubPlan 38).col1)) OR ((first_rows.key)::text ^@ ANY ((InitPlan 39).col1)) OR (InitPlan 40).col1) AND (NOT (ANY ((first_rows.key)::text = (hashed SubPlan 41).col1)))), false))
+                 ->  Limit
+                       InitPlan 42
+                         ->  CTE Scan on enforce1_p_rules p_15
+                               Filter: (eft = 'allow'::text)
+                       InitPlan 43
+                         ->  CTE Scan on enforce2_p2_rules p2_15
+                               Filter: (eft = 'allow'::text)
+                       InitPlan 44
+                         ->  CTE Scan on enforce1_p_allow_obj_few
+                       ->  Result
+                             One-Time Filter: ((InitPlan 42).col1 AND (InitPlan 43).col1 AND (InitPlan 44).col1)
+                             ->  Index Scan using large_chunk_pkey on large_chunk large_chunk_6
+                                   Filter: (dataset = 'd1'::text)
+                 SubPlan 34
+                   ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_1
+                 SubPlan 37
+                   ->  CTE Scan on enforce1_p_denied
+                 SubPlan 38
+                   ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_1
+                 SubPlan 41
+                   ->  CTE Scan on enforce2_p2_denied
+   ->  Result
+         One-Time Filter: int8eq((InitPlan 46).col1, '5'::bigint)
+         InitPlan 46
+           ->  Aggregate
+                 ->  CTE Scan on enforce_first_rows enforce_first_rows_1
+         ->  CTE Scan on enforce_first_rows
    ->  Limit
-         InitPlan 35
-           ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_3
-         InitPlan 36
-           ->  CTE Scan on enforce1_p_allow_any enforce1_p_allow_any_3
-         InitPlan 39
-           ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_2
-         InitPlan 40
-           ->  CTE Scan on enforce2_p2_allow_any enforce2_p2_allow_any_2
-         InitPlan 42
-           ->  CTE Scan on enforce1_p_rules p_15
+         InitPlan 48
+           ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_4
+         InitPlan 49
+           ->  CTE Scan on enforce1_p_allow_any enforce1_p_allow_any_4
+         InitPlan 52
+           ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_3
+         InitPlan 53
+           ->  CTE Scan on enforce2_p2_allow_any enforce2_p2_allow_any_3
+         InitPlan 55
+           ->  CTE Scan on enforce1_p_rules p_16
                  Filter: (eft = 'allow'::text)
-         InitPlan 43
-           ->  CTE Scan on enforce2_p2_rules p2_15
+         InitPlan 56
+           ->  CTE Scan on enforce2_p2_rules p2_16
                  Filter: (eft = 'allow'::text)
-         InitPlan 44
-           ->  CTE Scan on enforce1_p_allow_obj_few
-         InitPlan 45
+         InitPlan 57
+           ->  CTE Scan on enforce1_p_allow_obj_few enforce1_p_allow_obj_few_1
+         InitPlan 58
+           ->  Aggregate
+                 ->  CTE Scan on enforce_first_rows enforce_first_rows_2
+         InitPlan 59
            ->  CTE Scan on enforce1_p_allow_obj allowed_1
          ->  Sort
                Sort Key: large_chunk.id
                ->  Result
-                     One-Time Filter: ((InitPlan 42).col1 AND (InitPlan 43).col1 AND (InitPlan 44).col1)
+                     One-Time Filter: ((InitPlan 55).col1 AND (InitPlan 56).col1 AND (InitPlan 57).col1 AND (int8eq((InitPlan 58).col1, '5'::bigint) IS NOT TRUE))
                      ->  Index Scan using large_chunk_dataset_key on large_chunk
-                           Index Cond: ((dataset = 'd1'::text) AND (key = ANY ((InitPlan 45).col1)))
-                           Filter: (COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 34).col1)) OR ((key)::text ^@ ANY ((InitPlan 35).col1)) OR (InitPlan 36).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 37).col1)))), false) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 38).col1)) OR ((key)::text ^@ ANY ((InitPlan 39).col1)) OR (InitPlan 40).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 41).col1)))), false))
-                           SubPlan 34
-                             ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_1
-                           SubPlan 37
-                             ->  CTE Scan on enforce1_p_denied
-                           SubPlan 38
-                             ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_1
-                           SubPlan 41
-                             ->  CTE Scan on enforce2_p2_denied
+                           Index Cond: ((dataset = 'd1'::text) AND (key = ANY ((InitPlan 59).col1)))
+                           Filter: (COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 47).col1)) OR ((key)::text ^@ ANY ((InitPlan 48).col1)) OR (InitPlan 49).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 50).col1)))), false) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 51).col1)) OR ((key)::text ^@ ANY ((InitPlan 52).col1)) OR (InitPlan 53).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 54).col1)))), false))
+                           SubPlan 47
+                             ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_2
+                           SubPlan 50
+                             ->  CTE Scan on enforce1_p_denied enforce1_p_denied_1
+                           SubPlan 51
+                             ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_2
+                           SubPlan 54
+                             ->  CTE Scan on enforce2_p2_denied enforce2_p2_denied_1
    ->  Limit
-         InitPlan 47
-           ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_4
-         InitPlan 48
-           ->  CTE Scan on enforce1_p_allow_any enforce1_p_allow_any_4
-         InitPlan 51
-           ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_3
-         InitPlan 52
-           ->  CTE Scan on enforce2_p2_allow_any enforce2_p2_allow_any_3
-         InitPlan 54
-           ->  CTE Scan on enforce1_p_rules p_16
-                 Filter: (eft = 'allow'::text)
-         InitPlan 55
-           ->  CTE Scan on enforce2_p2_rules p2_16
-                 Filter: (eft = 'allow'::text)
-         InitPlan 56
-           ->  CTE Scan on enforce1_p_allow_obj_few enforce1_p_allow_obj_few_1
+         InitPlan 61
+           ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_5
+         InitPlan 62
+           ->  CTE Scan on enforce1_p_allow_any enforce1_p_allow_any_5
          InitPlan 65
-           ->  Seq Scan on large_chunk large_chunk_6
-                 Filter: ((dataset = 'd1'::text) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 57).col1)) OR ((key)::text ^@ ANY ((InitPlan 58).col1)) OR (InitPlan 59).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 60).col1)))), false) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 61).col1)) OR ((key)::text ^@ ANY ((InitPlan 62).col1)) OR (InitPlan 63).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 64).col1)))), false))
-                 InitPlan 58
-                   ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_5
-                 InitPlan 59
-                   ->  CTE Scan on enforce1_p_allow_any enforce1_p_allow_any_5
-                 InitPlan 62
-                   ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_4
-                 InitPlan 63
-                   ->  CTE Scan on enforce2_p2_allow_any enforce2_p2_allow_any_4
-                 SubPlan 57
-                   ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_3
-                 SubPlan 60
-                   ->  CTE Scan on enforce1_p_denied enforce1_p_denied_2
-                 SubPlan 61
-                   ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_3
-                 SubPlan 64
-                   ->  CTE Scan on enforce2_p2_denied enforce2_p2_denied_2
+           ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_4
+         InitPlan 66
+           ->  CTE Scan on enforce2_p2_allow_any enforce2_p2_allow_any_4
+         InitPlan 68
+           ->  CTE Scan on enforce1_p_rules p_17
+                 Filter: (eft = 'allow'::text)
+         InitPlan 69
+           ->  CTE Scan on enforce2_p2_rules p2_17
+                 Filter: (eft = 'allow'::text)
+         InitPlan 70
+           ->  CTE Scan on enforce1_p_allow_obj_few enforce1_p_allow_obj_few_2
+         InitPlan 79
+           ->  Seq Scan on large_chunk large_chunk_7
+                 Filter: ((dataset = 'd1'::text) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 71).col1)) OR ((key)::text ^@ ANY ((InitPlan 72).col1)) OR (InitPlan 73).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 74).col1)))), false) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 75).col1)) OR ((key)::text ^@ ANY ((InitPlan 76).col1)) OR (InitPlan 77).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 78).col1)))), false))
+                 InitPlan 72
+                   ->  CTE Scan on enforce1_p_allow_obj_prefix enforce1_p_allow_obj_prefix_6
+                 InitPlan 73
+                   ->  CTE Scan on enforce1_p_allow_any enforce1_p_allow_any_6
+                 InitPlan 76
+                   ->  CTE Scan on enforce2_p2_allow_obj_prefix enforce2_p2_allow_obj_prefix_5
+                 InitPlan 77
+                   ->  CTE Scan on enforce2_p2_allow_any enforce2_p2_allow_any_5
+                 SubPlan 71
+                   ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_4
+                 SubPlan 74
+                   ->  CTE Scan on enforce1_p_denied enforce1_p_denied_3
+                 SubPlan 75
+                   ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_4
+                 SubPlan 78
+                   ->  CTE Scan on enforce2_p2_denied enforce2_p2_denied_3
          ->  Result
-               One-Time Filter: ((InitPlan 54).col1 AND (InitPlan 55).col1 AND (NOT (InitPlan 56).col1) AND (InitPlan 65).col1)
+               One-Time Filter: ((InitPlan 68).col1 AND (InitPlan 69).col1 AND (NOT (InitPlan 70).col1) AND (InitPlan 79).col1)
                ->  Index Scan using large_chunk_pkey on large_chunk large_chunk_1
-                     Filter: ((dataset = 'd1'::text) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 46).col1)) OR ((key)::text ^@ ANY ((InitPlan 47).col1)) OR (InitPlan 48).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 49).col1)))), false) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 50).col1)) OR ((key)::text ^@ ANY ((InitPlan 51).col1)) OR (InitPlan 52).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 53).col1)))), false))
-                     SubPlan 46
-                       ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_2
-                     SubPlan 49
-                       ->  CTE Scan on enforce1_p_denied enforce1_p_denied_1
-                     SubPlan 50
-                       ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_2
-                     SubPlan 53
-                       ->  CTE Scan on enforce2_p2_denied enforce2_p2_denied_1
-(381 rows)
+                     Filter: ((dataset = 'd1'::text) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 60).col1)) OR ((key)::text ^@ ANY ((InitPlan 61).col1)) OR (InitPlan 62).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 63).col1)))), false) AND COALESCE(((key IS NOT NULL) AND ((ANY (key = (hashed SubPlan 64).col1)) OR ((key)::text ^@ ANY ((InitPlan 65).col1)) OR (InitPlan 66).col1) AND (NOT (ANY ((key)::text = (hashed SubPlan 67).col1)))), false))
+                     SubPlan 60
+                       ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_3
+                     SubPlan 63
+                       ->  CTE Scan on enforce1_p_denied enforce1_p_denied_2
+                     SubPlan 64
+                       ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_3
+                     SubPlan 67
+                       ->  CTE Scan on enforce2_p2_denied enforce2_p2_denied_2
+(423 rows)
 
 reset client_min_messages;
 -- The chunks of one document.
