@@ -708,10 +708,10 @@ $$, 'ranked');
 
 -- owner reads every folder, some reads 30 named ones, and a boundary denies both folder 3.
 insert into pgcasbin.rule_ranked__p (sub, obj, act, eft, priority)
-  select 'owners', 'folder:*', 'read', 'allow', '9' union all
+  select 'owners', 'folder:*', 'read', 'allow', 9 union all
   select 'some', 'folder:' || f, 'read', 'allow', '5' from generate_series(1, 30) f;
 insert into pgcasbin.rule_ranked__p2 (sub, obj, act, eft, priority)
-  select '*', '*', 'read', 'allow', '99' union all
+  select '*', '*', 'read', 'allow', 99 union all
   select 'boundary', 'folder:3', 'read', 'deny', '1';
 insert into pgcasbin.rule_ranked__g (member, role)
   values ('owner', 'owners'), ('owner', 'boundary'), ('some', 'boundary');
@@ -909,7 +909,7 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.priority
                            FROM enforce1_p_deny_matched keys
                              JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1))) matched
-                  ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+                  ORDER BY matched.r_obj, matched.priority, matched.id) decided
           WHERE NOT decided.allowed
         ), enforce2_sub_set(sub) AS MATERIALIZED (
          SELECT g_closure.role
@@ -993,7 +993,7 @@ DEBUG:  pgcasbin rewrote the query as:
                            FROM enforce2_p2_deny_matched keys
                              JOIN pgcasbin._role_closure_ranked__g2 g2_closure ON g2_closure.member = (keys.r_obj COLLATE "default")
                              JOIN enforce2_p2_rules p2 ON g2_closure.role = p2.obj) matched
-                  ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+                  ORDER BY matched.r_obj, matched.priority, matched.id) decided
           WHERE NOT decided.allowed
         )
  SELECT id
@@ -1101,7 +1101,7 @@ DEBUG:  pgcasbin rewrote the query as:
            Filter: (NOT decided.allowed)
            ->  Unique (actual rows=0 loops=1)
                  ->  Sort (actual rows=0 loops=1)
-                       Sort Key: "*SELECT* 1_2".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_2".priority, ''::text))::integer), "*SELECT* 1_2".id
+                       Sort Key: "*SELECT* 1_2".r_obj COLLATE "C", "*SELECT* 1_2".priority, "*SELECT* 1_2".id
                        Sort Method: quicksort  Memory: 25kB
                        ->  Result (actual rows=0 loops=1)
                              ->  Append (actual rows=0 loops=1)
@@ -1230,7 +1230,7 @@ DEBUG:  pgcasbin rewrote the query as:
            Filter: (NOT decided_1.allowed)
            ->  Unique (actual rows=1 loops=1)
                  ->  Sort (actual rows=68 loops=1)
-                       Sort Key: "*SELECT* 1_7".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_7".priority, ''::text))::integer), "*SELECT* 1_7".id
+                       Sort Key: "*SELECT* 1_7".r_obj COLLATE "C", "*SELECT* 1_7".priority, "*SELECT* 1_7".id
                        Sort Method: quicksort  Memory: 27kB
                        ->  Result (actual rows=68 loops=1)
                              ->  Append (actual rows=68 loops=1)

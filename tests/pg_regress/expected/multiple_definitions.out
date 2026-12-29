@@ -48,7 +48,7 @@ order by 1, 2;
 select sub, dom, obj, act, priority from pgcasbin.rule_prio__p2 where eft = 'deny';
   sub   | dom |     obj      | act  | priority 
 --------+-----+--------------+------+----------
- intern | t1  | /data/secret | read | 5
+ intern | t1  | /data/secret | read |        5
 (1 row)
 
 -- Removing p2 rules changes p2 contexts only.

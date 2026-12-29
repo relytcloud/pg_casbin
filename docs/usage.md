@@ -1,5 +1,5 @@
 ---
-version: 0.5.3
+version: 0.5.4
 brief: Models, rules, checks and their options
 ---
 
@@ -71,7 +71,7 @@ Supported:
 - Several definitions per section, numbered as Casbin loads them (`r`, `r2`, ...; `p`, `p2`, ...; up to 256), chosen per `enforce` call. At most 6 fields per policy definition, none named `id` or repeated.
 - Role definitions `g = _, _` and `g = _, _, _` (with a domain): `g`, `g2`, ...
 - Matchers in casbin-rs syntax: `&&`, `||`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `x in ["a", "b"]`, role calls, and the matching functions below.
-- Casbin's five built-in effects, including `priority(p.eft) || deny` and `subjectPriority(p.eft) || deny`. Priorities must be integers.
+- Casbin's five built-in effects, including `priority(p.eft) || deny` and `subjectPriority(p.eft) || deny`. A field named `priority` is a `bigint` column, and no matcher may read it.
 - `role_domain_wildcard => '*'`: role links in domain `'*'` apply in every domain.
 - Extra columns of rule tables, declared in a comment line after a policy or role definition (see Rules).
 
@@ -88,7 +88,7 @@ Supported:
 
 Each rule type of a model is a table, `pgcasbin.rule_<model>__<ptype>`: `pgcasbin.rule_my_model__p`, `pgcasbin.rule_my_model__g2`, ...
 
-- **Columns.** Policy tables have a column per field of their definition (`sub`, `obj`, `act`); role tables have `member`, `role` and, for `g = _, _, _`, `dom`. Fields are `text not null default ''`, so trailing fields may be left out, as Casbin stores them. Column `id` keeps insertion order, which breaks priority ties.
+- **Columns.** Policy tables have a column per field of their definition (`sub`, `obj`, `act`); role tables have `member`, `role` and, for `g = _, _, _`, `dom`. Fields are `text not null default ''`, so trailing fields may be left out, as Casbin stores them; a field named `priority` is `bigint not null default 9223372036854775807`, so a rule without one comes last. Column `id` keeps insertion order, which breaks priority ties.
 - **Identity.** A rule's fields are the table's primary key: a rule is stored once. Inserting it again is a unique violation, or nothing with `on conflict do nothing`.
 - **Writes.** `insert`, `update`, `delete`, `copy` and `truncate` all keep the role closures current. Writes need the privilege on the table: role `pgcasbin_writer` has it on every rule table, or grant it per table as for any other table. A failed or rolled-back write leaves nothing behind, closures included.
 - **Write cost.** Each write statement plans the statements that keep closures current, which costs more than running them for a change of a few links: about 1 ms per statement. `set pgcasbin.cache_ivm_plans = on` keeps them prepared in the session, which makes such writes about 5 times faster; they are planned again after `analyze` and once a table they read has doubled. A kept plan suits the statement size and the tables it was made for: a session that also loads in bulk, or fills a new model, can run it many times slower than a new plan, so turn the setting on for sessions of small writes to a loaded model. Default off.
@@ -211,7 +211,7 @@ The functions a matcher may call are also callable from SQL: `key_match`, `key_m
 Answers are checked against casbin-go (`tests/casbin-go`) and casbin-rs. Where they differ, or casbin-go leaves the result unspecified:
 
 - **Role depth:** at most `max_hierarchy_level` (default 10) links are followed, as in casbin-go; casbin-rs stops one link earlier on simple chains. The limit is applied when closures are built, so changing it means re-creating the model.
-- **`priority(p.eft) || deny`:** the matching rule with the lowest integer `priority` decides; ties keep insertion order, as casbin-go keeps load order. An empty `priority` sorts last and other non-integer ones are an error, where casbin-go's result depends on load order. casbin-rs ignores the priority field.
+- **`priority(p.eft) || deny`:** the matching rule with the lowest `priority` decides; ties keep insertion order, as casbin-go keeps load order. A priority is a `bigint`: a rule cannot be written with another value, where casbin-go's result depends on load order, and `2` and `02` are one rule, where Casbin keeps both. casbin-rs ignores the priority field.
 - **`subjectPriority(p.eft) || deny`:** subjects are ordered by their level in `g`, as in casbin-go, the domain taken from a policy field named `dom`. A subject reachable along several paths takes the deepest level, where casbin-go depends on map order. Levels are capped at 64, and members of cycles no root reaches get level 1. Only contexts whose effect is `subjectPriority` order by subject level; casbin-go does so in every context when `e` is `subjectPriority`, and in none otherwise. casbin-rs lacks this effect.
 - **Matching functions** follow casbin-rs on edge cases.
 - **`<`, `<=`, `>`, `>=`** compare bytes (`collate "C"`), like Go string comparison.
@@ -227,4 +227,5 @@ Answers are checked against casbin-go (`tests/casbin-go`) and casbin-rs. Where t
 - Writing tables whose names start with `_`: they are derived from the rules and rebuilt from them.
 - Writing `array[current_user, d.id, 'read']`: `current_user` is of type `name`, which makes every field a `name`, cut to 63 bytes, and keeps the check from using an index on `d.id`. Write `current_user::text`.
 - Porting casbin-go matchers with `in (...)` or `=~` unchanged.
+- Writing a `priority` as `text`, from a `text` parameter or a `select ... union all` of quoted literals: Postgres does not cast `text` to `bigint` on assignment. Write the number unquoted, or cast it `::bigint`.
 - Comparing a request field with a number in a matcher.

@@ -29,26 +29,26 @@ $$, 'large', role_domain_wildcard => '*');
 (1 row)
 
 insert into pgcasbin.rule_large__p (sub, tenant, obj, act, eft, priority)
-  select 'policy:owner', '*', 'doc:*', 'doc:read', 'allow', '21' union all
-  select 'policy:member', '*', 'project:*', 'project:read', 'allow', '201' union all
-  select 'policy:group.few', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  select 'policy:owner', '*', 'doc:*', 'doc:read', 'allow', 21 union all
+  select 'policy:member', '*', 'project:*', 'project:read', 'allow', 201 union all
+  select 'policy:group.few', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
   from generate_series(1001, 1020) i union all
-  select 'policy:user.many', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  select 'policy:user.many', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
   from generate_series(1, 5000) i union all
-  select 'policy:user.project', 't1', 'project:t1:d1', 'doc:read', 'allow', '201' union all
-  select 'policy:user.mixed', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  select 'policy:user.project', 't1', 'project:t1:d1', 'doc:read', 'allow', 201 union all
+  select 'policy:user.mixed', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
   from generate_series(1001, 3000) i union all
-  select 'policy:user.mixed', 't1', o, 'doc:read', 'deny', '100'
+  select 'policy:user.mixed', 't1', o, 'doc:read', 'deny', 100
   from unnest(array['doc:t1:doc2000', 'doc:t1:doc10*']) o union all
-  select 'policy:user.o' || u, 't1', 'doc:t1:doc' || (u * 7 + j * 13) % 20000, 'doc:read', 'allow', '201'
+  select 'policy:user.o' || u, 't1', 'doc:t1:doc' || (u * 7 + j * 13) % 20000, 'doc:read', 'allow', 201
   from generate_series(1, 2000) u, generate_series(1, 20) j union all
-  select 'policy:user.x' || t, 'x' || t, 'doc:x' || t || ':doc1', 'doc:read', 'allow', '101'
+  select 'policy:user.x' || t, 'x' || t, 'doc:x' || t || ':doc1', 'doc:read', 'allow', 101
   from generate_series(1, 300) t;
 insert into pgcasbin.rule_large__p2 (sub, tenant, obj, act, eft, priority)
-  select '*', '*', '*', '*', 'allow', '1999999' union all
-  select 'boundary:b500', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', '24'
+  select '*', '*', '*', '*', 'allow', 1999999 union all
+  select 'boundary:b500', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', 24
   from generate_series(1, 500) i union all
-  select 'boundary:x' || t, 'x' || t, 'project:*', 'project:create', 'deny', '24'
+  select 'boundary:x' || t, 'x' || t, 'project:*', 'project:create', 'deny', 24
   from generate_series(1, 50) t;
 insert into pgcasbin.rule_large__g3 (member, role, dom) values
   ('doc:read', 'pkg:doc_read', '*'), ('project:read', 'pkg:project_read', '*');
@@ -214,7 +214,7 @@ DEBUG:  pgcasbin rewrote the query as:
                                    FROM enforce1_p_keys keys
                                      JOIN enforce1_p_rules p ON true
                                      JOIN enforce1_obj_set USING (obj)) matched
-                          ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided_1
+                          ORDER BY matched.r_obj, matched.priority, matched.id) decided_1
                   WHERE decided_1.allowed
                 ), enforce2_sub_set(sub) AS MATERIALIZED (
                  SELECT g_closure.role
@@ -266,12 +266,12 @@ DEBUG:  pgcasbin rewrote the query as:
                            FROM enforce1_p_allowed keys
                              JOIN enforce2_p2_rules p2 ON true
                              JOIN enforce1_obj_set USING (obj)) matched
-                  ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+                  ORDER BY matched.r_obj, matched.priority, matched.id) decided
           WHERE decided.allowed))
   ORDER BY (1::double precision - score) DESC
  LIMIT 5
-                                                                                                        QUERY PLAN                                                                                                         
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                       QUERY PLAN                                                                                                        
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Sort
          Sort Key: (('1'::double precision - large_chunk.score)) DESC
@@ -310,11 +310,9 @@ DEBUG:  pgcasbin rewrote the query as:
                                                                    ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure
                                                                          Index Cond: (member = 'user:few'::text)
                                                                          Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                   ->  Bitmap Heap Scan on rule_large__p p
-                                                                         Recheck Cond: ((g_closure.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                   ->  Index Scan using rule_large__p_casbin5 on rule_large__p p
+                                                                         Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                          Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
-                                                                         ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                               Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                  ->  Nested Loop
                                                        Join Filter: (enforce1_act_set_5.act = p_1.act)
                                                        ->  Nested Loop
@@ -377,7 +375,7 @@ DEBUG:  pgcasbin rewrote the query as:
                                          Filter: decided_1.allowed
                                          ->  Unique
                                                ->  Sort
-                                                     Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_5".priority, ''::text))::integer), "*SELECT* 1_5".id
+                                                     Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", "*SELECT* 1_5".priority, "*SELECT* 1_5".id
                                                      ->  Result
                                                            ->  Append
                                                                  ->  Subquery Scan on "*SELECT* 1_5"
@@ -409,11 +407,9 @@ DEBUG:  pgcasbin rewrote the query as:
                                                                                                      ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure_5
                                                                                                            Index Cond: (member = 'user:few'::text)
                                                                                                            Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                                                     ->  Bitmap Heap Scan on rule_large__p p_5
-                                                                                                           Recheck Cond: ((g_closure_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                                                     ->  Index Scan using rule_large__p_casbin5 on rule_large__p p_5
+                                                                                                           Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                                                            Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                                                           ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                                                                 Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                  ->  Subquery Scan on "*SELECT* 3_2"
                                                                        ->  Hash Join
                                                                              Hash Cond: ((keys_6.r_obj)::text = g2_closure_3.member)
@@ -463,7 +459,7 @@ DEBUG:  pgcasbin rewrote the query as:
                                                      ->  Result
                                  ->  Unique
                                        ->  Sort
-                                             Sort Key: "*SELECT* 1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1".priority, ''::text))::integer), "*SELECT* 1".id
+                                             Sort Key: "*SELECT* 1".r_obj COLLATE "C", "*SELECT* 1".priority, "*SELECT* 1".id
                                              ->  Result
                                                    ->  Append
                                                          ->  Subquery Scan on "*SELECT* 1"
@@ -521,22 +517,21 @@ DEBUG:  pgcasbin rewrote the query as:
                                                                                  Join Filter: (enforce2_sub_set_3.sub = p2_3.sub)
                                                                                  ->  CTE Scan on enforce2_sub_set enforce2_sub_set_3
                                                                                  ->  Materialize
-                                                                                       ->  Hash Join
-                                                                                             Hash Cond: (p2_3.obj = enforce1_obj_set.obj)
-                                                                                             ->  Seq Scan on rule_large__p2 p2_3
-                                                                                                   Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
-                                                                                             ->  Hash
-                                                                                                   ->  CTE Scan on enforce1_obj_set
+                                                                                       ->  Nested Loop
+                                                                                             ->  CTE Scan on enforce1_obj_set
+                                                                                             ->  Index Scan using rule_large__p2_casbin2 on rule_large__p2 p2_3
+                                                                                                   Index Cond: ((obj = enforce1_obj_set.obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                                   Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                            ->  CTE Scan on enforce1_act_set enforce1_act_set_3
                                                                      ->  CTE Scan on enforce1_p_allowed keys_3
                ->  Index Scan using large_chunk_dataset_key on large_chunk
                      Index Cond: ((dataset = 'd1'::text) AND (key = ("ANY_subquery".r_obj)::text))
-(259 rows)
+(254 rows)
 
 reset client_min_messages;
 explain (costs off) select id :many order by 1 - score desc limit 5;
-                                                                                                        QUERY PLAN                                                                                                         
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                       QUERY PLAN                                                                                                        
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Sort
          Sort Key: (('1'::double precision - large_chunk.score)) DESC
@@ -575,11 +570,9 @@ explain (costs off) select id :many order by 1 - score desc limit 5;
                                                                    ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure
                                                                          Index Cond: (member = 'user:many'::text)
                                                                          Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                   ->  Bitmap Heap Scan on rule_large__p p
-                                                                         Recheck Cond: ((g_closure.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                   ->  Index Scan using rule_large__p_casbin5 on rule_large__p p
+                                                                         Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                          Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
-                                                                         ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                               Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                  ->  Nested Loop
                                                        Join Filter: (enforce1_act_set_5.act = p_1.act)
                                                        ->  Nested Loop
@@ -642,7 +635,7 @@ explain (costs off) select id :many order by 1 - score desc limit 5;
                                          Filter: decided_1.allowed
                                          ->  Unique
                                                ->  Sort
-                                                     Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_5".priority, ''::text))::integer), "*SELECT* 1_5".id
+                                                     Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", "*SELECT* 1_5".priority, "*SELECT* 1_5".id
                                                      ->  Result
                                                            ->  Append
                                                                  ->  Subquery Scan on "*SELECT* 1_5"
@@ -674,11 +667,9 @@ explain (costs off) select id :many order by 1 - score desc limit 5;
                                                                                                      ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure_5
                                                                                                            Index Cond: (member = 'user:many'::text)
                                                                                                            Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                                                     ->  Bitmap Heap Scan on rule_large__p p_5
-                                                                                                           Recheck Cond: ((g_closure_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                                                     ->  Index Scan using rule_large__p_casbin5 on rule_large__p p_5
+                                                                                                           Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                                                            Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                                                           ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                                                                 Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                  ->  Subquery Scan on "*SELECT* 3_2"
                                                                        ->  Nested Loop
                                                                              Join Filter: (enforce1_act_set_10.act = p_6.act)
@@ -728,7 +719,7 @@ explain (costs off) select id :many order by 1 - score desc limit 5;
                                                      ->  Result
                                  ->  Unique
                                        ->  Sort
-                                             Sort Key: "*SELECT* 1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1".priority, ''::text))::integer), "*SELECT* 1".id
+                                             Sort Key: "*SELECT* 1".r_obj COLLATE "C", "*SELECT* 1".priority, "*SELECT* 1".id
                                              ->  Result
                                                    ->  Append
                                                          ->  Subquery Scan on "*SELECT* 1"
@@ -786,21 +777,20 @@ explain (costs off) select id :many order by 1 - score desc limit 5;
                                                                                  Join Filter: (enforce2_sub_set_3.sub = p2_3.sub)
                                                                                  ->  CTE Scan on enforce2_sub_set enforce2_sub_set_3
                                                                                  ->  Materialize
-                                                                                       ->  Hash Join
-                                                                                             Hash Cond: (p2_3.obj = enforce1_obj_set.obj)
-                                                                                             ->  Seq Scan on rule_large__p2 p2_3
-                                                                                                   Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
-                                                                                             ->  Hash
-                                                                                                   ->  CTE Scan on enforce1_obj_set
+                                                                                       ->  Nested Loop
+                                                                                             ->  CTE Scan on enforce1_obj_set
+                                                                                             ->  Index Scan using rule_large__p2_casbin2 on rule_large__p2 p2_3
+                                                                                                   Index Cond: ((obj = enforce1_obj_set.obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                                   Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                            ->  CTE Scan on enforce1_act_set enforce1_act_set_3
                                                                      ->  CTE Scan on enforce1_p_allowed keys_3
                ->  Index Scan using large_chunk_dataset_key on large_chunk
                      Index Cond: ((dataset = 'd1'::text) AND (key = ("ANY_subquery".r_obj)::text))
-(259 rows)
+(254 rows)
 
 explain (costs off) select id :owner order by 1 - score desc limit 5;
-                                                                                                        QUERY PLAN                                                                                                         
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                       QUERY PLAN                                                                                                        
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Sort
          Sort Key: (('1'::double precision - large_chunk.score)) DESC
@@ -839,11 +829,9 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
                                                                    ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure
                                                                          Index Cond: (member = 'user:owner'::text)
                                                                          Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                   ->  Bitmap Heap Scan on rule_large__p p
-                                                                         Recheck Cond: ((g_closure.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                   ->  Index Scan using rule_large__p_casbin5 on rule_large__p p
+                                                                         Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                          Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
-                                                                         ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                               Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                  ->  Nested Loop
                                                        Join Filter: (enforce1_act_set_5.act = p_1.act)
                                                        ->  Nested Loop
@@ -906,7 +894,7 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
                                          Filter: decided_1.allowed
                                          ->  Unique
                                                ->  Sort
-                                                     Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_5".priority, ''::text))::integer), "*SELECT* 1_5".id
+                                                     Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", "*SELECT* 1_5".priority, "*SELECT* 1_5".id
                                                      ->  Result
                                                            ->  Append
                                                                  ->  Subquery Scan on "*SELECT* 1_5"
@@ -938,11 +926,9 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
                                                                                                      ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure_5
                                                                                                            Index Cond: (member = 'user:owner'::text)
                                                                                                            Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                                                     ->  Bitmap Heap Scan on rule_large__p p_5
-                                                                                                           Recheck Cond: ((g_closure_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                                                     ->  Index Scan using rule_large__p_casbin5 on rule_large__p p_5
+                                                                                                           Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                                                            Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                                                           ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                                                                 Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                  ->  Subquery Scan on "*SELECT* 3_2"
                                                                        ->  Hash Join
                                                                              Hash Cond: ((keys_6.r_obj)::text = g2_closure_3.member)
@@ -992,7 +978,7 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
                                                      ->  Result
                                  ->  Unique
                                        ->  Sort
-                                             Sort Key: "*SELECT* 1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1".priority, ''::text))::integer), "*SELECT* 1".id
+                                             Sort Key: "*SELECT* 1".r_obj COLLATE "C", "*SELECT* 1".priority, "*SELECT* 1".id
                                              ->  Result
                                                    ->  Append
                                                          ->  Subquery Scan on "*SELECT* 1"
@@ -1050,17 +1036,16 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
                                                                                  Join Filter: (enforce2_sub_set_3.sub = p2_3.sub)
                                                                                  ->  CTE Scan on enforce2_sub_set enforce2_sub_set_3
                                                                                  ->  Materialize
-                                                                                       ->  Hash Join
-                                                                                             Hash Cond: (p2_3.obj = enforce1_obj_set.obj)
-                                                                                             ->  Seq Scan on rule_large__p2 p2_3
-                                                                                                   Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
-                                                                                             ->  Hash
-                                                                                                   ->  CTE Scan on enforce1_obj_set
+                                                                                       ->  Nested Loop
+                                                                                             ->  CTE Scan on enforce1_obj_set
+                                                                                             ->  Index Scan using rule_large__p2_casbin2 on rule_large__p2 p2_3
+                                                                                                   Index Cond: ((obj = enforce1_obj_set.obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                                   Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                            ->  CTE Scan on enforce1_act_set enforce1_act_set_3
                                                                      ->  CTE Scan on enforce1_p_allowed keys_3
                ->  Index Scan using large_chunk_dataset_key on large_chunk
                      Index Cond: ((dataset = 'd1'::text) AND (key = ("ANY_subquery".r_obj)::text))
-(259 rows)
+(254 rows)
 
 -- The top 5 by a column that an index orders: the scan stops at the limit. The other branches
 -- would filter the first rows for few documents, and then fetch their chunks by key.
@@ -1098,24 +1083,11 @@ DEBUG:  pgcasbin rewrote the query as:
              JOIN pgcasbin._role_closure_large__g g_closure ON g_closure.member = 'user:many'::text AND g_closure.role = p.sub AND (g_closure.depth = 0 OR (g_closure.dom = ANY (ARRAY['t1'::text, '*'::text])))
           WHERE (p.tenant = ANY (ARRAY['t1'::text, '*'::text])) AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
         ), enforce1_p_first_allow(priority, id) AS (
-         SELECT
-                CASE
-                    WHEN allowing.priority = ''::text THEN '2147483648'::bigint
-                    WHEN allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN allowing.priority::bigint
-                    ELSE '-9223372036854775808'::bigint
-                END AS "case",
-            allowing.id
-           FROM ( SELECT p.priority,
-                    min(p.id) AS id
-                   FROM enforce1_p_rules p
-                  WHERE p.eft = 'allow'::text
-                  GROUP BY p.priority) allowing
-          ORDER BY (
-                CASE
-                    WHEN allowing.priority = ''::text THEN '2147483648'::bigint
-                    WHEN allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN allowing.priority::bigint
-                    ELSE '-9223372036854775808'::bigint
-                END), allowing.id
+         SELECT p.priority,
+            p.id
+           FROM enforce1_p_rules p
+          WHERE p.eft = 'allow'::text
+          ORDER BY p.priority, p.id
          LIMIT 1
         ), enforce1_p_allow_obj(r_obj) AS (
          SELECT p.obj AS r_obj
@@ -1128,12 +1100,7 @@ DEBUG:  pgcasbin rewrote the query as:
           WHERE p.eft = 'allow'::text
         ), enforce1_p_denied_obj(r_obj, first) AS (
          SELECT matched.r_obj,
-            COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce1_p_first_allow.priority,
+            COALESCE(((matched.priority, matched.id) < ( SELECT enforce1_p_first_allow.priority,
                     enforce1_p_first_allow.id
                    FROM enforce1_p_first_allow)), true) AS "coalesce"
            FROM ( SELECT p.obj AS r_obj,
@@ -1156,12 +1123,7 @@ DEBUG:  pgcasbin rewrote the query as:
           WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
         ), enforce1_p_denied_obj_prefix(prefix, first) AS (
          SELECT matched.prefix,
-            COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce1_p_first_allow.priority,
+            COALESCE(((matched.priority, matched.id) < ( SELECT enforce1_p_first_allow.priority,
                     enforce1_p_first_allow.id
                    FROM enforce1_p_first_allow)), true) AS "coalesce"
            FROM ( SELECT "left"(p.obj, strpos(p.obj, '*'::text) - 1) AS r_obj,
@@ -1176,12 +1138,7 @@ DEBUG:  pgcasbin rewrote the query as:
              JOIN enforce1_obj_set USING (obj)
           WHERE p.eft = 'allow'::text
         ), enforce1_p_denied_any(first) AS (
-         SELECT COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce1_p_first_allow.priority,
+         SELECT COALESCE(((matched.priority, matched.id) < ( SELECT enforce1_p_first_allow.priority,
                     enforce1_p_first_allow.id
                    FROM enforce1_p_first_allow)), true) AS "coalesce"
            FROM ( SELECT p.id,
@@ -1272,7 +1229,7 @@ DEBUG:  pgcasbin rewrote the query as:
                            FROM enforce1_p_deny_matched keys
                              JOIN enforce1_p_rules p ON true
                              JOIN enforce1_obj_set USING (obj)) matched
-                  ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+                  ORDER BY matched.r_obj, matched.priority, matched.id) decided
           WHERE NOT decided.allowed
         ), enforce1_p_allow_obj_few(are_all_allowed) AS (
          SELECT NOT (EXISTS ( SELECT allowed.r_obj
@@ -1298,24 +1255,11 @@ DEBUG:  pgcasbin rewrote the query as:
              JOIN enforce1_act_set USING (act)
           WHERE (p2.tenant = ANY (ARRAY['t1'::text, '*'::text])) AND (p2.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
         ), enforce2_p2_first_allow(priority, id) AS (
-         SELECT
-                CASE
-                    WHEN allowing.priority = ''::text THEN '2147483648'::bigint
-                    WHEN allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN allowing.priority::bigint
-                    ELSE '-9223372036854775808'::bigint
-                END AS "case",
-            allowing.id
-           FROM ( SELECT p2.priority,
-                    min(p2.id) AS id
-                   FROM enforce2_p2_rules p2
-                  WHERE p2.eft = 'allow'::text
-                  GROUP BY p2.priority) allowing
-          ORDER BY (
-                CASE
-                    WHEN allowing.priority = ''::text THEN '2147483648'::bigint
-                    WHEN allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN allowing.priority::bigint
-                    ELSE '-9223372036854775808'::bigint
-                END), allowing.id
+         SELECT p2.priority,
+            p2.id
+           FROM enforce2_p2_rules p2
+          WHERE p2.eft = 'allow'::text
+          ORDER BY p2.priority, p2.id
          LIMIT 1
         ), enforce2_p2_allow_obj(r_obj) AS (
          SELECT p2.obj AS r_obj
@@ -1328,12 +1272,7 @@ DEBUG:  pgcasbin rewrote the query as:
           WHERE p2.eft = 'allow'::text
         ), enforce2_p2_denied_obj(r_obj, first) AS (
          SELECT matched.r_obj,
-            COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce2_p2_first_allow.priority,
+            COALESCE(((matched.priority, matched.id) < ( SELECT enforce2_p2_first_allow.priority,
                     enforce2_p2_first_allow.id
                    FROM enforce2_p2_first_allow)), true) AS "coalesce"
            FROM ( SELECT p2.obj AS r_obj,
@@ -1356,12 +1295,7 @@ DEBUG:  pgcasbin rewrote the query as:
           WHERE strpos(p2.obj, '*'::text) > 0 AND p2.eft = 'allow'::text
         ), enforce2_p2_denied_obj_prefix(prefix, first) AS (
          SELECT matched.prefix,
-            COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce2_p2_first_allow.priority,
+            COALESCE(((matched.priority, matched.id) < ( SELECT enforce2_p2_first_allow.priority,
                     enforce2_p2_first_allow.id
                    FROM enforce2_p2_first_allow)), true) AS "coalesce"
            FROM ( SELECT "left"(p2.obj, strpos(p2.obj, '*'::text) - 1) AS r_obj,
@@ -1376,12 +1310,7 @@ DEBUG:  pgcasbin rewrote the query as:
              JOIN enforce1_obj_set USING (obj)
           WHERE p2.eft = 'allow'::text
         ), enforce2_p2_denied_any(first) AS (
-         SELECT COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce2_p2_first_allow.priority,
+         SELECT COALESCE(((matched.priority, matched.id) < ( SELECT enforce2_p2_first_allow.priority,
                     enforce2_p2_first_allow.id
                    FROM enforce2_p2_first_allow)), true) AS "coalesce"
            FROM ( SELECT p2.id,
@@ -1472,7 +1401,7 @@ DEBUG:  pgcasbin rewrote the query as:
                            FROM enforce2_p2_deny_matched keys
                              JOIN enforce2_p2_rules p2 ON true
                              JOIN enforce1_obj_set USING (obj)) matched
-                  ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+                  ORDER BY matched.r_obj, matched.priority, matched.id) decided
           WHERE NOT decided.allowed
         ), enforce_first_rows AS MATERIALIZED (
          SELECT first_rows.id
@@ -1643,12 +1572,9 @@ UNION ALL
    CTE enforce1_p_first_allow
      ->  Limit
            ->  Sort
-                 Sort Key: (CASE WHEN (allowing.priority = ''::text) THEN '2147483648'::bigint WHEN (allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text) THEN (allowing.priority)::bigint ELSE '-9223372036854775808'::bigint END), allowing.id
-                 ->  Subquery Scan on allowing
-                       ->  HashAggregate
-                             Group Key: p_1.priority
-                             ->  CTE Scan on enforce1_p_rules p_1
-                                   Filter: (eft = 'allow'::text)
+                 Sort Key: p_1.priority, p_1.id
+                 ->  CTE Scan on enforce1_p_rules p_1
+                       Filter: (eft = 'allow'::text)
    CTE enforce1_p_allow_obj
      ->  Append
            ->  CTE Scan on enforce1_p_rules p_2
@@ -1782,7 +1708,7 @@ UNION ALL
            Filter: (NOT decided.allowed)
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_6".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_6".priority, ''::text))::integer), "*SELECT* 1_6".id
+                       Sort Key: "*SELECT* 1_6".r_obj COLLATE "C", "*SELECT* 1_6".priority, "*SELECT* 1_6".id
                        ->  Result
                              ->  Append
                                    ->  Subquery Scan on "*SELECT* 1_6"
@@ -1850,12 +1776,9 @@ UNION ALL
    CTE enforce2_p2_first_allow
      ->  Limit
            ->  Sort
-                 Sort Key: (CASE WHEN (allowing_1.priority = ''::text) THEN '2147483648'::bigint WHEN (allowing_1.priority ~ '^[+-]?[0-9]{1,9}$'::text) THEN (allowing_1.priority)::bigint ELSE '-9223372036854775808'::bigint END), allowing_1.id
-                 ->  Subquery Scan on allowing_1
-                       ->  HashAggregate
-                             Group Key: p2_1.priority
-                             ->  CTE Scan on enforce2_p2_rules p2_1
-                                   Filter: (eft = 'allow'::text)
+                 Sort Key: p2_1.priority, p2_1.id
+                 ->  CTE Scan on enforce2_p2_rules p2_1
+                       Filter: (eft = 'allow'::text)
    CTE enforce2_p2_allow_obj
      ->  Append
            ->  CTE Scan on enforce2_p2_rules p2_2
@@ -1990,7 +1913,7 @@ UNION ALL
            Filter: (NOT decided_1.allowed)
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_11".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_11".priority, ''::text))::integer), "*SELECT* 1_11".id
+                       Sort Key: "*SELECT* 1_11".r_obj COLLATE "C", "*SELECT* 1_11".priority, "*SELECT* 1_11".id
                        ->  Result
                              ->  Append
                                    ->  Subquery Scan on "*SELECT* 1_11"
@@ -2239,7 +2162,7 @@ UNION ALL
                        ->  CTE Scan on enforce2_p2_allow_obj enforce2_p2_allow_obj_3
                      SubPlan 128
                        ->  CTE Scan on enforce2_p2_denied enforce2_p2_denied_2
-(628 rows)
+(622 rows)
 
 reset client_min_messages;
 -- The chunks of one document.
@@ -2336,7 +2259,7 @@ DEBUG:  pgcasbin rewrote the query as:
                                    FROM enforce1_p_keys keys
                                      JOIN enforce1_p_rules p ON true
                                      JOIN enforce1_obj_set USING (obj)) matched
-                          ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided_1
+                          ORDER BY matched.r_obj, matched.priority, matched.id) decided_1
                   WHERE decided_1.allowed
                 ), enforce2_sub_set(sub) AS MATERIALIZED (
                  SELECT g_closure.role
@@ -2388,10 +2311,10 @@ DEBUG:  pgcasbin rewrote the query as:
                            FROM enforce1_p_allowed keys
                              JOIN enforce2_p2_rules p2 ON true
                              JOIN enforce1_obj_set USING (obj)) matched
-                  ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+                  ORDER BY matched.r_obj, matched.priority, matched.id) decided
           WHERE decided.allowed)) AND key = 'doc:t1:doc7'::text
-                                                                                            QUERY PLAN                                                                                             
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                        QUERY PLAN                                                                                         
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Nested Loop Semi Join
    ->  Index Scan using large_chunk_dataset_key on large_chunk
          Index Cond: ((dataset = 'd1'::text) AND (key = 'doc:t1:doc7'::text))
@@ -2426,11 +2349,9 @@ DEBUG:  pgcasbin rewrote the query as:
                                                  ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure
                                                        Index Cond: (member = 'user:many'::text)
                                                        Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                 ->  Bitmap Heap Scan on rule_large__p p
-                                                       Recheck Cond: ((g_closure.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                 ->  Index Scan using rule_large__p_casbin5 on rule_large__p p
+                                                       Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                        Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
-                                                       ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                             Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                ->  Nested Loop
                                      Join Filter: (enforce1_act_set_5.act = p_1.act)
                                      ->  Nested Loop
@@ -2497,7 +2418,7 @@ DEBUG:  pgcasbin rewrote the query as:
                        Filter: decided_1.allowed
                        ->  Unique
                              ->  Sort
-                                   Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_5".priority, ''::text))::integer), "*SELECT* 1_5".id
+                                   Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", "*SELECT* 1_5".priority, "*SELECT* 1_5".id
                                    ->  Result
                                          ->  Append
                                                ->  Subquery Scan on "*SELECT* 1_5"
@@ -2526,11 +2447,9 @@ DEBUG:  pgcasbin rewrote the query as:
                                                                              ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure_5
                                                                                    Index Cond: (member = 'user:many'::text)
                                                                                    Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                             ->  Bitmap Heap Scan on rule_large__p p_5
-                                                                                   Recheck Cond: ((g_closure_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                             ->  Index Scan using rule_large__p_casbin5 on rule_large__p p_5
+                                                                                   Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                                    Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                                   ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                                         Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                            ->  CTE Scan on enforce1_act_set enforce1_act_set_9
                                                ->  Subquery Scan on "*SELECT* 3_2"
                                                      ->  Nested Loop
@@ -2581,7 +2500,7 @@ DEBUG:  pgcasbin rewrote the query as:
                                    ->  Result
                ->  Unique
                      ->  Sort
-                           Sort Key: "*SELECT* 1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1".priority, ''::text))::integer), "*SELECT* 1".id
+                           Sort Key: "*SELECT* 1".r_obj COLLATE "C", "*SELECT* 1".priority, "*SELECT* 1".id
                            ->  Result
                                  ->  Append
                                        ->  Subquery Scan on "*SELECT* 1"
@@ -2635,22 +2554,21 @@ DEBUG:  pgcasbin rewrote the query as:
                                                                Join Filter: (enforce2_sub_set_3.sub = p2_3.sub)
                                                                ->  CTE Scan on enforce2_sub_set enforce2_sub_set_3
                                                                ->  Materialize
-                                                                     ->  Hash Join
-                                                                           Hash Cond: (p2_3.obj = enforce1_obj_set.obj)
-                                                                           ->  Seq Scan on rule_large__p2 p2_3
-                                                                                 Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
-                                                                           ->  Hash
-                                                                                 ->  CTE Scan on enforce1_obj_set
+                                                                     ->  Nested Loop
+                                                                           ->  CTE Scan on enforce1_obj_set
+                                                                           ->  Index Scan using rule_large__p2_casbin2 on rule_large__p2 p2_3
+                                                                                 Index Cond: ((obj = enforce1_obj_set.obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                 Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                          ->  CTE Scan on enforce1_act_set enforce1_act_set_3
                                                    ->  CTE Scan on enforce1_p_allowed keys_3
                                                          Filter: ((r_obj)::text = 'doc:t1:doc7'::text)
-(252 rows)
+(247 rows)
 
 reset client_min_messages;
 -- All the chunks, counted.
 explain (costs off) select count(*) :few;
-                                                                                                     QUERY PLAN                                                                                                      
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                    QUERY PLAN                                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Nested Loop
          ->  HashAggregate
@@ -2687,11 +2605,9 @@ explain (costs off) select count(*) :few;
                                                              ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure
                                                                    Index Cond: (member = 'user:few'::text)
                                                                    Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                             ->  Bitmap Heap Scan on rule_large__p p
-                                                                   Recheck Cond: ((g_closure.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                             ->  Index Scan using rule_large__p_casbin5 on rule_large__p p
+                                                                   Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                    Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
-                                                                   ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                         Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                            ->  Nested Loop
                                                  Join Filter: (enforce1_act_set_5.act = p_1.act)
                                                  ->  Nested Loop
@@ -2754,7 +2670,7 @@ explain (costs off) select count(*) :few;
                                    Filter: decided_1.allowed
                                    ->  Unique
                                          ->  Sort
-                                               Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_5".priority, ''::text))::integer), "*SELECT* 1_5".id
+                                               Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", "*SELECT* 1_5".priority, "*SELECT* 1_5".id
                                                ->  Result
                                                      ->  Append
                                                            ->  Subquery Scan on "*SELECT* 1_5"
@@ -2786,11 +2702,9 @@ explain (costs off) select count(*) :few;
                                                                                                ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure_5
                                                                                                      Index Cond: (member = 'user:few'::text)
                                                                                                      Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                                               ->  Bitmap Heap Scan on rule_large__p p_5
-                                                                                                     Recheck Cond: ((g_closure_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                                               ->  Index Scan using rule_large__p_casbin5 on rule_large__p p_5
+                                                                                                     Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                                                      Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                                                     ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                                                           Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                            ->  Subquery Scan on "*SELECT* 3_2"
                                                                  ->  Hash Join
                                                                        Hash Cond: ((keys_6.r_obj)::text = g2_closure_3.member)
@@ -2840,7 +2754,7 @@ explain (costs off) select count(*) :few;
                                                ->  Result
                            ->  Unique
                                  ->  Sort
-                                       Sort Key: "*SELECT* 1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1".priority, ''::text))::integer), "*SELECT* 1".id
+                                       Sort Key: "*SELECT* 1".r_obj COLLATE "C", "*SELECT* 1".priority, "*SELECT* 1".id
                                        ->  Result
                                              ->  Append
                                                    ->  Subquery Scan on "*SELECT* 1"
@@ -2898,21 +2812,20 @@ explain (costs off) select count(*) :few;
                                                                            Join Filter: (enforce2_sub_set_3.sub = p2_3.sub)
                                                                            ->  CTE Scan on enforce2_sub_set enforce2_sub_set_3
                                                                            ->  Materialize
-                                                                                 ->  Hash Join
-                                                                                       Hash Cond: (p2_3.obj = enforce1_obj_set.obj)
-                                                                                       ->  Seq Scan on rule_large__p2 p2_3
-                                                                                             Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
-                                                                                       ->  Hash
-                                                                                             ->  CTE Scan on enforce1_obj_set
+                                                                                 ->  Nested Loop
+                                                                                       ->  CTE Scan on enforce1_obj_set
+                                                                                       ->  Index Scan using rule_large__p2_casbin2 on rule_large__p2 p2_3
+                                                                                             Index Cond: ((obj = enforce1_obj_set.obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                             Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                      ->  CTE Scan on enforce1_act_set enforce1_act_set_3
                                                                ->  CTE Scan on enforce1_p_allowed keys_3
          ->  Index Only Scan using large_chunk_dataset_key on large_chunk
                Index Cond: ((dataset = 'd1'::text) AND (key = ("ANY_subquery".r_obj)::text))
-(257 rows)
+(252 rows)
 
 explain (costs off) select count(*) :owner;
-                                                                                                     QUERY PLAN                                                                                                      
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                    QUERY PLAN                                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Nested Loop
          ->  HashAggregate
@@ -2949,11 +2862,9 @@ explain (costs off) select count(*) :owner;
                                                              ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure
                                                                    Index Cond: (member = 'user:owner'::text)
                                                                    Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                             ->  Bitmap Heap Scan on rule_large__p p
-                                                                   Recheck Cond: ((g_closure.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                             ->  Index Scan using rule_large__p_casbin5 on rule_large__p p
+                                                                   Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                    Filter: ((eft = ANY ('{allow,deny}'::text[])) AND (eft = 'allow'::text))
-                                                                   ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                         Index Cond: ((sub = g_closure.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                            ->  Nested Loop
                                                  Join Filter: (enforce1_act_set_5.act = p_1.act)
                                                  ->  Nested Loop
@@ -3016,7 +2927,7 @@ explain (costs off) select count(*) :owner;
                                    Filter: decided_1.allowed
                                    ->  Unique
                                          ->  Sort
-                                               Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_5".priority, ''::text))::integer), "*SELECT* 1_5".id
+                                               Sort Key: "*SELECT* 1_5".r_obj COLLATE "C", "*SELECT* 1_5".priority, "*SELECT* 1_5".id
                                                ->  Result
                                                      ->  Append
                                                            ->  Subquery Scan on "*SELECT* 1_5"
@@ -3048,11 +2959,9 @@ explain (costs off) select count(*) :owner;
                                                                                                ->  Index Scan using _role_closure_large__g_casbin3 on _role_closure_large__g g_closure_5
                                                                                                      Index Cond: (member = 'user:owner'::text)
                                                                                                      Filter: ((depth = 0) OR (dom = ANY ('{t1,*}'::text[])))
-                                                                                               ->  Bitmap Heap Scan on rule_large__p p_5
-                                                                                                     Recheck Cond: ((g_closure_5.role = sub) AND (tenant = ANY ('{t1,*}'::text[])) AND (strpos(obj, '*'::text) > 0))
+                                                                                               ->  Index Scan using rule_large__p_casbin5 on rule_large__p p_5
+                                                                                                     Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                                                                      Filter: (eft = ANY ('{allow,deny}'::text[]))
-                                                                                                     ->  Bitmap Index Scan on rule_large__p_casbin5
-                                                                                                           Index Cond: ((sub = g_closure_5.role) AND (tenant = ANY ('{t1,*}'::text[])))
                                                            ->  Subquery Scan on "*SELECT* 3_2"
                                                                  ->  Hash Join
                                                                        Hash Cond: ((keys_6.r_obj)::text = g2_closure_3.member)
@@ -3102,7 +3011,7 @@ explain (costs off) select count(*) :owner;
                                                ->  Result
                            ->  Unique
                                  ->  Sort
-                                       Sort Key: "*SELECT* 1".r_obj COLLATE "C", ((NULLIF("*SELECT* 1".priority, ''::text))::integer), "*SELECT* 1".id
+                                       Sort Key: "*SELECT* 1".r_obj COLLATE "C", "*SELECT* 1".priority, "*SELECT* 1".id
                                        ->  Result
                                              ->  Append
                                                    ->  Subquery Scan on "*SELECT* 1"
@@ -3160,17 +3069,16 @@ explain (costs off) select count(*) :owner;
                                                                            Join Filter: (enforce2_sub_set_3.sub = p2_3.sub)
                                                                            ->  CTE Scan on enforce2_sub_set enforce2_sub_set_3
                                                                            ->  Materialize
-                                                                                 ->  Hash Join
-                                                                                       Hash Cond: (p2_3.obj = enforce1_obj_set.obj)
-                                                                                       ->  Seq Scan on rule_large__p2 p2_3
-                                                                                             Filter: ((tenant = ANY ('{t1,*}'::text[])) AND (eft = ANY ('{allow,deny}'::text[])))
-                                                                                       ->  Hash
-                                                                                             ->  CTE Scan on enforce1_obj_set
+                                                                                 ->  Nested Loop
+                                                                                       ->  CTE Scan on enforce1_obj_set
+                                                                                       ->  Index Scan using rule_large__p2_casbin2 on rule_large__p2 p2_3
+                                                                                             Index Cond: ((obj = enforce1_obj_set.obj) AND (tenant = ANY ('{t1,*}'::text[])))
+                                                                                             Filter: (eft = ANY ('{allow,deny}'::text[]))
                                                                      ->  CTE Scan on enforce1_act_set enforce1_act_set_3
                                                                ->  CTE Scan on enforce1_p_allowed keys_3
          ->  Index Only Scan using large_chunk_dataset_key on large_chunk
                Index Cond: ((dataset = 'd1'::text) AND (key = ("ANY_subquery".r_obj)::text))
-(257 rows)
+(252 rows)
 
 drop function large_allowed_clause;
 drop table large_chunk;

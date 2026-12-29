@@ -614,7 +614,17 @@ const MAX_ARMS: usize = 16;
 const fn empty_rule_value(field: &Field) -> &'static str {
     match field {
         Field::Eft => "allow",
+        Field::Priority => Field::LAST_PRIORITY,
         _ => "",
+    }
+}
+
+/// `empty_rule_value` of `field` as a literal of its column's type.
+fn empty_rule_literal(field: &Field) -> String {
+    let value = empty_rule_value(field).quote_literal();
+    match field {
+        Field::Priority => format!("{value}::bigint"),
+        _ => value,
     }
 }
 
@@ -722,7 +732,7 @@ impl Bound<'_> {
     fn rule_field(&self, j: usize) -> String {
         let rules = self.rules.expect("the rules whose fields a matcher reads");
         if self.empty_rule {
-            return empty_rule_value(&self.model.policies[rules][j]).quote_literal();
+            return empty_rule_literal(&self.model.policies[rules][j]);
         }
         format!(
             "{alias}.{column}",
@@ -1519,10 +1529,7 @@ impl Model {
         };
         let empty = self.policies[rules]
             .iter()
-            .map(|field| match field {
-                Field::Eft => "'allow'",
-                _ => "''",
-            })
+            .map(empty_rule_literal)
             .join(", ");
         let rule_table = self.rule_table(rules);
         format!(
@@ -1643,7 +1650,6 @@ impl Model {
         };
         let order = self
             .rule_column(alias, rules, &Field::Priority)
-            .map(|priority| format!("nullif({priority}, '')::int nulls last"))
             .into_iter()
             .chain(subject_priority.then(|| "coalesce(l.level, 0) desc".into()))
             .chain([format!("{alias}.id")])
@@ -1744,10 +1750,7 @@ impl Model {
             .join(", ");
         let empty_rule_columns = std::iter::once("null::bigint as id".to_owned())
             .chain(priority_fields.iter().map(|(field, column)| {
-                format!(
-                    "{value} as {column}",
-                    value = empty_rule_value(field).quote_literal()
-                )
+                format!("{value} as {column}", value = empty_rule_literal(field))
             }))
             .join(", ");
         let rule_sources = std::iter::once((&arms, &rules_from_item, &rule_columns, false))
@@ -2131,50 +2134,27 @@ impl Model {
                         Effect::AllowAndNotDeny | Effect::Priority | Effect::SubjectPriority
                     );
                 // Whether a rule `matched` that denies does so whatever the others are: no rule
-                // that allows comes before it, or the effect has no order. A rule whose priority
-                // cannot be told here is not known to come first.
+                // that allows comes before it, or the effect has no order.
                 let first_allow_cte_name = format!("{cte_prefix}_first_allow");
-                let priority = |alias: &str, unknown: i64| {
+                let priority = |alias: &str| {
                     self.rule_column(alias, rules, &Field::Priority)
-                        .map_or_else(
-                            || "0::bigint".to_owned(),
-                            |priority| {
-                                format!(
-                                    "case when {priority} = '' then {last} \
-                                 when {priority} ~ '^[+-]?[0-9]{{1,9}}$' then {priority}::bigint \
-                                 else '{unknown}'::bigint end",
-                                    last = i64::from(i32::MAX) + 1,
-                                )
-                            },
-                        )
+                        .unwrap_or_else(|| "0::bigint".to_owned())
                 };
                 let (first_allow_cte, denies_first) = match effect {
                     Effect::Priority if denies => (
                         format!(
                             ", {first_allow_cte_name}(priority, id) as (\
-                               select {priority}, allowing.id from (\
-                                 select {columns} from {rules} {rule_alias}{where_clause}{group_by}\
-                               ) allowing order by 1, 2 limit 1)",
-                            priority = priority("allowing", i64::MIN),
-                            columns = self
-                                .rule_column(&rule_alias, rules, &Field::Priority)
-                                .into_iter()
-                                .chain([format!("min({rule_alias}.id) as id")])
-                                .join(", "),
+                               select {priority}, {rule_alias}.id \
+                               from {rules} {rule_alias}{where_clause} order by 1, 2 limit 1)",
+                            priority = priority(&rule_alias),
                             rules = shared.cte_name,
                             where_clause =
                                 where_clause(&eft_condition("allow").unwrap_or_default()),
-                            group_by = self
-                                .rule_column(&rule_alias, rules, &Field::Priority)
-                                .map_or_else(
-                                    || " having count(*) > 0".to_owned(),
-                                    |priority| format!(" group by {priority}")
-                                ),
                         ),
                         format!(
                             "coalesce(({priority}, matched.id) < \
                              (select priority, id from {first_allow_cte_name}), true)",
-                            priority = priority("matched", i64::MAX)
+                            priority = priority("matched")
                         ),
                     ),
                     Effect::AllowAndNotDeny => (String::new(), "true".to_owned()),

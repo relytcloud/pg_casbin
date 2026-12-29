@@ -819,7 +819,7 @@ m = {matcher}
              g, jane, editor\ng, alice, subscriber";
         let by_priority = "p, *, data1, read, allow, 9\np, *, data*, read, deny, 7\n\
              p, editor, data1, read, deny, 5\np, jane, data1, read, allow, 3\n\
-             p, alice, folder, read, allow, 8\np, *, data3, read, allow, \n\
+             p, alice, folder, read, allow, 8\np, *, data3, read, allow\n\
              g, jane, editor\ng, alice, editor\ng2, data2, folder\ng2, data3, folder";
         let models = [
             (
@@ -1795,7 +1795,7 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == \"*\") && (p2.sub == \"*\" || g(r2.
     }
 
     /// Whether a rule that denies comes before those that allow is told from their priorities:
-    /// rules drawn at random, with ties, empty priorities and other spellings of one.
+    /// rules drawn at random, with ties, negative priorities and the last one.
     #[pg_test]
     fn enforce_filters_a_top_k_by_the_rules_that_come_first() {
         const CONF: &str = "
@@ -1831,7 +1831,7 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
                         'doc:2*', 'doc:*', 'project:d0', 'project:d1', 'folder:f'])
                    [1 + (random() * 7)::int] as obj,
                  (array['allow', 'allow', 'deny', 'deny', 'other'])[1 + (random() * 4)::int] as eft,
-                 (array['1', '2', '02', '+2', '-1', '', '2147483647', '10'])
+                 (array[1, 2, 2, 3, -1, 9223372036854775807, 2147483647, 10])
                    [1 + (random() * 7)::int] as priority
                from generate_series(1, 480) i;
              analyze first_chunks;",
@@ -1875,20 +1875,6 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
                 );
             }
         }
-        // A priority that is no integer is not known to come after a rule that denies.
-        Spi::run(
-            "insert into pgcasbin.rule_first_priority__p (sub, obj, act, eft, priority)
-             values ('odd', 'doc:none', 'read', 'allow', 'x'), ('odd', 'doc:*', 'read', 'allow', '2'),
-                    ('odd', 'doc:1*', 'read', 'deny', '1')",
-        )
-        .unwrap();
-        let odd = |forced: &str| {
-            texts(&format!(
-                "select c.id::text from first_chunks c where pgcasbin.enforce(
-                   array['odd', c.key, 'read', ''], 'first_priority'{forced}) order by c.id limit 40"
-            ))
-        };
-        assert_eq!(odd(""), odd(" || ''"));
     }
 
     /// For a subject allowed keys that no rule names, a top-k reads only the keys that the rules
@@ -2224,15 +2210,15 @@ m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
             setup(model, &CONF.replace("{effect}", effect), "");
             Spi::run(&format!(
                 "insert into pgcasbin.rule_{model}__p (sub, obj, act, eft, priority)
-                   select 'few', obj, 'read', 'allow', '5' from unnest(array[
+                   select 'few', obj, 'read', 'allow', 5 from unnest(array[
                      '0', '1', '-0', '01', ' 2', '+3', '4 ', '5', 'abc', '', '99999999999',
                      '50000000000', md5('6')::uuid::text, upper(md5('7')::uuid::text), md5('8'),
                      '{{' || md5('16')::uuid || '}}', 'doc:10', 'doc:011', 'doc:', 'doc:x', 'oc:17',
                      '12:doc', '012:doc', ':doc', '18:do', 'xn14', 'n13', 'x', 'folder']) obj
                    union all
-                   values ('few', '1', 'write', 'allow', '5'), ('few', '2', 'write', 'allow', '5'),
-                     ('few', '5', 'read', 'deny', '1'), ('all', 'everything', 'read', 'allow', '5'),
-                     ('all', 'folder', 'read', 'deny', '1');
+                   values ('few', '1', 'write', 'allow', 5), ('few', '2', 'write', 'allow', 5),
+                     ('few', '5', 'read', 'deny', 1), ('all', 'everything', 'read', 'allow', 5),
+                     ('all', 'folder', 'read', 'deny', 1);
                  insert into pgcasbin.rule_{model}__g2 (member, role)
                    values ('3', 'folder'), ('03', 'folder'), ('doc:3', 'folder'), ('xn3', 'folder')
                    union all

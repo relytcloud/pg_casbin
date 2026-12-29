@@ -54,28 +54,28 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == "*") && (p2.sub == "*" || g(r2.sub,
         Spi::run(&format!(
             "select pgcasbin.create_model($m${MODEL}$m$, 'recall', role_domain_wildcard => '*');
              insert into pgcasbin.rule_recall__p (sub, tenant, obj, act, eft, priority)
-               select 'policy:owner', '*', 'doc:*', 'doc:read', 'allow', '21' union all
-               select 'policy:admin', '*', 'doc:*', 'doc:read', 'allow', '61' union all
-               select 'policy:member', '*', 'project:*', 'project:read', 'allow', '201' union all
-               select 'policy:user.few10', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+               select 'policy:owner', '*', 'doc:*', 'doc:read', 'allow', 21 union all
+               select 'policy:admin', '*', 'doc:*', 'doc:read', 'allow', 61 union all
+               select 'policy:member', '*', 'project:*', 'project:read', 'allow', 201 union all
+               select 'policy:user.few10', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
                from generate_series(1, 10) i union all
-               select 'policy:group.few1k', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+               select 'policy:group.few1k', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
                from generate_series(1001, 2000) i union all
-               select 'policy:user.' || u, 't1', 'project:t1:d1', 'doc:read', 'allow', '201'
+               select 'policy:user.' || u, 't1', 'project:t1:d1', 'doc:read', 'allow', 201
                from unnest(array['project', 'deny100']) u union all
-               select 'policy:user.deny100', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', '200'
+               select 'policy:user.deny100', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', 200
                from generate_series(101, 200) i union all
                select 'policy:user.o' || u, 't1', 'doc:t1:doc' || (u * 7 + j * 13) % 2000,
-                 'doc:read', 'allow', '201'
+                 'doc:read', 'allow', 201
                from generate_series(1, 500) u, generate_series(1, 20) j union all
                select 'policy:user.x' || t, 'x' || t, 'doc:x' || t || ':doc1', 'doc:read',
-                 'allow', '101'
+                 'allow', 101
                from generate_series(1, 1000) t;
              insert into pgcasbin.rule_recall__p2 (sub, tenant, obj, act, eft, priority)
-               select '*', '*', '*', '*', 'allow', '1999999' union all
-               select 'boundary:b50', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', '24'
+               select '*', '*', '*', '*', 'allow', 1999999 union all
+               select 'boundary:b50', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', 24
                from generate_series(201, 250) i union all
-               select 'boundary:x' || t, 'x' || t, 'project:*', 'project:create', 'deny', '24'
+               select 'boundary:x' || t, 'x' || t, 'project:*', 'project:create', 'deny', 24
                from generate_series(1, 50) t;
              insert into pgcasbin.rule_recall__g3 (member, role, dom)
                values ('doc:read', 'pkg:doc_read', '*'), ('project:read', 'pkg:project_read', '*');

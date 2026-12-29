@@ -33,6 +33,48 @@ mod tests {
         assert!(!pg_enforce("swap", &["bob", "data", "read"]));
     }
 
+    /// The upgrade to 0.5.4 makes a text priority a bigint, '' the last one, and keeps the views.
+    #[pg_test]
+    fn upgrade_retypes_priority() {
+        setup(
+            "retyped",
+            TENANT,
+            "p, alice, t1, doc:a, read, deny, 2\np, alice, t1, doc:*, read, allow",
+        );
+        Spi::run(
+            "drop view pgcasbin.rule, pgcasbin.rule_retyped;
+             alter table pgcasbin.rule_retyped__p alter priority drop default,
+               alter priority type text
+                 using coalesce(nullif(priority, 9223372036854775807)::text, ''),
+               alter priority set default '';
+             create function pgcasbin.retype_priority_0_5_3_to_0_5_4(model text) returns void
+               language c as 'pg_casbin', 'retype_priority_0_5_3_to_0_5_4_wrapper';
+             select pgcasbin.retype_priority_0_5_3_to_0_5_4('retyped');
+             insert into pgcasbin.rule_retyped__p (sub, tenant, obj, act, eft)
+               values ('alice', 't1', 'doc:b', 'read', 'deny');",
+        )
+        .unwrap();
+        assert_eq!(
+            texts(
+                "select concat_ws(' ', obj, priority, pg_typeof(priority))
+                 from pgcasbin.rule_retyped__p order by id"
+            ),
+            [
+                "doc:a 2 bigint",
+                "doc:* 9223372036854775807 bigint",
+                "doc:b 9223372036854775807 bigint"
+            ]
+        );
+        assert_eq!(
+            texts(
+                "select v5 from pgcasbin.rule where model = 'retyped' and ptype = 'p' order by id"
+            ),
+            ["2", "9223372036854775807", "9223372036854775807"]
+        );
+        assert!(!pg_enforce("retyped", &["alice", "t1", "doc:a", "read"]));
+        assert!(pg_enforce("retyped", &["alice", "t1", "doc:b", "read"]));
+    }
+
     #[pg_test]
     fn default_model() {
         Spi::run(&format!("select pgcasbin.create_model($c${ACL}$c$)")).unwrap();

@@ -486,24 +486,11 @@ DEBUG:  pgcasbin rewrote the query as:
              JOIN pgcasbin._role_closure_ranked__g g_closure ON g_closure.member = 'frank'::text AND g_closure.role = p.sub
           WHERE 'read'::text = p.act AND (p.eft = ANY (ARRAY['allow'::text, 'deny'::text]))
         ), enforce1_p_first_allow(priority, id) AS (
-         SELECT
-                CASE
-                    WHEN allowing.priority = ''::text THEN '2147483648'::bigint
-                    WHEN allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN allowing.priority::bigint
-                    ELSE '-9223372036854775808'::bigint
-                END AS "case",
-            allowing.id
-           FROM ( SELECT p.priority,
-                    min(p.id) AS id
-                   FROM enforce1_p_rules p
-                  WHERE p.eft = 'allow'::text
-                  GROUP BY p.priority) allowing
-          ORDER BY (
-                CASE
-                    WHEN allowing.priority = ''::text THEN '2147483648'::bigint
-                    WHEN allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN allowing.priority::bigint
-                    ELSE '-9223372036854775808'::bigint
-                END), allowing.id
+         SELECT p.priority,
+            p.id
+           FROM enforce1_p_rules p
+          WHERE p.eft = 'allow'::text
+          ORDER BY p.priority, p.id
          LIMIT 1
         ), enforce1_p_allow_obj(r_obj) AS (
          SELECT p.obj AS r_obj
@@ -511,12 +498,7 @@ DEBUG:  pgcasbin rewrote the query as:
           WHERE p.eft = 'allow'::text
         ), enforce1_p_denied_obj(r_obj, first) AS (
          SELECT matched.r_obj,
-            COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce1_p_first_allow.priority,
+            COALESCE(((matched.priority, matched.id) < ( SELECT enforce1_p_first_allow.priority,
                     enforce1_p_first_allow.id
                    FROM enforce1_p_first_allow)), true) AS "coalesce"
            FROM ( SELECT p.obj AS r_obj,
@@ -531,12 +513,7 @@ DEBUG:  pgcasbin rewrote the query as:
           WHERE strpos(p.obj, '*'::text) > 0 AND p.eft = 'allow'::text
         ), enforce1_p_denied_obj_prefix(prefix, first) AS (
          SELECT matched.prefix,
-            COALESCE(((
-                CASE
-                    WHEN matched.priority = ''::text THEN '2147483648'::bigint
-                    WHEN matched.priority ~ '^[+-]?[0-9]{1,9}$'::text THEN matched.priority::bigint
-                    ELSE '9223372036854775807'::bigint
-                END, matched.id) < ( SELECT enforce1_p_first_allow.priority,
+            COALESCE(((matched.priority, matched.id) < ( SELECT enforce1_p_first_allow.priority,
                     enforce1_p_first_allow.id
                    FROM enforce1_p_first_allow)), true) AS "coalesce"
            FROM ( SELECT "left"(p.obj, strpos(p.obj, '*'::text) - 1) AS r_obj,
@@ -599,7 +576,7 @@ DEBUG:  pgcasbin rewrote the query as:
                             p.priority
                            FROM enforce1_p_deny_matched keys
                              JOIN enforce1_p_rules p ON strpos(p.obj, '*'::text) > 0 AND starts_with(keys.r_obj, "left"(p.obj, strpos(p.obj, '*'::text) - 1))) matched
-                  ORDER BY matched.r_obj, (NULLIF(matched.priority, ''::text)::integer), matched.id) decided
+                  ORDER BY matched.r_obj, matched.priority, matched.id) decided
           WHERE NOT decided.allowed
         ), enforce1_p_allow_obj_few(are_all_allowed) AS (
          SELECT NOT (EXISTS ( SELECT allowed.r_obj
@@ -691,14 +668,9 @@ UNION ALL
    CTE enforce1_p_first_allow
      ->  Limit
            ->  Sort
-                 Sort Key: (CASE WHEN (allowing.priority = ''::text) THEN '2147483648'::bigint WHEN (allowing.priority ~ '^[+-]?[0-9]{1,9}$'::text) THEN (allowing.priority)::bigint ELSE '-9223372036854775808'::bigint END), allowing.id
-                 ->  Subquery Scan on allowing
-                       ->  GroupAggregate
-                             Group Key: p_1.priority
-                             ->  Sort
-                                   Sort Key: p_1.priority
-                                   ->  CTE Scan on enforce1_p_rules p_1
-                                         Filter: (eft = 'allow'::text)
+                 Sort Key: p_1.priority, p_1.id
+                 ->  CTE Scan on enforce1_p_rules p_1
+                       Filter: (eft = 'allow'::text)
    CTE enforce1_p_allow_obj
      ->  CTE Scan on enforce1_p_rules p_2
            Filter: (eft = 'allow'::text)
@@ -780,7 +752,7 @@ UNION ALL
            Filter: (NOT decided.allowed)
            ->  Unique
                  ->  Sort
-                       Sort Key: "*SELECT* 1_2".r_obj COLLATE "C", ((NULLIF("*SELECT* 1_2".priority, ''::text))::integer), "*SELECT* 1_2".id
+                       Sort Key: "*SELECT* 1_2".r_obj COLLATE "C", "*SELECT* 1_2".priority, "*SELECT* 1_2".id
                        ->  Result
                              ->  Append
                                    ->  Subquery Scan on "*SELECT* 1_2"
@@ -907,7 +879,7 @@ UNION ALL
                        ->  CTE Scan on enforce1_p_allow_obj enforce1_p_allow_obj_3
                      SubPlan 50
                        ->  CTE Scan on enforce1_p_denied enforce1_p_denied_2
-(227 rows)
+(222 rows)
 
 reset client_min_messages;
 select id from docs d where pgcasbin.enforce(array['frank', d.id, 'read'], 'ranked')
