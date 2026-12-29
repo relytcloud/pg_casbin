@@ -121,6 +121,8 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
 
 -- The top 5 by a column that an index orders: the scan stops at the limit. The other branches
 -- would filter the first rows for few documents, and then fetch their chunks by key.
+-- Run once before, so that no catalog cache grows while its messages are shown.
+explain (costs off) select id :many order by id limit 5 \g /dev/null
 set client_min_messages = debug1;
 explain (costs off) select id :many order by id limit 5;
 reset client_min_messages;
