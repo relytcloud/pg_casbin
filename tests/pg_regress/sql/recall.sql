@@ -136,6 +136,8 @@ select recall_chunk_scans('with query_vector as (select score from chunk limit 1
 -- Ranked by a column that an index orders: the scan stops at the limit, or for a user granted
 -- few documents, none among the first rows, their chunks are fetched by key.
 select recall_query('user:few', 'id') as by_id \gset
+-- Run once before, so that no catalog cache grows while its messages are shown.
+explain (costs off) :by_id \g /dev/null
 set client_min_messages = debug1;
 explain (costs off) :by_id;
 reset client_min_messages;
