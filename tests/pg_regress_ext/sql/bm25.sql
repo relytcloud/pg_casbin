@@ -169,11 +169,11 @@ m2 = (p2.sub == "*" || g(r2.sub, p2.sub)) && r2.act == p2.act && (keyMatch(r2.ob
 $$, 'ranked');
 -- owner reads every folder, some reads 30 named ones, and a boundary denies both folder 3.
 insert into pgcasbin.rule_ranked__p (sub, obj, act, eft, priority)
-  select 'owners', 'folder:*', 'read', 'allow', '9' union all
-  select 'some', 'folder:' || f, 'read', 'allow', '5' from generate_series(1, 30) f;
+  select 'owners', 'folder:*', 'read', 'allow', 9 union all
+  select 'some', 'folder:' || f, 'read', 'allow', 5 from generate_series(1, 30) f;
 insert into pgcasbin.rule_ranked__p2 (sub, obj, act, eft, priority)
-  select '*', '*', 'read', 'allow', '99' union all
-  select 'boundary', 'folder:3', 'read', 'deny', '1';
+  select '*', '*', 'read', 'allow', 99 union all
+  select 'boundary', 'folder:3', 'read', 'deny', 1;
 insert into pgcasbin.rule_ranked__g (member, role)
   values ('owner', 'owners'), ('owner', 'boundary'), ('some', 'boundary');
 analyze pgcasbin.rule_ranked__p, pgcasbin.rule_ranked__p2;

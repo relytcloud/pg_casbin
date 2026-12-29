@@ -13,6 +13,7 @@ pub use cache::{model_relid_and_owner, register_relcache_callback};
 use casbin::Model as _;
 use directives::{Directive, Directives, parse_directives};
 use itertools::{Either, Itertools};
+pub(crate) use lifecycle::update_model_relations;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use std::cell::{OnceCell, RefCell};
@@ -89,6 +90,8 @@ pub(crate) enum Error {
         first: String,
         second: String,
     },
+    #[error("matcher {matcher} reads {field}, which only orders rules")]
+    PriorityInMatcher { matcher: String, field: String },
     #[error("subjectPriority requires role definition g")]
     SubjectPriorityWithoutRoles,
     #[error("max_hierarchy_level must be at least 1")]
@@ -310,12 +313,17 @@ impl fmt::Display for Context {
 pub enum Field {
     /// `eft`, the rule's effect, `allow` or `deny`.
     Eft,
-    /// `priority`, which orders rules for the priority effects, lowest first.
+    /// `priority`, a bigint that orders rules for the priority effects, lowest first.
     Priority,
     /// `dom`, the domain in which subjectPriority ranks the rule's subject.
     Dom,
     #[strum(default, transparent)]
     Other(String),
+}
+
+impl Field {
+    /// The priority of a rule that gives none, after every other: the largest bigint.
+    pub const LAST_PRIORITY: &str = "9223372036854775807";
 }
 
 /// A matcher variable naming a request or policy field, by definition and position.
@@ -596,6 +604,16 @@ impl Model {
             .zip(&model.matchers)
             .map(|(k, matcher)| {
                 let (rs, ps) = model.definitions_read(&matcher.root);
+                let priority = matcher::variables(&matcher.root).find(|variable| {
+                    matches!(model.token(variable), Some(Token::P(p, j))
+                        if model.policies[p][usize::from(j)] == Field::Priority)
+                });
+                if let Some(field) = priority {
+                    return Err(Error::PriorityInMatcher {
+                        matcher: k.to_string(),
+                        field: field.replacen('_', ".", 1),
+                    });
+                }
                 let unbindable = |first: String, second: String| Error::UnbindableMatcher {
                     matcher: k.to_string(),
                     first,

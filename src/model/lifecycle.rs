@@ -125,7 +125,7 @@ fn create_model_relations(
 /// Brings the relations of `model` in line with it, keeping their rows: creates the rule and
 /// derived tables it lacks, and re-creates its suggested indexes and statistics, its view and its
 /// grants.
-pub(super) fn update_model_relations(
+pub(crate) fn update_model_relations(
     client: &mut SpiClient,
     model: &Model,
 ) -> Result<(), crate::Error> {

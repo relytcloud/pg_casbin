@@ -5,7 +5,7 @@
 
 use crate::EXTSCHEMA;
 use crate::matcher::{self, Bound, FieldSet, Operand, equality, key_match_call};
-use crate::model::{Key, MAX_RULE_COLUMNS, Matcher, Model, PType};
+use crate::model::{Field, Key, MAX_RULE_COLUMNS, Matcher, Model, PType};
 use crate::pg::Quote;
 use crate::roles::{DerivedKind, DerivedTable};
 use itertools::Itertools;
@@ -51,6 +51,17 @@ impl Model {
             .collect()
     }
 
+    /// The position of the priority field among rule type `ptype`'s fields, if it has one. Its
+    /// column is a bigint; the others are text.
+    pub fn priority_position(&self, ptype: impl Into<PType>) -> Option<usize> {
+        match ptype.into() {
+            PType::P(p) => self.policies[p]
+                .iter()
+                .position(|field| *field == Field::Priority),
+            PType::G(_) => None,
+        }
+    }
+
     /// The primary key of rule type `ptype`'s table: its fields in order, but a role definition's
     /// domain before the role, as closure updates look a member's links up in a domain.
     pub fn primary_key_columns(&self, ptype: impl Into<PType>) -> String {
@@ -73,11 +84,22 @@ impl Model {
     pub fn create_rule_table_stmt_iter(&self, ptype: PType) -> impl Iterator<Item = String> + '_ {
         gen move {
             let rule_table = self.rule_table(ptype);
-            let field_columns = self.field_columns(ptype);
+            let priority = self.priority_position(ptype);
             // Fields default to '', as Casbin's adapters store missing ones.
-            let field_defs = field_columns
+            let field_defs = self
+                .field_columns(ptype)
                 .iter()
-                .map(|c| format!("{c} text NOT NULL DEFAULT ''"))
+                .enumerate()
+                .map(|(i, c)| {
+                    if Some(i) == priority {
+                        format!(
+                            "{c} bigint NOT NULL DEFAULT {last}",
+                            last = Field::LAST_PRIORITY
+                        )
+                    } else {
+                        format!("{c} text NOT NULL DEFAULT ''")
+                    }
+                })
                 .join(", ");
             let extra_column_defs = self
                 .extra_columns
@@ -183,8 +205,8 @@ impl Model {
                 let field_columns = self.field_columns(ptype);
                 let adapter_columns = (0..MAX_RULE_COLUMNS)
                     .map(|i| {
-                        let column = field_columns.get(i).map_or("''::text", String::as_str);
-                        format!("{column} AS v{i}")
+                        let column = field_columns.get(i).map_or("''", String::as_str);
+                        format!("{column}::text AS v{i}")
                     })
                     .join(", ");
                 format!(
