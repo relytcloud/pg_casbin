@@ -47,6 +47,64 @@ e2 = some(where (p2.eft == allow))
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
 ERROR:  cannot compile model "bad": policy effect some(where (p2.eft == allow)) is not supported
+-- A priority is a bigint that orders the rules: no matcher reads it, and no rule gives another
+-- value. Left out, it is the last one.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act && p.priority != "0"
+$$, 'bad');
+ERROR:  cannot compile model "bad": matcher m reads p.priority, which only orders rules
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+$$, 'typed');
+ create_model 
+--------------
+ 
+(1 row)
+
+insert into pgcasbin.rule_typed__p values (default, 'alice', 'doc1', 'read', 'allow', 'first');
+ERROR:  invalid input syntax for type bigint: "first" at character 87
+insert into pgcasbin.rule_typed__p (sub, obj, act, eft) values ('alice', 'doc1', 'read', 'allow');
+insert into pgcasbin.rule_typed__p values (default, 'alice', 'doc1', 'read', 'deny', '02');
+select sub, obj, act, eft, priority from pgcasbin.rule_typed__p order by priority;
+  sub  | obj  | act  |  eft  |      priority       
+-------+------+------+-------+---------------------
+ alice | doc1 | read | deny  |                   2
+ alice | doc1 | read | allow | 9223372036854775807
+(2 rows)
+
+select v3, v4, pg_typeof(v4) from pgcasbin.rule_typed order by id;
+  v3   |         v4          | pg_typeof 
+-------+---------------------+-----------
+ allow | 9223372036854775807 | text
+ deny  | 2                   | text
+(2 rows)
+
+select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'typed');
+ enforce 
+---------
+ f
+(1 row)
+
+select pgcasbin.drop_model('typed');
+ drop_model 
+------------
+ 
+(1 row)
+
 -- Model names become part of table names.
 select pgcasbin.create_model('', 'Bad-Name');
 ERROR:  invalid model name "Bad-Name": use at most 32 lowercase letters, digits and single underscores, starting with a letter

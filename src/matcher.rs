@@ -294,8 +294,8 @@ struct Arm {
     key_columns: Vec<(usize, String)>,
     /// ` join ..`: the closures of `key_columns`, joined with the rules instead of the keys.
     keyless_closure_joins: Vec<String>,
-    /// The `conditions` on key fields alone, with the fields as parameters.
-    key_filters: Vec<String>,
+    /// The `conditions` on key fields alone.
+    key_filters: Vec<KeyFilter>,
     /// `(i, prefix)`: a condition is that key field `i` starts with `prefix`, read from the rules.
     key_prefixes: Vec<(usize, String)>,
     /// Whether it reads a key other than through `key_columns`, `key_filters` and `key_prefixes`.
@@ -325,7 +325,7 @@ impl Arm {
                 &self.keyless_closure_joins,
                 &other.keyless_closure_joins,
             ),
-            key_filters: concat(&self.key_filters, &other.key_filters),
+            key_filters: [&self.key_filters[..], &other.key_filters].concat(),
             key_prefixes: [&self.key_prefixes[..], &other.key_prefixes].concat(),
             joins_keys: self.joins_keys || other.joins_keys,
         }
@@ -521,7 +521,8 @@ pub struct AllowedQuery {
 /// decided among the keys of the rows that the rules allow, read once a rule denies.
 #[derive(Clone)]
 pub struct RowFilter {
-    /// `, <name> as (..)` for each CTE that `condition` reads.
+    /// `, <name> as (..)` for each CTE that `condition` reads. Parameters after those of the
+    /// fields are, for each field, a text that all its values start with.
     pub ctes: Rc<str>,
     /// The condition, with the key fields as parameters.
     pub condition: Rc<str>,
@@ -547,9 +548,25 @@ pub struct AllowList {
 /// the prefixes of the one field if `by_prefix`, for the keys that `key_filters` hold for.
 #[derive(PartialEq, Eq)]
 struct MatchList {
-    key_filters: Vec<String>,
+    key_filters: Vec<KeyFilter>,
     fields: Vec<usize>,
     by_prefix: bool,
+}
+
+/// A condition on key fields alone, with the fields as parameters, and as the columns of `keys`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct KeyFilter {
+    of_parameters: String,
+    of_keys: String,
+}
+
+/// Conditions on row `keys` that a `MatchList` has, of the rules that allow or those that deny.
+struct RowKeyTests<'a> {
+    list: &'a MatchList,
+    allow_cte_name: String,
+    deny_cte_name: String,
+    allowed: String,
+    denied: String,
 }
 
 /// A value a rule field is asked to be: an expression, and the ` from ..` it reads, if any.
@@ -597,7 +614,17 @@ const MAX_ARMS: usize = 16;
 const fn empty_rule_value(field: &Field) -> &'static str {
     match field {
         Field::Eft => "allow",
+        Field::Priority => Field::LAST_PRIORITY,
         _ => "",
+    }
+}
+
+/// `empty_rule_value` of `field` as a literal of its column's type.
+fn empty_rule_literal(field: &Field) -> String {
+    let value = empty_rule_value(field).quote_literal();
+    match field {
+        Field::Priority => format!("{value}::bigint"),
+        _ => value,
     }
 }
 
@@ -705,7 +732,7 @@ impl Bound<'_> {
     fn rule_field(&self, j: usize) -> String {
         let rules = self.rules.expect("the rules whose fields a matcher reads");
         if self.empty_rule {
-            return empty_rule_value(&self.model.policies[rules][j]).quote_literal();
+            return empty_rule_literal(&self.model.policies[rules][j]);
         }
         format!(
             "{alias}.{column}",
@@ -820,7 +847,10 @@ impl Bound<'_> {
             }
         } else if self.reads_key(e) && !self.reads_rule(e) {
             Arm {
-                key_filters: vec![e.deparse(&self.with_keys_as_parameters())?.into_bool()?],
+                key_filters: vec![KeyFilter {
+                    of_parameters: e.deparse(&self.with_keys_as_parameters())?.into_bool()?,
+                    of_keys: condition.clone(),
+                }],
                 ..Arm::new_with_condition(condition)
             }
         } else if self.reads_key(e) {
@@ -1499,10 +1529,7 @@ impl Model {
         };
         let empty = self.policies[rules]
             .iter()
-            .map(|field| match field {
-                Field::Eft => "'allow'",
-                _ => "''",
-            })
+            .map(empty_rule_literal)
             .join(", ");
         let rule_table = self.rule_table(rules);
         format!(
@@ -1623,7 +1650,6 @@ impl Model {
         };
         let order = self
             .rule_column(alias, rules, &Field::Priority)
-            .map(|priority| format!("nullif({priority}, '')::int nulls last"))
             .into_iter()
             .chain(subject_priority.then(|| "coalesce(l.level, 0) desc".into()))
             .chain([format!("{alias}.id")])
@@ -1724,10 +1750,7 @@ impl Model {
             .join(", ");
         let empty_rule_columns = std::iter::once("null::bigint as id".to_owned())
             .chain(priority_fields.iter().map(|(field, column)| {
-                format!(
-                    "{value} as {column}",
-                    value = empty_rule_value(field).quote_literal()
-                )
+                format!("{value} as {column}", value = empty_rule_literal(field))
             }))
             .join(", ");
         let rule_sources = std::iter::once((&arms, &rules_from_item, &rule_columns, false))
@@ -1893,12 +1916,13 @@ impl Model {
                 .chain(not_denied)
                 .join(" and ");
             format!(
-                "select {key_columns}{rule} from {rules_from_item}{rule_joins}\
+                "select {columns} from {rules_from_item}{rule_joins}\
                  {keyless_closure_joins}{rule_closure_joins}{where_clause}",
-                key_columns = named_fields
+                columns = named_fields
                     .clone()
                     .filter_map(|&i| columns_of(i).next().map(|column| (column, key(i))))
                     .map(|(column, key)| format!("{column} as {key}"))
+                    .chain(with_rule.then(|| rule_columns.clone()))
                     .join(", "),
                 keyless_closure_joins = arm.keyless_closure_joins.join(""),
                 where_clause = where_clause(&conditions),
@@ -2068,7 +2092,8 @@ impl Model {
             .map(|shared| {
                 let rule_source = (&rules_from_item, &rule_columns, false);
                 let field_names = &self.requests[m.r.unwrap_or_default()];
-                let mut lists: Vec<(MatchList, Vec<String>)> = vec![];
+                // Each with the queries of what the rules that allow match, and of those that deny.
+                let mut lists: Vec<(MatchList, Vec<String>, Vec<String>)> = vec![];
                 for arm in &arms {
                     let (by_prefix, arm) = match &arm.key_prefixes[..] {
                         [(i, prefix)] => (
@@ -2089,25 +2114,66 @@ impl Model {
                             .collect(),
                         by_prefix,
                     };
-                    let query = arm_query(&arm, rule_source, false, Some("allow"), None, None);
-                    match lists.iter_mut().find(|(listed, _)| *listed == list) {
-                        Some((_, queries)) => queries.push(query),
-                        None => lists.push((list, vec![query])),
+                    let [allow_query, deny_query] = ["allow", "deny"].map(|eft_value| {
+                        let with_rule = eft_value == "deny";
+                        arm_query(&arm, rule_source, with_rule, Some(eft_value), None, None)
+                    });
+                    match lists.iter_mut().find(|(listed, ..)| *listed == list) {
+                        Some((_, allow_queries, deny_queries)) => {
+                            allow_queries.push(allow_query);
+                            deny_queries.push(deny_query);
+                        }
+                        None => lists.push((list, vec![allow_query], vec![deny_query])),
                     }
                 }
                 let row_keys_cte_name = format!("enforce{ordinal}_row_keys");
                 let row_keys = format!("{row_keys_cte_name} keys");
+                let denies = eft.is_some()
+                    && matches!(
+                        effect,
+                        Effect::AllowAndNotDeny | Effect::Priority | Effect::SubjectPriority
+                    );
+                // Whether a rule `matched` that denies does so whatever the others are: no rule
+                // that allows comes before it, or the effect has no order.
+                let first_allow_cte_name = format!("{cte_prefix}_first_allow");
+                let priority = |alias: &str| {
+                    self.rule_column(alias, rules, &Field::Priority)
+                        .unwrap_or_else(|| "0::bigint".to_owned())
+                };
+                let (first_allow_cte, denies_first) = match effect {
+                    Effect::Priority if denies => (
+                        format!(
+                            ", {first_allow_cte_name}(priority, id) as (\
+                               select {priority}, {rule_alias}.id \
+                               from {rules} {rule_alias}{where_clause} order by 1, 2 limit 1)",
+                            priority = priority(&rule_alias),
+                            rules = shared.cte_name,
+                            where_clause =
+                                where_clause(&eft_condition("allow").unwrap_or_default()),
+                        ),
+                        format!(
+                            "coalesce(({priority}, matched.id) < \
+                             (select priority, id from {first_allow_cte_name}), true)",
+                            priority = priority("matched")
+                        ),
+                    ),
+                    Effect::AllowAndNotDeny => (String::new(), "true".to_owned()),
+                    _ => (String::new(), "false".to_owned()),
+                };
                 let mut names: Vec<String> = vec![];
                 let mut allow_lists = vec![];
-                let (list_ctes, tests, row_key_tests): (Vec<_>, Vec<_>, Vec<_>) = lists
+                let (list_ctes, tests, first_denied, row_key_tests): (
+                    Vec<_>,
+                    Vec<_>,
+                    Vec<_>,
+                    Vec<_>,
+                ) = lists
                     .iter()
-                    .map(|(list, queries)| {
-                        let name = std::iter::once(format!("{cte_prefix}_allow"))
-                            .chain(
-                                list.fields
-                                    .iter()
-                                    .map(|&i| identifier_part(&field_names[i])),
-                            )
+                    .map(|(list, allow_queries, deny_queries)| {
+                        let name = list
+                            .fields
+                            .iter()
+                            .map(|&i| identifier_part(&field_names[i]))
                             .chain(list.fields.is_empty().then(|| "any".to_owned()))
                             .chain(list.by_prefix.then(|| "prefix".to_owned()))
                             .join("_");
@@ -2116,8 +2182,10 @@ impl Model {
                             1 => name,
                             n => format!("{name}_{n}"),
                         };
+                        let allow_cte_name = format!("{cte_prefix}_allow_{name}");
+                        let deny_cte_name = format!("{cte_prefix}_denied_{name}");
                         allow_lists.push(AllowList {
-                            cte_name: name.as_str().into(),
+                            cte_name: allow_cte_name.as_str().into(),
                             fields: list.fields.clone(),
                             by_prefix: list.by_prefix,
                         });
@@ -2126,54 +2194,92 @@ impl Model {
                         } else {
                             list.fields.iter().map(|&i| key(i)).join(", ")
                         };
-                        let cte = format!(
-                            ", {name}{column_list} as ({queries})",
+                        let columns_and = |last: &str| {
+                            Some(columns.as_str())
+                                .filter(|columns| !columns.is_empty())
+                                .into_iter()
+                                .chain(Some(last).filter(|last| !last.is_empty()))
+                                .join(", ")
+                        };
+                        let allow_cte = format!(
+                            ", {allow_cte_name}{column_list} as ({queries})",
                             column_list = if columns.is_empty() {
                                 String::new()
                             } else {
                                 format!("({columns})")
                             },
-                            queries = queries.iter().unique().join(" union all "),
+                            queries = allow_queries.iter().unique().join(" union all "),
                         );
-                        let is_listed = |key_field: &dyn Fn(usize) -> String| {
+                        let deny_cte = denies.then(|| {
+                            format!(
+                                ", {deny_cte_name}({listed}) as (select {selected} \
+                                 from ({queries}) matched({matched}))",
+                                listed = columns_and("first"),
+                                selected = columns_and(&denies_first),
+                                queries = deny_queries.iter().unique().join(" union all "),
+                                matched = columns_and(
+                                    &rule_columns.split(", ").map(unqualified).join(", ")
+                                ),
+                            )
+                        });
+                        let ctes = std::iter::once(allow_cte).chain(deny_cte).join("");
+                        // Whether a key is of the list `name`, of its rows that `which` selects.
+                        let is_listed = |name: &str, which: &str, of_row: bool| {
+                            let from = format!("from {name}{}", where_clause(which));
                             let keys = |collation: &str| {
                                 list.fields
                                     .iter()
                                     .map(|&i| {
-                                        format!("{key} collate {collation}", key = key_field(i))
+                                        let key = if of_row {
+                                            format!("keys.{key}", key = key(i))
+                                        } else {
+                                            format!("${param}", param = i + 1)
+                                        };
+                                        format!("{key} collate {collation}")
                                     })
                                     .join(", ")
                             };
-                            if list.by_prefix {
+                            let is_listed = if list.by_prefix {
                                 format!(
-                                    "{key} ^@ any (array(select prefix from {name}))",
+                                    "{key} ^@ any (array(select prefix {from}))",
                                     key = keys("\"C\"")
                                 )
                             } else if list.fields.is_empty() {
-                                format!("exists (select from {name})")
+                                format!("exists (select {from})")
                             } else {
                                 format!(
-                                    "({keys}) in (select {columns} from {name})",
+                                    "({keys}) in (select {columns} {from})",
                                     keys = keys("\"default\"")
                                 )
-                            }
+                            };
+                            let test = list
+                                .key_filters
+                                .iter()
+                                .map(|filter| {
+                                    if of_row {
+                                        filter.of_keys.clone()
+                                    } else {
+                                        filter.of_parameters.clone()
+                                    }
+                                })
+                                .chain([is_listed])
+                                .join(" and ");
+                            format!("({test})")
                         };
-                        let test = is_listed(&|i| format!("${param}", param = i + 1));
-                        let test = list.key_filters.iter().chain([&test]).join(" and ");
-                        let names_key = !list.by_prefix && !list.fields.is_empty();
-                        let row_key_test = if names_key {
-                            is_listed(&|i| format!("keys.{key}", key = key(i)))
-                        } else {
-                            format!("exists (select from {name})")
+                        let test = is_listed(&allow_cte_name, "", false);
+                        let first_denied = is_listed(&deny_cte_name, "first", false);
+                        let allowed = is_listed(&allow_cte_name, "", true);
+                        let denied = is_listed(&deny_cte_name, "not first", true);
+                        let row_key_tests = RowKeyTests {
+                            list,
+                            allow_cte_name,
+                            deny_cte_name,
+                            allowed,
+                            denied,
                         };
-                        (cte, format!("({test})"), (names_key, row_key_test))
+                        (ctes, test, first_denied, row_key_tests)
                     })
                     .multiunzip();
-                let denies = eft.is_some()
-                    && matches!(
-                        effect,
-                        Effect::AllowAndNotDeny | Effect::Priority | Effect::SubjectPriority
-                    );
                 let denied_cte_name = format!("{cte_prefix}_denied");
                 let any_rule = |eft_value: &str| {
                     format!(
@@ -2187,89 +2293,176 @@ impl Model {
                         ),
                     )
                 };
-                // The row keys a rule that denies may decide, read once one does: all if a rule
-                // may allow a key it does not name, or else those the rules name, a join that
-                // either side may lead.
-                let keys_cte = {
-                    let tests_of = |names_key: bool| {
-                        row_key_tests
-                            .iter()
-                            .filter(move |(named, _)| *named == names_key)
-                            .map(|(_, test)| test)
-                            .join(" or ")
-                    };
-                    let (any_unnamed, named) = (tests_of(false), tests_of(true));
-                    let any_rule_denies = any_rule("deny");
-                    let all = (!any_unnamed.is_empty()).then(|| {
-                        format!(
-                            "select {key_columns} from {row_keys} \
-                             where {any_rule_denies} and ({any_unnamed})"
-                        )
-                    });
-                    let named = (!named.is_empty()).then(|| {
-                        format!(
-                            "select {key_columns} from {row_keys} \
-                             where {any_rule_denies} and ({named}){no_unnamed}",
-                            no_unnamed = if any_unnamed.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" and not ({any_unnamed})")
-                            }
-                        )
-                    });
+                // Read once: a subject may have many rules.
+                let denies_cte_name = format!("{cte_prefix}_denies");
+                let any_rule_denies = format!("exists (select from {denies_cte_name})");
+                let denies_cte = if denies {
                     format!(
-                        ", {keys_cte_name}({key_names}) as ({keys})",
-                        keys = all.iter().chain(&named).join(" union all ")
-                    )
-                };
-                let deny_matched = || {
-                    matched(
-                        false,
-                        Some("deny"),
-                        None,
-                        Some(&format!("{keys_cte_name} keys")),
-                    )
-                };
-                // A rule that denies may decide a key that one allows: where one matches, and
-                // under a priority effect is the first that does.
-                let denied_ctes = match effect {
-                    _ if !denies => String::new(),
-                    Effect::AllowAndNotDeny => format!(
-                        "{keys_cte}, {denied_cte_name}({key_names}) as ({deny_matched})",
-                        deny_matched = deny_matched()
-                    ),
-                    _ => {
-                        let deny_matched_cte_name = format!("{cte_prefix}_deny_matched");
-                        format!(
-                            "{keys_cte}, {deny_matched_cte_name}({key_names}) as ({deny_matched}), \
-                             {denied_cte_name}({key_names}) as ({denied})",
-                            deny_matched = deny_matched(),
-                            denied = decided_by_priority(
-                                Some(&format!("{deny_matched_cte_name} keys")),
-                                false
-                            ),
-                        )
-                    }
-                };
-                let not_denied = if denies {
-                    format!(
-                        " and not (({keys}) in (select {key_names} from {denied_cte_name}))",
-                        keys = key_list(&|i| format!("${param} collate \"C\"", param = i + 1))
+                        ", {denies_cte_name} as materialized (\
+                           select from {rules} {rule_alias}{where_clause} limit 1)",
+                        rules = shared.cte_name,
+                        where_clause = where_clause(&eft_condition("deny").unwrap_or_default())
                     )
                 } else {
                     String::new()
                 };
-                let list_ctes = list_ctes.join("");
+                // The distinct row keys that a rule that denies, but not first, matches: those of the first list of
+                // names, a join that either side may lead, and where a rule denies through
+                // another list, those of all rows. With one list of names, a key that a rule
+                // denies without naming it is of the names that the rules that allow give, if
+                // they name every key they match.
+                let deny_matched = || {
+                    let any_of = |tests: Vec<String>| {
+                        format!("({tests})", tests = tests.iter().join(" or "))
+                    };
+                    let (named, unnamed): (Vec<_>, Vec<_>) = row_key_tests
+                        .iter()
+                        .partition(|tests| !tests.list.by_prefix && !tests.list.fields.is_empty());
+                    let any_unnamed = |cte_name: for<'a> fn(&'a RowKeyTests) -> &'a str,
+                                       which: &str| {
+                        (!unnamed.is_empty()).then(|| {
+                            any_of(
+                                unnamed
+                                    .iter()
+                                    .map(|&tests| {
+                                        format!(
+                                            "exists (select from {cte_name}{where_clause})",
+                                            cte_name = cte_name(tests),
+                                            where_clause = where_clause(which)
+                                        )
+                                    })
+                                    .collect(),
+                            )
+                        })
+                    };
+                    let denied_unnamed = any_unnamed(|tests| &tests.deny_cte_name, "not first");
+                    let allowed_unnamed = any_unnamed(|tests| &tests.allow_cte_name, "");
+                    // The names that rules deny, but for those that no key can be.
+                    let denied_names = |tests: &RowKeyTests, columns: &str| {
+                        format!(
+                            "select {columns} from {deny_cte_name} denying \
+                             where not first and {may_be_keys}",
+                            deny_cte_name = tests.deny_cte_name,
+                            may_be_keys = tests
+                                .list
+                                .fields
+                                .iter()
+                                .map(|&i| format!(
+                                    "(${param} = '' or starts_with(denying.{key}, ${param}))",
+                                    key = key(i),
+                                    param = field_names.len() + i + 1
+                                ))
+                                .join(" and ")
+                        )
+                    };
+                    let denied = any_of(row_key_tests.iter().map(|t| t.denied.clone()).collect());
+                    let by_names = named.first().map(|tests| {
+                        let columns = tests.list.fields.iter().map(|&i| key(i)).join(", ");
+                        let denied_names = denied_names(tests, &columns);
+                        let names = match (&denied_unnamed, &allowed_unnamed) {
+                            (Some(denied_unnamed), Some(allowed_unnamed)) if named.len() == 1 => {
+                                format!(
+                                    "{denied_names} and not {denied_unnamed} \
+                                     union all select {columns} from {allow_cte_name} \
+                                     where {denied_unnamed} and not {allowed_unnamed}",
+                                    allow_cte_name = tests.allow_cte_name,
+                                )
+                            }
+                            (Some(denied_unnamed), _) => {
+                                format!("{denied_names} and not {denied_unnamed}")
+                            }
+                            _ => denied_names,
+                        };
+                        format!(
+                            "({keys}) in ({names})",
+                            keys = tests
+                                .list
+                                .fields
+                                .iter()
+                                .map(|&i| format!("keys.{key} collate \"default\"", key = key(i)))
+                                .join(", ")
+                        )
+                    });
+                    let among_all = if let [_, others @ ..] = &named[..]
+                        && !others.is_empty()
+                    {
+                        let any_row_is_read = any_of(
+                            denied_unnamed
+                                .iter()
+                                .cloned()
+                                .chain(others.iter().map(|tests| {
+                                    format!("exists ({names})", names = denied_names(tests, ""))
+                                }))
+                                .collect(),
+                        );
+                        let allowed =
+                            any_of(row_key_tests.iter().map(|t| t.allowed.clone()).collect());
+                        Some(format!("{any_row_is_read} and {allowed}"))
+                    } else {
+                        denied_unnamed
+                            .iter()
+                            .zip(&allowed_unnamed)
+                            .map(|(denied, allowed)| format!("{denied} and {allowed}"))
+                            .next()
+                    };
+                    by_names
+                        .iter()
+                        .chain(&among_all)
+                        .map(|conditions| {
+                            format!(
+                                "select distinct {copied_keys} from {row_keys} \
+                                 where {any_rule_denies} and {conditions} and {denied}",
+                                // A copy: a key stored out of line is fetched once, not at each
+                                // comparison.
+                                copied_keys =
+                                    key_list(&|i| format!("keys.{key} || ''", key = key(i))),
+                            )
+                        })
+                        .join(" union all ")
+                };
+                // A rule that denies first decides every key it matches, of which none is read.
+                // Another may decide a key that one allows, where it is the first that matches.
+                let decides_keys = denies && effect != Effect::AllowAndNotDeny;
+                let denied_ctes = if decides_keys {
+                    let deny_matched_cte_name = format!("{cte_prefix}_deny_matched");
+                    format!(
+                        ", {deny_matched_cte_name}({key_names}) as ({deny_matched}), \
+                         {denied_cte_name}({key_names}) as ({denied})",
+                        deny_matched = deny_matched(),
+                        denied = decided_by_priority(
+                            Some(&format!("{deny_matched_cte_name} keys")),
+                            false
+                        ),
+                    )
+                } else {
+                    String::new()
+                };
+                let conditions = (denies && effect != Effect::SubjectPriority)
+                    .then(|| {
+                        format!(
+                            "not ({any_rule_denies} and ({first_denied}))",
+                            first_denied = first_denied.join(" or ")
+                        )
+                    })
+                    .into_iter()
+                    .chain([format!("({matches})", matches = tests.join(" or "))])
+                    .chain(decides_keys.then(|| {
+                        format!(
+                            "not (({keys}) in (select {key_names} from {denied_cte_name}))",
+                            keys = key_list(&|i| format!("${param} collate \"C\"", param = i + 1))
+                        )
+                    }))
+                    .join(" and ");
+                let list_ctes = format!("{first_allow_cte}{}{denies_cte}", list_ctes.join(""));
                 RowFilter {
                     ctes: format!(
                         "{rule_ctes}{list_ctes}{denied_ctes}",
                         rule_ctes = rule_ctes(&[&list_ctes, &denied_ctes, "eft"], "materialized")
                     )
                     .into(),
-                    condition: format!("({matches}){not_denied}", matches = tests.join(" or "))
-                        .into(),
+                    condition: conditions.into(),
                     any_rule_allows: any_rule("allow").into(),
-                    row_keys_cte_name: denies.then(|| row_keys_cte_name.into()),
+                    row_keys_cte_name: decides_keys.then(|| row_keys_cte_name.into()),
                     allow_lists,
                 }
             });

@@ -47,6 +47,36 @@ e2 = some(where (p2.eft == allow))
 m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
 $$, 'bad');
 
+-- A priority is a bigint that orders the rules: no matcher reads it, and no rule gives another
+-- value. Left out, it is the last one.
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act && p.priority != "0"
+$$, 'bad');
+select pgcasbin.create_model($$
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft, priority
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+$$, 'typed');
+insert into pgcasbin.rule_typed__p values (default, 'alice', 'doc1', 'read', 'allow', 'first');
+insert into pgcasbin.rule_typed__p (sub, obj, act, eft) values ('alice', 'doc1', 'read', 'allow');
+insert into pgcasbin.rule_typed__p values (default, 'alice', 'doc1', 'read', 'deny', '02');
+select sub, obj, act, eft, priority from pgcasbin.rule_typed__p order by priority;
+select v3, v4, pg_typeof(v4) from pgcasbin.rule_typed order by id;
+select pgcasbin.enforce(array['alice', 'doc1', 'read'], 'typed');
+select pgcasbin.drop_model('typed');
+
 -- Model names become part of table names.
 select pgcasbin.create_model('', 'Bad-Name');
 select pgcasbin.create_model('', 'a__b');

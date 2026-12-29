@@ -26,26 +26,26 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == "*") && (p2.sub == "*" || g(r2.sub,
 $$, 'large', role_domain_wildcard => '*');
 
 insert into pgcasbin.rule_large__p (sub, tenant, obj, act, eft, priority)
-  select 'policy:owner', '*', 'doc:*', 'doc:read', 'allow', '21' union all
-  select 'policy:member', '*', 'project:*', 'project:read', 'allow', '201' union all
-  select 'policy:group.few', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  select 'policy:owner', '*', 'doc:*', 'doc:read', 'allow', 21 union all
+  select 'policy:member', '*', 'project:*', 'project:read', 'allow', 201 union all
+  select 'policy:group.few', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
   from generate_series(1001, 1020) i union all
-  select 'policy:user.many', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  select 'policy:user.many', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
   from generate_series(1, 5000) i union all
-  select 'policy:user.project', 't1', 'project:t1:d1', 'doc:read', 'allow', '201' union all
-  select 'policy:user.mixed', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', '201'
+  select 'policy:user.project', 't1', 'project:t1:d1', 'doc:read', 'allow', 201 union all
+  select 'policy:user.mixed', 't1', 'doc:t1:doc' || i, 'doc:read', 'allow', 201
   from generate_series(1001, 3000) i union all
-  select 'policy:user.mixed', 't1', o, 'doc:read', 'deny', '100'
+  select 'policy:user.mixed', 't1', o, 'doc:read', 'deny', 100
   from unnest(array['doc:t1:doc2000', 'doc:t1:doc10*']) o union all
-  select 'policy:user.o' || u, 't1', 'doc:t1:doc' || (u * 7 + j * 13) % 20000, 'doc:read', 'allow', '201'
+  select 'policy:user.o' || u, 't1', 'doc:t1:doc' || (u * 7 + j * 13) % 20000, 'doc:read', 'allow', 201
   from generate_series(1, 2000) u, generate_series(1, 20) j union all
-  select 'policy:user.x' || t, 'x' || t, 'doc:x' || t || ':doc1', 'doc:read', 'allow', '101'
+  select 'policy:user.x' || t, 'x' || t, 'doc:x' || t || ':doc1', 'doc:read', 'allow', 101
   from generate_series(1, 300) t;
 insert into pgcasbin.rule_large__p2 (sub, tenant, obj, act, eft, priority)
-  select '*', '*', '*', '*', 'allow', '1999999' union all
-  select 'boundary:b500', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', '24'
+  select '*', '*', '*', '*', 'allow', 1999999 union all
+  select 'boundary:b500', 't1', 'doc:t1:doc' || i, 'doc:read', 'deny', 24
   from generate_series(1, 500) i union all
-  select 'boundary:x' || t, 'x' || t, 'project:*', 'project:create', 'deny', '24'
+  select 'boundary:x' || t, 'x' || t, 'project:*', 'project:create', 'deny', 24
   from generate_series(1, 50) t;
 insert into pgcasbin.rule_large__g3 (member, role, dom) values
   ('doc:read', 'pkg:doc_read', '*'), ('project:read', 'pkg:project_read', '*');
@@ -121,6 +121,8 @@ explain (costs off) select id :owner order by 1 - score desc limit 5;
 
 -- The top 5 by a column that an index orders: the scan stops at the limit. The other branches
 -- would filter the first rows for few documents, and then fetch their chunks by key.
+-- Run once before, so that no catalog cache grows while its messages are shown.
+explain (costs off) select id :many order by id limit 5 \g /dev/null
 set client_min_messages = debug1;
 explain (costs off) select id :many order by id limit 5;
 reset client_min_messages;

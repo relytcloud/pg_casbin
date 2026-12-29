@@ -44,15 +44,15 @@ m = r.dom == p.dom && g(r.sub, p.sub, r.dom) && g3(r.act, p.act) && (keyMatch(r.
              insert into pgcasbin.rule_folder__g2 (member, role, dom)
                select id, parent, 'd' from entry where is_dir and parent is not null;
              insert into pgcasbin.rule_folder__p (sub, dom, obj, act, eft, priority)
-               select 'members', 'd', 'n0', 'viewer', 'allow', '10'
+               select 'members', 'd', 'n0', 'viewer', 'allow', 10
                union all
-               select 'g' || k % 10, 'd', 'n' || (1 + k * 9973 % 9999), 'viewer', 'allow', '10'
+               select 'g' || k % 10, 'd', 'n' || (1 + k * 9973 % 9999), 'viewer', 'allow', 10
                from generate_series(0, {grants} - 1) k
                union all
-               select 'u1', 'd', 'f' || k * ({files} / 60), 'viewer', 'allow', '10'
+               select 'u1', 'd', 'f' || k * ({files} / 60), 'viewer', 'allow', 10
                from generate_series(0, 59) k
                union all
-               select 'u1', 'd', 'd' || k * 20, 'viewer', 'allow', '10' from generate_series(0, 4) k;
+               select 'u1', 'd', 'd' || k * 20, 'viewer', 'allow', 10 from generate_series(0, 4) k;
              create index on entry (parent, id);
              analyze entry;
              analyze pgcasbin.rule_folder__p, pgcasbin.rule_folder__g, pgcasbin.rule_folder__g2;

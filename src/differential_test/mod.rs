@@ -235,17 +235,19 @@ fn parse_csv_line(line: &str) -> Option<Vec<String>> {
 }
 
 /// Inserts a Casbin policy file into the rule tables, one statement per rule type, keeping file
-/// order (it decides priority ties). Missing trailing fields take their default, ''.
+/// order (it decides priority ties). Missing trailing fields take their default.
 fn load(name: &str, policy: &str) {
     let rules = policy.lines().filter_map(parse_csv_line).collect_vec();
     rules.iter().map(|r| &r[0]).unique().for_each(|ptype| {
+        let rules = rules.iter().filter(|r| r[0] == *ptype).collect_vec();
+        let field_count = rules.iter().map(|r| r.len() - 1).max().unwrap_or_default();
         let values = rules
             .iter()
-            .filter(|r| r[0] == *ptype)
             .map(|r| {
                 let fields = r[1..]
                     .iter()
                     .map(|v| format!("'{v}'", v = v.replace('\'', "''")))
+                    .pad_using(field_count, |_| "default".to_owned())
                     .join(", ");
                 format!("(default, {fields})")
             })

@@ -687,7 +687,7 @@ unsafe fn filter_rows_by_rules(
                 let conditions = format!(
                     ", (select are_all_allowed from {few_cte_name}), \
                      ${param}{collation} = any (array({operands}))",
-                    param = fields.len() + 1,
+                    param = 2 * fields.len() + 1,
                     collation = equality_collation(operand),
                 );
                 (operand, few_cte, conditions)
@@ -709,7 +709,25 @@ unsafe fn filter_rows_by_rules(
         any_rule_allows = row_filter.any_rule_allows,
     );
     let operand = few_keys.map(|(operand, ..)| operand);
-    let fields = &fields.iter().copied().chain(operand).collect_vec()[..];
+    let prefixes = fields.iter().map(|&field| {
+        let prefix = CString::new(constant_prefix(field)).expect("no NUL in a text");
+        pg_sys::makeConst(
+            pg_sys::TEXTOID,
+            -1,
+            pg_sys::DEFAULT_COLLATION_OID,
+            -1,
+            pg_sys::Datum::from(pg_sys::cstring_to_text(prefix.as_ptr())),
+            false,
+            false,
+        )
+        .cast::<pg_sys::Node>()
+    });
+    let fields = &fields
+        .iter()
+        .copied()
+        .chain(prefixes)
+        .chain(operand)
+        .collect_vec()[..];
     let types = fields
         .iter()
         .enumerate()
@@ -846,19 +864,21 @@ pub(super) unsafe fn add_rule_filters(
 ///
 /// ```sql
 /// WITH <its CTEs>, enforce_first_rows AS MATERIALIZED (
-///   SELECT .. FROM (SELECT .. WHERE .. AND <few_keys are few> ORDER BY .. LIMIT <FIRST_ROWS>)
+///   SELECT .. FROM (SELECT .. WHERE .. ORDER BY .. LIMIT <FIRST_ROWS>)
 ///   WHERE <the checks> ORDER BY .. LIMIT k)
 /// SELECT * FROM enforce_first_rows WHERE <they are k>
 /// UNION ALL
 /// (SELECT .. WHERE .. AND <few_keys are few> AND <they are not k> AND column = ANY (<few_keys>)
 ///  ORDER BY .. LIMIT k)
 /// UNION ALL
-/// (SELECT .. WHERE .. AND NOT <few_keys are few> AND <some row passes> ORDER BY .. LIMIT k)
+/// (SELECT .. WHERE .. AND NOT <few_keys are few> AND <they are not k> AND <some row passes>
+///  ORDER BY .. LIMIT k)
 /// ```
 ///
 /// One of the three returns rows, as a choose-plan operator would have it. A scan in the order
 /// of the top-k reads most rows to find those of few keys, unless they are among the first:
-/// past `FIRST_ROWS`, an index gives the rows of each key at once.
+/// past `FIRST_ROWS`, an index gives the rows of each key at once. Where the keys are not few,
+/// the first rows are often k, and spare the test that some row passes: it may read many.
 pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys: FewKeys) {
     let columns = PgList::<pg_sys::TargetEntry>::from_pg((*query).targetList)
         .iter_ptr()
@@ -901,9 +921,13 @@ pub(super) unsafe fn fetch_rows_of_few_keys(query: *mut pg_sys::Query, few_keys:
         first_rows,
         branch(vec![few_keys.are_few, are_not_k, few_keys.is_listed]),
         branch(
-            std::iter::once(not_few.cast())
-                .chain(few_keys.any_row_passes)
-                .collect(),
+            [
+                not_few.cast(),
+                pg_sys::copyObjectImpl(are_not_k.cast()).cast(),
+            ]
+            .into_iter()
+            .chain(few_keys.any_row_passes)
+            .collect(),
         ),
     ];
     let union = union_all(&branches);
@@ -970,8 +994,7 @@ struct FirstRows {
 ///
 /// ```sql
 /// WITH enforce_first_rows AS MATERIALIZED (
-///   SELECT .. FROM (SELECT <columns> WHERE .. AND <few_keys are few> ORDER BY ..
-///                   LIMIT <FIRST_ROWS>) first_rows
+///   SELECT .. FROM (SELECT <columns> WHERE .. ORDER BY .. LIMIT <FIRST_ROWS>) first_rows
 ///   WHERE <the checks> ORDER BY .. LIMIT k)
 /// SELECT * FROM enforce_first_rows WHERE int8eq((SELECT count(*) FROM enforce_first_rows), k)
 /// ```
@@ -1056,8 +1079,7 @@ unsafe fn first_rows(query: *mut pg_sys::Query, few_keys: &FewKeys) -> FirstRows
                 (*entry).ressortgroupref = sort_reference;
                 pg_sys::lappend(list, entry.cast())
             });
-    let are_few = pg_sys::copyObjectImpl(few_keys.are_few.cast()).cast();
-    (*(*scan).jointree).quals = make_and(quals_of(scan, false).chain([are_few]));
+    (*(*scan).jointree).quals = make_and(quals_of(scan, false));
     (*scan).limitCount = pg_sys::makeConst(
         pg_sys::INT8OID,
         -1,
@@ -1308,6 +1330,19 @@ unsafe fn inverse(field: *mut pg_sys::Node, i: usize, key: &str) -> Option<Inver
         }
         _ => None,
     }
+}
+
+/// A text that every value of the text expression `field` starts with.
+unsafe fn constant_prefix(field: *mut pg_sys::Node) -> String {
+    if !is_node(field, NodeTag::T_OpExpr)
+        || (*field.cast::<pg_sys::OpExpr>()).opfuncid.to_u32() != pg_sys::F_TEXTCAT
+    {
+        return String::new();
+    }
+    let args = PgList::<pg_sys::Node>::from_pg((*field.cast::<pg_sys::OpExpr>()).args);
+    args.get_ptr(0).map_or_else(String::new, |left| {
+        text_const(left).unwrap_or_else(|| constant_prefix(left))
+    })
 }
 
 /// ` collate ..` under which `operand` is equal by bytes, if it has a collation: its own, as the
