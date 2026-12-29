@@ -1660,6 +1660,11 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == \"*\") && (p2.sub == \"*\" || g(r2.
              g, u_folder, folder, t1\ng, u_mixed, docs, t1\ng, u_mixed, mixed, t1\n\
              g, u_bounded, owner, t1\ng, u_bounded, bounded, t1\n\
              g, u_fenced, project, t1\ng, u_fenced, fenced, t1\n\
+             p, curbed, t1, folder:f, read, deny, 1\np, curbed, t1, doc:d1:5, read, deny, 1\n\
+             p, barred, t1, project:d2, read, deny, 1\np, barred, t1, doc:d1:5, read, deny, 1\n\
+             g, u_curbed, owner, t1\ng, u_curbed, curbed, t1\n\
+             g, u_barred, owner, t1\ng, u_barred, barred, t1\n\
+             g, u_curbed_docs, docs, t1\ng, u_curbed_docs, curbed, t1\n\
              g2, doc:d1:20, folder:f, t1\ng2, doc:d1:21, folder:f, t1\ng2, doc:d2:22, folder:f, t1";
         let effects = [
             ("rf_allow", "some(where (p.eft == allow))"),
@@ -1710,6 +1715,9 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == \"*\") && (p2.sub == \"*\" || g(r2.
             "u_mixed",
             "u_bounded",
             "u_fenced",
+            "u_curbed",
+            "u_barred",
+            "u_curbed_docs",
             "nobody",
         ];
         let top_k = |model: &str, forced: &str, user: &str, scope: usize, tail: &str| {
@@ -1786,6 +1794,210 @@ m2 = (p2.tenant == r2.tenant || p2.tenant == \"*\") && (p2.sub == \"*\" || g(r2.
         }
     }
 
+    /// Whether a rule that denies comes before those that allow is told from their priorities:
+    /// rules drawn at random, with ties, empty priorities and other spellings of one.
+    #[pg_test]
+    fn enforce_filters_a_top_k_by_the_rules_that_come_first() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act, parent
+[policy_definition]
+p = sub, obj, act, eft{priority}
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj) || (r.parent != \"\" && g2(r.parent, p.obj)))
+";
+        let models = [
+            ("first_priority", ", priority", "priority(p.eft) || deny"),
+            ("first_id", "", "priority(p.eft) || deny"),
+            (
+                "first_not_deny",
+                ", priority",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+        ];
+        Spi::run(
+            "select setseed(0.5);
+             create table first_chunks as
+               select g as id, 'd' || g % 2 as dataset, 'doc:' || g % 24 as key from generate_series(1, 48) g;
+             create index on first_chunks (id);
+             create table first_rules as
+               select i, 'u' || i % 120 as sub,
+                 (array['doc:' || (random() * 23)::int, 'doc:' || (random() * 23)::int, 'doc:1*',
+                        'doc:2*', 'doc:*', 'project:d0', 'project:d1', 'folder:f'])
+                   [1 + (random() * 7)::int] as obj,
+                 (array['allow', 'allow', 'deny', 'deny', 'other'])[1 + (random() * 4)::int] as eft,
+                 (array['1', '2', '02', '+2', '-1', '', '2147483647', '10'])
+                   [1 + (random() * 7)::int] as priority
+               from generate_series(1, 480) i;
+             analyze first_chunks;",
+        )
+        .unwrap();
+        for (model, priority, effect) in models {
+            setup(
+                model,
+                &CONF
+                    .replace("{priority}", priority)
+                    .replace("{effect}", effect),
+                "g2, doc:3, folder:f\ng2, doc:14, folder:f",
+            );
+            let (column, value) = if priority.is_empty() {
+                ("", "")
+            } else {
+                (", priority", ", priority")
+            };
+            Spi::run(&format!(
+                "insert into pgcasbin.rule_{model}__p (sub, obj, act, eft{column})
+                   select sub, obj, 'read', eft{value} from first_rules order by i
+                   on conflict do nothing"
+            ))
+            .unwrap();
+            let allowed = |forced: &str, user: usize| {
+                texts(&format!(
+                    "select c.id::text from first_chunks c where pgcasbin.enforce(
+                       array['u{user}', c.key, 'read', 'project:' || c.dataset], '{model}'{forced})
+                     order by c.id limit 40"
+                ))
+            };
+            for user in 0..120 {
+                assert_eq!(
+                    allowed("", user),
+                    allowed(" || ''", user),
+                    "{model}: {rules:?}",
+                    rules = texts(&format!(
+                        "select concat_ws(', ', i, obj, eft, priority) from first_rules
+                         where sub = 'u{user}' order by i"
+                    ))
+                );
+            }
+        }
+        // A priority that is no integer is not known to come after a rule that denies.
+        Spi::run(
+            "insert into pgcasbin.rule_first_priority__p (sub, obj, act, eft, priority)
+             values ('odd', 'doc:none', 'read', 'allow', 'x'), ('odd', 'doc:*', 'read', 'allow', '2'),
+                    ('odd', 'doc:1*', 'read', 'deny', '1')",
+        )
+        .unwrap();
+        let odd = |forced: &str| {
+            texts(&format!(
+                "select c.id::text from first_chunks c where pgcasbin.enforce(
+                   array['odd', c.key, 'read', ''], 'first_priority'{forced}) order by c.id limit 40"
+            ))
+        };
+        assert_eq!(odd(""), odd(" || ''"));
+    }
+
+    /// For a subject allowed keys that no rule names, a top-k reads only the keys that the rules
+    /// that deny name, by an index with the key column, and each key of its rows once if one
+    /// denies by a prefix.
+    #[pg_test]
+    fn enforce_filters_a_top_k_by_the_keys_denied() {
+        const CONF: &str = "
+[request_definition]
+r = sub, obj, act, parent
+[policy_definition]
+p = sub, obj, act, eft, priority
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = {effect}
+[matchers]
+m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.obj) || (r.parent != \"\" && g2(r.parent, p.obj)))
+";
+        let policy = "p, owner, doc:*, read, allow, 9\np, project, project:d1, read, allow, 5\n\
+             p, named, doc:7, read, deny, 1\np, named, doc:11, read, deny, 1\n\
+             p, named, folder:f, read, deny, 1\np, prefix, doc:7*, read, deny, 1\n\
+             g, u_owner_named, owner\ng, u_owner_named, named\n\
+             g, u_project_named, project\ng, u_project_named, named\n\
+             g, u_owner_prefix, owner\ng, u_owner_prefix, prefix\n\
+             p, late, doc:none, read, allow, 0\n\
+             g, u_owner_named_late, owner\ng, u_owner_named_late, named\ng, u_owner_named_late, late\n\
+             g, u_project_named_late, project\ng, u_project_named_late, named\n\
+             g, u_project_named_late, late\n\
+             g, u_owner_prefix_late, owner\ng, u_owner_prefix_late, prefix\n\
+             g, u_owner_prefix_late, late\n\
+             g2, doc:14, folder:f";
+        let effects = [
+            ("denied_priority", "priority(p.eft) || deny"),
+            (
+                "denied_not_deny",
+                "some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+            ),
+        ];
+        for (model, effect) in effects {
+            setup(model, &CONF.replace("{effect}", effect), policy);
+        }
+        Spi::run(
+            "create table denied_chunks (id int primary key, dataset text, key text, rank int);
+             insert into denied_chunks
+               select g, 'd' || 1 + g % 2, 'doc:' || g % 2000, g * 7 % 20011
+               from generate_series(1, 20000) g;
+             create index denied_chunks_rank on denied_chunks (rank);
+             create index denied_chunks_key on denied_chunks (dataset, key);
+             analyze denied_chunks;",
+        )
+        .unwrap();
+        let scopes = [
+            ("array['d1']", "'project:d1'", 55),
+            ("array['d1', 'd2']", "'project:' || c.dataset", 111),
+        ];
+        let top_k = |model: &str, forced: &str, user: &str, datasets: &str, parent: &str| {
+            format!(
+                "select c.id::text from denied_chunks c where c.dataset = any ({datasets}) \
+                 and pgcasbin.enforce(array['{user}', c.key, 'read', {parent}], '{model}'{forced}) \
+                 order by c.rank limit 200"
+            )
+        };
+        for (model, _) in effects {
+            // The keys read to decide them: none where the rules that deny come first.
+            for (user, late, by_name) in [
+                ("u_owner_named", false, true),
+                ("u_project_named", false, true),
+                ("u_owner_prefix", false, false),
+                ("u_owner_named_late", true, true),
+                ("u_project_named_late", true, true),
+                ("u_owner_prefix_late", true, false),
+            ] {
+                for (datasets, parent, keys) in scopes {
+                    let inlined = top_k(model, "", user, datasets, parent);
+                    let allowed = texts(&inlined);
+                    assert_eq!(allowed.len(), 200, "{inlined}");
+                    assert_eq!(
+                        allowed,
+                        texts(&top_k(model, " || ''", user, datasets, parent)),
+                        "{inlined}"
+                    );
+                    let plan = texts(&format!(
+                        "explain (analyze, costs off, timing off, summary off, buffers off) {inlined}"
+                    ));
+                    let keys_read = plan
+                        .iter()
+                        .skip_while(|line| line.trim() != "CTE enforce1_p_deny_matched")
+                        .nth(1)
+                        .and_then(|line| line.split_once("rows=")?.1.split([' ', '.']).next())
+                        .and_then(|rows| rows.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let reads_range = plan
+                        .iter()
+                        .any(|line| line.contains("rows=10000") || line.contains("rows=20000"));
+                    assert!(
+                        match (late && model == "denied_priority", by_name) {
+                            (false, _) => keys_read == 0 && !reads_range,
+                            (true, true) => (1..=3).contains(&keys_read) && !reads_range,
+                            (true, false) => keys_read == keys,
+                        },
+                        "{keys_read} keys: {plan:#?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A top-k whose rows a check filters by what its rules match fetches the rows of the keys
     /// instead where the rules of the subject name few, themselves or through a role, and match
     /// no other, and none passes among the first rows in its order, by an index with the key
@@ -1813,9 +2025,9 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
             "p, few, doc:3, read, allow, 5\np, few, doc:40, read, allow, 5\n\
              p, few, doc:07, read, allow, 5\n\
              p, fenced, doc:40, read, deny, 1\n\
-             p, owner, doc:*, read, allow, 9\np, project, project:d1, read, allow, 5\n\
+             p, owner, doc:*, read, allow, 9\np, late, doc:1999*, read, allow, 9\np, project, project:d1, read, allow, 5\n\
              p, folder, folder:f, read, allow, 5\n{many}\
-             g, u_few, few\ng, u_fenced, few\ng, u_fenced, fenced\ng, u_owner, owner\n\
+             g, u_few, few\ng, u_fenced, few\ng, u_fenced, fenced\ng, u_owner, owner\ng, u_late, late\n\
              g, u_few_and_project, few\ng, u_few_and_project, project\n\
              g, u_folder, folder\ng, u_many, many\n\
              g2, doc:5, folder:f\ng2, doc:6, folder:f"
@@ -1829,7 +2041,7 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
         }
         let boundary_policy = format!(
             "p, everyone, doc:*, read, allow, 9\np, everyone, doc:40, read, deny, 1\n{members}",
-            members = ["u_few", "u_fenced", "u_owner", "u_many"]
+            members = ["u_few", "u_fenced", "u_owner", "u_late", "u_many"]
                 .map(|user| format!("g, {user}, everyone"))
                 .join("\n")
         );
@@ -1874,6 +2086,7 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
             "u_few",
             "u_fenced",
             "u_owner",
+            "u_late",
             "u_few_and_project",
             "u_folder",
             "u_many",
@@ -1949,22 +2162,25 @@ m = g(r.sub, p.sub) && r.act == p.act && (keyMatch(r.obj, p.obj) || g2(r.obj, p.
                     "{user} {key}: {scans}"
                 );
             }
-            // Keys of some first rows: the scan in order stops there.
-            let scans_of_many = scans("u_many", key);
-            assert!(
-                scans_of_many.contains(&format!("{by_key}never executed"))
-                    && scans_of_many.contains(&format!("{in_order}never executed")),
-                "u_many {key}: {scans_of_many}"
-            );
-            // A prefix or a project: the rows are filtered in their order.
-            for user in ["u_owner", "u_few_and_project"] {
+            // Keys of some first rows, whether few, by a prefix or of a project: the scan in
+            // order stops there, and no row is read to test that some passes.
+            for user in ["u_many", "u_owner", "u_few_and_project"] {
                 let scans = scans(user, key);
                 assert!(
                     scans.contains(&format!("{by_key}never executed"))
-                        && scans.contains(&format!("{in_order}actual")),
-                    "{user}: {scans}"
+                        && scans.contains(&format!("{in_order}never executed"))
+                        && scans.matches("(actual").count() == 1,
+                    "{user} {key}: {scans}"
                 );
             }
+            // A prefix of keys with too few among the first rows: the rows are filtered in
+            // their order.
+            let scans_of_late = scans("u_late", key);
+            assert!(
+                scans_of_late.contains(&format!("{by_key}never executed"))
+                    && scans_of_late.contains(&format!("{in_order}actual")),
+                "u_late {key}: {scans_of_late}"
+            );
         }
     }
 
