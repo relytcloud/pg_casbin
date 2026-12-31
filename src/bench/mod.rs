@@ -1,6 +1,7 @@
 //! `cargo pgrx bench`: pg_casbin against casbin-go and casbin-rs, and pg_casbin alone on file
 //! trees, groups, top-k searches, recall, row-level security, wrapper functions and bulk loads;
-//! each file says what its benches time.
+//! each file says what its benches time. .github/workflows/bench.yml runs them against the last
+//! run's results.
 //!
 //! The casbin-rs benches (`rs_`) need a feature:
 //!

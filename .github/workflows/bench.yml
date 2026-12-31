@@ -1,0 +1,124 @@
+name: Bench
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 18 */3 * *"
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  PGRX_VERSION: 0.18.1
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  last-run:
+    name: Find the last run
+    runs-on: ubuntu-24.04
+    outputs:
+      id: ${{ steps.last.outputs.id }}
+      has-new-commits: ${{ steps.last.outputs.has-new-commits }}
+    steps:
+      - name: Find the last results of the default branch
+        id: last
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          read -r id sha < <(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=bench-results" --jq '
+            [.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == env.DEFAULT_BRANCH)][0]
+            | "\(.workflow_run.id // "") \(.workflow_run.head_sha // "")"') || true
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          [ "$sha" = "$GITHUB_SHA" ] || echo "has-new-commits=true" >> "$GITHUB_OUTPUT"
+
+  bench:
+    name: Bench
+    needs: last-run
+    if: github.event_name != 'schedule' || needs.last-run.outputs.has-new-commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PG_CONFIG: /usr/lib/postgresql/17/bin/pg_config
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Postgres 17 and pgvector
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17 postgresql-server-dev-17 postgresql-17-pgvector
+          # cargo pgrx installs the extension as the runner user.
+          sudo chmod -R a+rwX "$($PG_CONFIG --pkglibdir)" "$($PG_CONFIG --sharedir)/extension"
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: bench
+          cache-on-failure: true
+
+      - name: Install cargo-pgrx
+        run: |
+          cargo pgrx --version 2>/dev/null | grep -qx "cargo-pgrx $PGRX_VERSION" \
+            || cargo install --locked cargo-pgrx --version "$PGRX_VERSION"
+          cargo pgrx init --pg17 "$PG_CONFIG"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/casbin-go/go.mod
+          cache-dependency-path: tests/casbin-go/go.sum
+
+      - name: Download the last results
+        if: needs.last-run.outputs.id
+        uses: actions/download-artifact@v8
+        with:
+          name: bench-results
+          path: last
+          run-id: ${{ needs.last-run.outputs.id }}
+          github-token: ${{ github.token }}
+
+      - name: Bench pg_casbin
+        run: |
+          mkdir bench-results
+          cargo pgrx bench pg17 --json | tee bench.out
+          sed -n '/^{$/,$p' bench.out | jq \
+            --arg cpu "$(lscpu | sed -n 's/^Model name: *//p' | head -1)" \
+            '{sha: env.GITHUB_SHA, $cpu,
+              benches: [.benchmarks[] | {name: .bench_name, status, ns: .primary_estimate.point_estimate_ns, error: .error_text}]}' \
+            > bench-results/results.json
+
+      - name: Bench casbin-go
+        working-directory: tests/casbin-go
+        run: go test -bench Enforce -run '^$' | tee "$GITHUB_WORKSPACE/casbin-go.txt"
+
+      - name: Summarize
+        run: |
+          [ -f last/results.json ] || echo null > last/results.json
+          jq --slurpfile last last/results.json --rawfile casbin_go casbin-go.txt \
+            -f .github/bench-summary.jq bench-results/results.json > summary.json
+          jq -r .markdown summary.json >> "$GITHUB_STEP_SUMMARY"
+          jq -r '
+            (select(.slower != []) | "::warning title=\(.slower | length) benches slower by more than 10%::\(.slower | join(", "))"),
+            (select(.faster != []) | "::notice title=\(.faster | length) benches faster by more than 10%::\(.faster | join(", "))")
+          ' summary.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-results
+          path: bench-results/results.json
+          retention-days: 90
+
+      # pg_search is not installed, so its benches (bm25) always fail.
+      - name: Fail on failed benches
+        run: jq -e '[.benches[] | select(.status != "ok" and (.name | contains("bm25") | not))] == []' bench-results/results.json
