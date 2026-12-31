@@ -17,6 +17,8 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18" ]
 pg_test = []
 # casbin-rs's default `incremental` updates role links per added rule instead of rebuilding them.
 pg_bench = ["dep:pgrx-bench", "dep:pastey", "casbin/incremental"]
+# Adds the casbin-rs benches (`rs_`).
+bench_casbin_rs = ["pg_bench"]
 
 [dependencies]
 bitflags = "2"

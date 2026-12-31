@@ -156,7 +156,11 @@ pub(super) fn lock_update(
 ) -> Result<IvmMode, Error> {
     let fixed_snapshot = crate::pg::fixed_snapshot();
     let raise_conflict = || -> ! {
-        crate::pg::raise_serialization_failure(Error::ConcurrentRoleChange(model.name.clone()))
+        // SQLSTATE 40001 tells clients to retry the transaction.
+        crate::pg::raise_with_code(
+            PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+            Error::ConcurrentRoleChange(model.name.clone()),
+        )
     };
     let closure_table_oid = crate::pg::relation_oid(&model.closure_table(gtype).to_string());
     let lock_closure_table = |mode: u32| unsafe {

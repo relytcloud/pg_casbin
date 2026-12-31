@@ -8,18 +8,14 @@ use pgrx::{FromDatum, PgList};
 use std::ffi::{CString, c_void};
 use std::fmt::Display;
 
-/// Raises `e` as a Postgres ERROR, as pgrx does for a `#[pg_extern]` returning `Err`.
-fn raise(e: impl Display) -> ! {
-    ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_EXCEPTION, e.to_string());
+/// Raises `e` as a Postgres ERROR with SQLSTATE `code`.
+pub(crate) fn raise_with_code(code: PgSqlErrorCode, e: impl Display) -> ! {
+    ereport!(ERROR, code, e.to_string());
 }
 
-/// Raises `e` with SQLSTATE 40001, which tells clients to retry the transaction.
-pub fn raise_serialization_failure(e: impl Display) -> ! {
-    ereport!(
-        ERROR,
-        PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
-        e.to_string()
-    );
+/// Raises `e` as a Postgres ERROR, as pgrx does for a `#[pg_extern]` returning `Err`.
+fn raise(e: impl Display) -> ! {
+    raise_with_code(PgSqlErrorCode::ERRCODE_DATA_EXCEPTION, e)
 }
 
 /// Whether the transaction reads one snapshot throughout (REPEATABLE READ or SERIALIZABLE), which

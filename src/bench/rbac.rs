@@ -1,10 +1,14 @@
-//! pg_casbin against casbin-rs over a [#rules, #roles] matrix: enforce, add_policy, add_member and add_inherit.
+//! Over [#rules, #roles] matrices: enforce, which tests/casbin-go/enforce_bench_test.go times with
+//! casbin-go on the same cells, and add_policy, add_member and add_inherit. Feature
+//! `bench_casbin_rs` adds casbin-rs (`rs_`) to every cell.
 
 use pgrx::prelude::*;
 
 #[pg_schema]
 mod benches {
     use super::super::*;
+    #[cfg(feature = "bench_casbin_rs")]
+    use casbin::{CoreApi, DefaultModel, Enforcer, MgmtApi, StringAdapter};
 
     const USERS: u64 = 10_000;
 
@@ -48,6 +52,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         .collect()
     }
 
+    #[cfg(feature = "bench_casbin_rs")]
     fn policy(rules: u64, roles: u64) -> String {
         let p = (0..rules).map(|i| format!("p, r{role}, o{i}, read", role = i % roles));
         let hierarchy = (1..roles).map(|r| format!("g, r{r}, r{parent}", parent = (r - 1) / 4));
@@ -77,6 +82,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         }
     }
 
+    #[cfg(feature = "bench_casbin_rs")]
     fn casbin_rs(rules: u64, roles: u64) -> Enforcer {
         pollster::block_on(async {
             let m = DefaultModel::from_str(MODEL).await.unwrap();
@@ -101,6 +107,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         .unwrap();
     }
 
+    #[cfg(feature = "bench_casbin_rs")]
     fn rs_enforce(b: &mut Bencher, rules: u64, roles: u64) {
         let e = casbin_rs(rules, roles);
         let request_list = requests(rules, roles);
@@ -108,7 +115,8 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         b.iter(move || {
             i += 1;
             let r = &request_list[i % request_list.len()];
-            e.enforce(black_box((&r[0], &r[1], &r[2]))).unwrap()
+            e.enforce(pgrx_bench::black_box((&r[0], &r[1], &r[2])))
+                .unwrap()
         });
     }
 
@@ -139,6 +147,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         });
     }
 
+    #[cfg(feature = "bench_casbin_rs")]
     fn rs_write(b: &mut Bencher, rules: u64, roles: u64, write: Write) {
         let mut e = casbin_rs(rules, roles);
         e.enable_auto_save(false);
@@ -178,9 +187,10 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         });
     }
 
-    macro_rules! matrix {
+    macro_rules! enforce_matrix {
         ($($rules:literal, $roles:literal => $cell:ident;)*) => { pastey::paste! {$(
             bench! {
+                #[cfg(feature = "bench_casbin_rs")]
                 fn [<rs_enforce $cell>](b) {
                     rs_enforce(b, $rules, $roles);
                 }
@@ -188,7 +198,29 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
                 fn [<pg_enforce $cell>](b) {
                     pg_enforce(b, $rules, $roles);
                 }
+            }
+        )*}};
+    }
 
+    enforce_matrix! {
+        100, 1 => _100_rules_1_roles;
+        100, 10 => _100_rules_10_roles;
+        100, 100 => _100_rules_100_roles;
+        1_000, 1 => _1k_rules_1_roles;
+        1_000, 10 => _1k_rules_10_roles;
+        1_000, 100 => _1k_rules_100_roles;
+        1_000, 1_000 => _1k_rules_1k_roles;
+        10_000, 1 => _10k_rules_1_roles;
+        10_000, 10 => _10k_rules_10_roles;
+        10_000, 100 => _10k_rules_100_roles;
+        10_000, 1_000 => _10k_rules_1k_roles;
+        10_000, 10_000 => _10k_rules_10k_roles;
+    }
+
+    macro_rules! write_matrix {
+        ($($rules:literal, $roles:literal => $cell:ident;)*) => { pastey::paste! {$(
+            bench! {
+                #[cfg(feature = "bench_casbin_rs")]
                 fn [<rs_add_policy $cell>](b) {
                     rs_write(b, $rules, $roles, Write::Policy);
                 }
@@ -197,6 +229,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
                     pg_write(b, $rules, $roles, Write::Policy);
                 }
 
+                #[cfg(feature = "bench_casbin_rs")]
                 fn [<rs_add_member $cell>](b) {
                     rs_write(b, $rules, $roles, Write::Member);
                 }
@@ -205,6 +238,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
                     pg_write(b, $rules, $roles, Write::Member);
                 }
 
+                #[cfg(feature = "bench_casbin_rs")]
                 fn [<rs_add_inherit $cell>](b) {
                     rs_write(b, $rules, $roles, Write::Inherit);
                 }
@@ -216,7 +250,7 @@ m = r.obj == p.obj && r.act == p.act && g(r.sub, p.sub)
         )*}};
     }
 
-    matrix! {
+    write_matrix! {
         1_000, 10 => _1k_rules_10_roles;
         1_000, 100 => _1k_rules_100_roles;
         1_000, 1_000 => _1k_rules_1k_roles;
