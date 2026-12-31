@@ -58,7 +58,7 @@ jobs:
       - name: Clippy
         run: >
           cargo clippy --locked --no-default-features
-          --features "pg${{ matrix.pg }} pg_test pg_bench" --all-targets -- -D warnings
+          --features "pg${{ matrix.pg }} pg_test pg_bench bench_casbin_rs" --all-targets -- -D warnings
 
       - name: Unit and differential tests
         run: cargo pgrx test pg${{ matrix.pg }}

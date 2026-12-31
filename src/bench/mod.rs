@@ -1,6 +1,10 @@
-//! `cargo pgrx bench`: pg_casbin against casbin-rs, and pg_casbin alone on file trees, groups,
-//! top-k searches, recall, row-level security, wrapper functions and bulk loads; each file says what its
-//! benches time.
+//! `cargo pgrx bench`: pg_casbin against casbin-go and casbin-rs, and pg_casbin alone on file
+//! trees, groups, top-k searches, recall, row-level security, wrapper functions and bulk loads;
+//! each file says what its benches time.
+//!
+//! The casbin-rs benches (`rs_`) need a feature:
+//!
+//!     cargo pgrx bench pg17 rs_ --features bench_casbin_rs
 //!
 //! Compare fitting in memory with spilling out of shared_buffers:
 //!
@@ -31,11 +35,10 @@ mod topk;
 mod udf;
 
 use crate::model::RoleFlags;
-use casbin::{CoreApi, DefaultModel, Enforcer, MgmtApi, StringAdapter};
 use itertools::Itertools;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, PreparedStatement};
-use pgrx_bench::{BatchSize, Bencher, black_box};
+use pgrx_bench::{BatchSize, Bencher};
 
 /// The model of `folder_docs`: grants on rows or on their folders (g2).
 const FOLDER_DOCS: &str = "
